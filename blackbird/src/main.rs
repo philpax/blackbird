@@ -80,10 +80,6 @@ fn main() -> anyhow::Result<()> {
         track_updated_tx,
     });
 
-    // Initialize platform-specific tray icon requirements (GTK on Linux).
-    #[cfg(feature = "tray-icon")]
-    blackbird_client_shared::tray::init_platform();
-
     // Initialize media controls (MPRIS on Linux, SMTC on Windows) for global playback keys.
     #[cfg(feature = "media-controls")]
     let mut media_controls = blackbird_client_shared::controls::Controls::new(
@@ -103,13 +99,6 @@ fn main() -> anyhow::Result<()> {
     )
     .map_err(|e| tracing::warn!("Failed to initialize media controls: {e}"))
     .ok();
-
-    // Create tray icon and menu.
-    #[cfg(feature = "tray-icon")]
-    let (tray_icon, mut tray_menu) = {
-        let icon = blackbird_client_shared::load_icon();
-        blackbird_client_shared::tray::TrayMenu::new(icon, logic.get_playback_mode())
-    };
 
     let playback_rx = logic.subscribe_to_playback_events();
     let cover_art_cache = CoverArtCache::new(cover_art_loaded_rx);
@@ -204,10 +193,6 @@ fn main() -> anyhow::Result<()> {
         &mut app,
         #[cfg(feature = "media-controls")]
         &mut media_controls,
-        #[cfg(feature = "tray-icon")]
-        &mut tray_menu,
-        #[cfg(feature = "tray-icon")]
-        &tray_icon,
     );
 
     // Restore terminal
@@ -222,19 +207,11 @@ fn main() -> anyhow::Result<()> {
     // Save state on exit.
     app.save_state();
 
-    // Drop app first — this drops Logic, which sends Shutdown to the playback
-    // thread and stops audio. Must happen before tray/media_controls, whose
-    // destructors block for tens of seconds on D-Bus/GLib cleanup.
+    // Drop app first to shut down playback before media controls cleanup.
     drop(app);
 
-    // TrayIcon/TrayMenu/Controls destructors do synchronous D-Bus/GLib calls
-    // that block when the GLib main context isn't being actively iterated.
-    // Skip all their destructors — the process exit handles cleanup.
-    #[cfg(feature = "tray-icon")]
-    {
-        std::mem::forget(tray_icon);
-        std::mem::forget(tray_menu);
-    }
+    // Controls cleanup can block when the GLib main context is not being iterated.
+    // Let process exit handle it instead.
     #[cfg(feature = "media-controls")]
     std::mem::forget(media_controls);
 
@@ -284,8 +261,6 @@ fn run_app(
     #[cfg(feature = "media-controls")] media_controls: &mut Option<
         blackbird_client_shared::controls::Controls,
     >,
-    #[cfg(feature = "tray-icon")] tray_menu: &mut blackbird_client_shared::tray::TrayMenu,
-    #[cfg(feature = "tray-icon")] tray_icon: &blackbird_client_shared::tray::TrayIcon,
 ) -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
     let mut last_full_redraw = Instant::now();
@@ -391,22 +366,6 @@ fn run_app(
             #[cfg(feature = "media-controls")]
             if let Some(mc) = media_controls.as_mut() {
                 mc.update();
-            }
-            #[cfg(feature = "tray-icon")]
-            {
-                if let Some(action) = tray_menu.handle_menu_events(&app.logic) {
-                    match action {
-                        blackbird_client_shared::tray::TrayAction::Quit => {
-                            app.should_quit = true;
-                        }
-                        blackbird_client_shared::tray::TrayAction::Repaint
-                        | blackbird_client_shared::tray::TrayAction::FocusWindow => {}
-                    }
-                }
-                // Drain icon events to prevent accumulation.
-                let _ = tray_menu.handle_icon_events();
-                tray_menu.update(&app.logic, tray_icon);
-                blackbird_client_shared::tray::pump_platform_events();
             }
             last_tick = Instant::now();
         }

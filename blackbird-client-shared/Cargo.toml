@@ -5,7 +5,6 @@ edition = "2024"
 
 [features]
 media-controls = ["dep:souvlaki"]
-tray-icon = ["dep:tray-icon", "dep:gtk"]
 
 [dependencies]
 blackbird-core = { path = "../blackbird-core", default-features = false }
@@ -16,7 +15,3 @@ serde = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 souvlaki = { workspace = true, optional = true }
-tray-icon = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = { workspace = true, optional = true }

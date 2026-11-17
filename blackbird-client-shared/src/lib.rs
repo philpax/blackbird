@@ -17,9 +17,6 @@ pub mod thread_pool;
 #[cfg(feature = "media-controls")]
 pub mod controls;
 
-#[cfg(feature = "tray-icon")]
-pub mod tray;
-
 /// Direction of cycling through an ordered list of values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

@@ -39,7 +39,7 @@
 
 ## Development environment
 
-A `flake.nix` is provided for Linux development. Use `nix develop` to get a shell with all required system dependencies (ALSA, GTK, D-Bus, Wayland, etc.). The shell intentionally does not build the binary, so bring your own Rust toolchain (e.g. via rustup). The `--all-features` checks below require these dependencies, so run them inside `nix develop`:
+A `flake.nix` is provided for Linux development. Use `nix develop` to get a shell with all required system dependencies (ALSA, D-Bus, Wayland, etc.). The shell intentionally does not build the binary, so bring your own Rust toolchain (e.g. via rustup). The `--all-features` checks below require these dependencies, so run them inside `nix develop`:
 
 ```sh
 nix develop --command cargo clippy --workspace --all-targets --all-features -- -D warnings

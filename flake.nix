@@ -13,7 +13,7 @@
       flake-utils,
     }:
     let
-      # blackbird's system dependencies (ALSA, GTK, D-Bus, Wayland, etc.) are
+      # blackbird's system dependencies (ALSA, D-Bus, Wayland, etc.) are
       # Linux-only, so we only expose outputs for Linux systems.
       supportedSystems = [
         "x86_64-linux"
@@ -23,9 +23,7 @@
       # System libraries needed to both build and run the blackbird TUI client.
       # Several of these (Wayland, libxkbcommon) are loaded at runtime via
       # dlopen, so they must also be reachable through LD_LIBRARY_PATH for the
-      # final binary. xdotool provides libxdo, which muda's menu implementation
-      # links against (transitively via tray-icon), so it is required at link
-      # time even though the retired GUI that directly used it is gone.
+      # final binary.
       systemDeps =
         pkgs: with pkgs; [
           alsa-lib.dev
@@ -35,14 +33,6 @@
           wayland
           libxkbcommon
           libGL
-          gdk-pixbuf
-          gtk3
-          cairo
-          pango
-          atk
-          xdotool
-          glib
-          libappindicator-gtk3
         ];
 
       # Build the blackbird binary for a given nixpkgs instance. Factored out so
