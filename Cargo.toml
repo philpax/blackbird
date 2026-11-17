@@ -33,10 +33,10 @@ lofty = "0.22.4"
 md5 = "0.7.0"
 proptest = "1"
 rand = "0.9.0"
-ratatui = "0.30"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 ratatui-image = { version = "11.0.6", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12.12", default-features = false, features = ["rustls-tls"] }
-rodio = { git = "https://github.com/RustAudio/rodio.git" }
+rodio = { git = "https://github.com/RustAudio/rodio.git", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav", "pulseaudio", "simd"] }
 rustc-hash = "2.1"
 sanitize-filename = "0.6.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -44,7 +44,7 @@ serde_json = "1.0"
 smallvec = "1.15"
 smol_str = { version = "0.3.5", features = ["serde"] }
 souvlaki = "0.8.3"
-tokio = { version = "1.43.1", features = ["full"] }
+tokio = { version = "1.43.1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
 toml = "0.8.20"
 tracing = "0.1.41"
 tracing-subscriber = "0.3.19"
