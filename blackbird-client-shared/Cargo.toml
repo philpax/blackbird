@@ -12,6 +12,8 @@ blackbird-shared = { path = "../blackbird-shared" }
 
 image = { workspace = true }
 serde = { workspace = true }
-toml = { workspace = true }
 tracing = { workspace = true }
 souvlaki = { workspace = true, optional = true }
+
+[dev-dependencies]
+toml = { workspace = true }
