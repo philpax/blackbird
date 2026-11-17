@@ -94,8 +94,7 @@ impl Client {
         let salt = String::from_iter(CHARSET.choose_multiple(&mut rng, 16).map(|c| *c as char));
 
         let token = format!("{password}{salt}");
-        let token = md5::compute(token).0;
-        let token = data_encoding::HEXLOWER.encode(&token);
+        let token = format!("{:x}", md5::compute(token));
 
         (salt, token)
     }
@@ -136,4 +135,30 @@ struct ResponseError {
     code: i32,
     /// The error message.
     message: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Client;
+
+    #[test]
+    fn token_is_lowercase_hex_md5_of_password_and_salt() {
+        let client = Client::new("http://localhost", "user", "password", "test");
+        let (salt, token) = client.generate_salt_and_token();
+        let digest = md5::compute(format!("password{salt}"));
+        assert_eq!(salt.len(), 16);
+        assert!(salt.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        assert_eq!(token.len(), 32);
+        assert!(
+            token
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        for (pair, byte) in token.as_bytes().as_chunks::<2>().0.iter().zip(digest.0) {
+            assert_eq!(
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap(),
+                byte
+            );
+        }
+    }
 }

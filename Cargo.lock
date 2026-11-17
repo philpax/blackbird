@@ -337,7 +337,6 @@ dependencies = [
 name = "blackbird-subsonic"
 version = "0.1.0"
 dependencies = [
- "data-encoding",
  "md5",
  "rand 0.9.5",
  "reqwest",

@@ -16,7 +16,6 @@ default-members = ["blackbird"]
 anyhow = "1.0"
 clap = { version = "4.5.40", features = ["derive"] }
 crossterm = "0.29"
-data-encoding = "2.8.0"
 etcetera = "0.11"
 futures = "0.3"
 icu_collator = "2.0.0"
