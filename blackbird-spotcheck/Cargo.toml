@@ -7,7 +7,6 @@ edition = "2024"
 blackbird-shared = { path = "../blackbird-shared" }
 blackbird-state = { path = "../blackbird-state" }
 
-chrono = { workspace = true }
 futures = { workspace = true }
 
 anyhow = { workspace = true }

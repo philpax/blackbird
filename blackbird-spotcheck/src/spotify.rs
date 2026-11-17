@@ -110,7 +110,7 @@ mod history {
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct BaseRecord {
-        ts: chrono::DateTime<chrono::Utc>,
+        ts: String,
         platform: String,
         ms_played: u64,
         conn_country: String,
