@@ -265,7 +265,7 @@ fn loading_indicator(app: &App) -> Option<Span<'static>> {
 fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'static>>) {
     let colors = &app.palette.colors;
     let track_count = app.logic.library().track_count();
-    let has_loaded = app.logic.has_loaded_all_tracks();
+    let has_loaded = app.logic.is_library_loaded();
 
     let mut title = vec![Span::styled(
         " blackbird",
@@ -429,11 +429,11 @@ mod tests {
         assert!(!bar_text(&mut app).contains("loading"));
 
         app.logic
-            .set_started_loading_track(Some(Instant::now() - Duration::from_secs(1)));
+            .set_play_pending_since(Some(Instant::now() - Duration::from_secs(1)));
         assert!(bar_text(&mut app).contains("loading"));
         assert!(app.needs_redraw);
 
-        app.logic.set_started_loading_track(None);
+        app.logic.set_play_pending_since(None);
         assert!(!bar_text(&mut app).contains("loading"));
     }
 }

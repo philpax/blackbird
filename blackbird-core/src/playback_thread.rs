@@ -18,7 +18,7 @@ use crate::playback_source::PlaybackController;
 
 /// How a track starts once it is loaded into the playback thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackLoadMode {
+pub(crate) enum TrackLoadMode {
     /// Start playing immediately from the beginning.
     Play,
     /// Load paused and seek to the given position (session restore).
@@ -31,7 +31,7 @@ pub enum TrackLoadMode {
     not(feature = "audio"),
     allow(dead_code, reason = "only the audio pipeline reads the payload")
 )]
-pub struct TrackPlayback {
+pub(crate) struct TrackPlayback {
     pub track_id: TrackId,
     /// Shared with the audio cache, as a track's audio can be tens of
     /// megabytes.
@@ -43,13 +43,12 @@ pub struct TrackPlayback {
 
 /// The playback thread. Dropping it tells the thread to shut down, without
 /// waiting for it to do so.
-pub struct PlaybackThread {
-    /// Wrapped in `Option` so that `Drop` can take it to send the shutdown.
-    logic_to_playback_tx: Option<PlaybackThreadSendHandle>,
+pub(crate) struct PlaybackThread {
+    logic_to_playback_tx: PlaybackThreadSendHandle,
 }
 
 #[derive(Clone)]
-pub struct PlaybackThreadSendHandle(Sender<LogicToPlaybackMessage>);
+pub(crate) struct PlaybackThreadSendHandle(Sender<LogicToPlaybackMessage>);
 impl PlaybackThreadSendHandle {
     /// Sends a message to the playback thread.
     ///
@@ -78,7 +77,7 @@ impl PlaybackThreadSendHandle {
     not(feature = "audio"),
     allow(dead_code, reason = "only the audio pipeline reads the payloads")
 )]
-pub enum LogicToPlaybackMessage {
+pub(crate) enum LogicToPlaybackMessage {
     /// Load a track with the specified mode (play or paused at position).
     LoadTrack {
         track: TrackPlayback,
@@ -132,7 +131,7 @@ pub enum PlaybackToLogicMessage {
     /// Audio can't be played at all: the audio device couldn't be opened, or
     /// audio support wasn't compiled in. Sent when that is discovered, and
     /// again whenever a track is loaded.
-    PlaybackUnavailable(String),
+    AudioUnavailable(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,9 +146,8 @@ impl Drop for PlaybackThread {
         // Send an explicit shutdown message. We can't rely on channel disconnect
         // because cloned PlaybackThreadSendHandles in tokio tasks keep the
         // channel open until those tasks complete.
-        if let Some(tx) = self.logic_to_playback_tx.take() {
-            tx.send(LogicToPlaybackMessage::Shutdown);
-        }
+        self.logic_to_playback_tx
+            .send(LogicToPlaybackMessage::Shutdown);
         // Don't join — the underlying audio device cleanup can block while
         // buffers drain, which stalls the main thread and keeps audio
         // playing. The process exit will kill the thread and close audio
@@ -186,37 +184,33 @@ impl PlaybackThread {
         // Detached, as `Drop` doesn't wait for the thread to finish.
         std::thread::spawn(move || body(logic_to_playback_rx));
         Self {
-            logic_to_playback_tx: Some(PlaybackThreadSendHandle(logic_to_playback_tx)),
+            logic_to_playback_tx: PlaybackThreadSendHandle(logic_to_playback_tx),
         }
     }
 
     pub fn send(&self, message: LogicToPlaybackMessage) {
-        if let Some(tx) = &self.logic_to_playback_tx {
-            tx.send(message);
-        }
+        self.logic_to_playback_tx.send(message);
     }
 
     pub fn send_handle(&self) -> PlaybackThreadSendHandle {
-        self.logic_to_playback_tx
-            .clone()
-            .expect("playback thread is alive")
+        self.logic_to_playback_tx.clone()
     }
 }
 
 /// Keeps the playback thread alive without audio output, so that the rest of
 /// the application behaves as if a playback thread exists. Every track load
-/// is answered with [`PlaybackToLogicMessage::PlaybackUnavailable`].
+/// is answered with [`PlaybackToLogicMessage::AudioUnavailable`].
 fn run_unavailable(
     playback_rx: Receiver<LogicToPlaybackMessage>,
     logic_tx: PlaybackToLogicTx,
     reason: String,
 ) {
     tracing::error!("Audio playback is unavailable: {reason}");
-    let _ = logic_tx.send(PlaybackToLogicMessage::PlaybackUnavailable(reason.clone()));
+    let _ = logic_tx.send(PlaybackToLogicMessage::AudioUnavailable(reason.clone()));
     while let Ok(message) = playback_rx.recv() {
         match message {
             LogicToPlaybackMessage::LoadTrack { .. } => {
-                let _ = logic_tx.send(PlaybackToLogicMessage::PlaybackUnavailable(reason.clone()));
+                let _ = logic_tx.send(PlaybackToLogicMessage::AudioUnavailable(reason.clone()));
             }
             LogicToPlaybackMessage::Shutdown => return,
             _ => {}
@@ -420,7 +414,7 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 logic_rx.try_recv(),
-                Ok(PlaybackToLogicMessage::PlaybackUnavailable(reason)) if reason == "no audio"
+                Ok(PlaybackToLogicMessage::AudioUnavailable(reason)) if reason == "no audio"
             ));
         }
         assert!(logic_rx.try_recv().is_err());

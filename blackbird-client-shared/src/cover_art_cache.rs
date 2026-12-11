@@ -531,9 +531,14 @@ impl<T: ClientData> CoverArtCache<T> {
             };
             let resolution = fetched.resolution();
 
+            // A failed fetch stays marked as loading, so that it isn't
+            // requested again on every frame.
+            let Some(cover_art) = &incoming.cover_art else {
+                continue;
+            };
             entry.loading.remove(&resolution);
 
-            let data: Arc<[u8]> = incoming.cover_art.clone().into();
+            let data: Arc<[u8]> = cover_art.as_slice().into();
             let mut client_data = T::from_image_data(&data, &incoming.cover_art_id, resolution);
 
             // Carry over state from the next lower resolution if available.
@@ -570,7 +575,7 @@ impl<T: ClientData> CoverArtCache<T> {
                     .disk_writes_issued
                     .insert(incoming.cover_art_id.clone())
             {
-                let cover_art = incoming.cover_art.clone();
+                let cover_art = cover_art.clone();
                 self.pool.spawn(move || {
                     save_to_disk_cache(&cache_path, &cover_art);
                 });
@@ -944,7 +949,7 @@ mod tests {
     fn response(cover_art_id: &CoverArtId, requested_size: Option<usize>) -> CoverArt {
         CoverArt {
             cover_art_id: cover_art_id.clone(),
-            cover_art: vec![1, 2, 3, 4],
+            cover_art: Some(vec![1, 2, 3, 4]),
             requested_size,
         }
     }

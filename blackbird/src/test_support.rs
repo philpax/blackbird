@@ -51,7 +51,7 @@ pub(crate) fn test_app() -> TestApp {
         Some(cover_art_cache::create_disk_cache_dir(dir.join("album-art-cache")).unwrap()),
         LogBuffer::new(),
     );
-    app.logic.set_has_loaded_all_tracks(true);
+    app.logic.set_library_loaded(true);
     app.config.sidebar_mut().enabled = false;
 
     TestApp {

@@ -736,7 +736,7 @@ mod tests {
         // Corrupt library-resolution art fails in the background.
         tx.send(CoverArt {
             cover_art_id: id.clone(),
-            cover_art: vec![5, 6, 7, 8],
+            cover_art: Some(vec![5, 6, 7, 8]),
             requested_size: Some(cover_art_cache::LIBRARY_ART_SIZE),
         })
         .unwrap();

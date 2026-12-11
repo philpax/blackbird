@@ -76,7 +76,7 @@ pub(crate) fn replaygain_for_track(
     library: &Library,
     track_id: &TrackId,
 ) -> Option<ReplayGainTrackInfo> {
-    let track = library.track_map.get(track_id)?;
+    let track = library.track(track_id)?;
     compute_replaygain_info(track.replay_gain.as_ref())
 }
 

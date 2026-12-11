@@ -345,9 +345,8 @@ impl App {
             log_error(&error);
         }
 
-        // The library isn't shown until it has loaded, and it changes with
-        // every batch of tracks while it loads.
-        if self.logic.has_loaded_all_tracks() {
+        // The library isn't shown until it has loaded.
+        if self.logic.is_library_loaded() {
             changed |= self
                 .library
                 .refresh(&self.logic, self.config.shared_layout());
@@ -824,7 +823,7 @@ mod tests {
     /// Sets whether the library reports itself as fully loaded, which is what
     /// selects the animated loading screen over the track list.
     fn set_loaded(app: &mut crate::app::App, loaded: bool) {
-        app.logic.set_has_loaded_all_tracks(loaded);
+        app.logic.set_library_loaded(loaded);
     }
 
     /// Renders one frame the way the event loop does, and reports whether the
@@ -973,7 +972,7 @@ mod tests {
 
         assert!(app.reload_config());
         assert_eq!(app.config.shared.server.username, "someone else");
-        assert!(!app.logic.has_loaded_all_tracks());
+        assert!(!app.logic.is_library_loaded());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 

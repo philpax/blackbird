@@ -54,7 +54,10 @@ mod scrobble;
 use scrobble::ScrobbleState;
 
 mod session;
-use session::{Internal, Session, TaskContext};
+use session::{
+    Connection, Internal, LYRICS_EXTENSION, SONIC_SIMILARITY_EXTENSION, ServerExtensions, Session,
+    TaskContext,
+};
 
 /// How to reach a server.
 pub use blackbird_shared::config::Server;
@@ -141,10 +144,13 @@ impl LogicRequestHandle {
     }
 }
 
+/// The answer to a [`Logic::request_cover_art`].
 #[derive(Debug, Clone)]
 pub struct CoverArt {
     pub cover_art_id: CoverArtId,
-    pub cover_art: Vec<u8>,
+    /// The image, or `None` if the fetch failed (which is reported as a
+    /// [`LogicError`]), so that the requester can try again later.
+    pub cover_art: Option<Vec<u8>>,
     /// The size that was requested from the server, or `None` for full resolution.
     pub requested_size: Option<usize>,
 }
@@ -377,8 +383,15 @@ impl Logic {
             changed = true;
             match event {
                 Internal::PlaybackReady(playback_thread) => {
-                    self.session.playback_thread = Some(playback_thread);
+                    self.session.connection = Connection::Ready(playback_thread);
                     self.load_pending_target();
+                }
+                Internal::Unreachable(error) => {
+                    self.session.connection = Connection::Unreachable(error);
+                    self.release_pending_play();
+                }
+                Internal::LibraryLoadFailed(error) => {
+                    self.session.library_load_error = Some(error);
                 }
                 Internal::LibraryReplaced => self.refresh_after_library_replaced(),
                 Internal::LoadFailed(failure) => self.skip_failed_target(failure),
@@ -447,7 +460,7 @@ impl Logic {
             PlaybackToLogicMessage::FailedToQueueNextTrack(track_id, error) => {
                 self.report_decode_failure(&track_id, error);
             }
-            PlaybackToLogicMessage::PlaybackUnavailable(error) => {
+            PlaybackToLogicMessage::AudioUnavailable(error) => {
                 self.write_state().queue.cancel_pending_play();
                 self.errors.report(LogicError::AudioUnavailable { error });
             }
@@ -511,7 +524,9 @@ impl Logic {
         let Some(target) = self.read_state().queue.current_target().cloned() else {
             return false;
         };
-        self.schedule_play_track(&target);
+        if self.can_play() {
+            self.schedule_play_track(&target);
+        }
         true
     }
 
@@ -581,32 +596,37 @@ impl Logic {
     }
 }
 impl Logic {
+    /// Fetches the cover art `cover_art_id` at `size` (or full resolution),
+    /// delivering it on `cover_art_loaded_rx`. A failed fetch is reported as
+    /// a [`LogicError`], and delivered without an image.
     pub fn request_cover_art(&self, cover_art_id: &CoverArtId, size: Option<usize>) {
         let tasks = self.session.tasks.clone();
         let cover_art_id = cover_art_id.clone();
         let cover_art_loaded_tx = self.cover_art_loaded_tx.clone();
         self.spawn(async move {
-            match tasks
+            let cover_art = match tasks
                 .client
                 .get_cover_art(cover_art_id.0.as_str(), size)
                 .await
             {
-                Ok(cover_art) => {
-                    deliver(
-                        &cover_art_loaded_tx,
-                        CoverArt {
-                            cover_art_id,
-                            cover_art,
-                            requested_size: size,
-                        },
-                        "cover art",
-                    );
+                Ok(cover_art) => Some(cover_art),
+                Err(e) => {
+                    tasks.errors.report(LogicError::CoverArtFetchFailed {
+                        cover_art_id: cover_art_id.clone(),
+                        error: e.to_string(),
+                    });
+                    None
                 }
-                Err(e) => tasks.errors.report(LogicError::CoverArtFetchFailed {
+            };
+            deliver(
+                &cover_art_loaded_tx,
+                CoverArt {
                     cover_art_id,
-                    error: e.to_string(),
-                }),
-            }
+                    cover_art,
+                    requested_size: size,
+                },
+                "cover art",
+            );
         });
     }
 
@@ -623,11 +643,7 @@ impl Logic {
     /// the change, and rolled back if it doesn't.
     fn set_starred(&self, item: StarItem, starred: bool) {
         let tasks = self.session.tasks.clone();
-        let playback_tx = self
-            .session
-            .playback_thread
-            .as_ref()
-            .map(|pt| pt.send_handle());
+        let playback_tx = self.session.playback_thread().map(|pt| pt.send_handle());
 
         self.spawn(async move {
             let Ok(previous) = item.apply(&tasks, starred, playback_tx.as_ref()) else {
@@ -670,10 +686,7 @@ impl Logic {
     /// without a request, so a server without lyrics doesn't report a
     /// failure for every track.
     pub fn request_lyrics(&self, track_id: &TrackId) {
-        if !may_support(
-            self.read_state().open_subsonic_extensions.as_deref(),
-            LYRICS_EXTENSION,
-        ) {
+        if !self.session.tasks.extensions.may_support(LYRICS_EXTENSION) {
             deliver(
                 &self.lyrics_loaded_tx,
                 LyricsData {
@@ -737,13 +750,7 @@ impl Logic {
         let similar_songs_loaded_tx = self.similar_songs_loaded_tx.clone();
 
         self.spawn(async move {
-            let endpoint = similar_endpoint_for(
-                tasks
-                    .read_state()
-                    .open_subsonic_extensions
-                    .as_deref()
-                    .unwrap_or_default(),
-            );
+            let endpoint = similar_endpoint_for(&tasks.extensions);
             let client = &tasks.client;
             let result = match endpoint {
                 SimilarEndpoint::SonicSimilarTracks => {
@@ -849,21 +856,11 @@ pub(crate) enum SimilarEndpoint {
     SimilarSongs,
 }
 
-/// The OpenSubsonic extension that provides `getLyricsBySongId`.
-const LYRICS_EXTENSION: &str = "songLyrics";
-
-/// Whether the server may support the extension `name`, given its
-/// advertised `extensions`: it does if it advertises it, and it may while
-/// its extensions aren't known yet.
-fn may_support(extensions: Option<&[bs::OpenSubsonicExtension]>, name: &str) -> bool {
-    extensions.is_none_or(|extensions| extensions.iter().any(|e| e.name == name))
-}
-
 /// Selects the similar-songs endpoint based on the server's advertised
 /// OpenSubsonic extensions: `getSonicSimilarTracks` when `sonicSimilarity` is
-/// advertised, `getSimilarSongs` otherwise.
-pub(crate) fn similar_endpoint_for(extensions: &[bs::OpenSubsonicExtension]) -> SimilarEndpoint {
-    if extensions.iter().any(|e| e.name == "sonicSimilarity") {
+/// known to be advertised, `getSimilarSongs` otherwise.
+pub(crate) fn similar_endpoint_for(extensions: &ServerExtensions) -> SimilarEndpoint {
+    if extensions.supports(SONIC_SIMILARITY_EXTENSION) {
         SimilarEndpoint::SonicSimilarTracks
     } else {
         SimilarEndpoint::SimilarSongs
@@ -898,14 +895,15 @@ impl Logic {
             .is_some_and(|since| since.elapsed() > LOADING_INDICATOR_DELAY)
     }
 
-    pub fn has_loaded_all_tracks(&self) -> bool {
-        self.read_state().library.has_loaded_all_tracks()
+    /// Whether the library has been loaded, from the cache or the server.
+    pub fn is_library_loaded(&self) -> bool {
+        self.read_state().library.is_loaded()
     }
 
     /// Why the library couldn't be loaded, from either the cache or the
     /// server, if it couldn't. Frontends show this in place of the library.
     pub fn library_load_error(&self) -> Option<String> {
-        self.read_state().library_load_error.clone()
+        self.session.library_load_error.clone()
     }
 
     /// Read access to the library. The logic can't change the library while
@@ -935,8 +933,7 @@ impl Logic {
         tracing::debug!("Sort order set to {order:?}");
         let current_track = {
             let mut st = self.write_state();
-            st.sort_order = order;
-            st.library.resort(order);
+            st.library.set_sort_order(order);
             st.current_track_and_position
                 .as_ref()
                 .map(|t| t.track_id.clone())
@@ -945,7 +942,7 @@ impl Logic {
     }
 
     pub fn get_sort_order(&self) -> SortOrder {
-        self.read_state().sort_order
+        self.read_state().library.sort_order()
     }
 
     pub fn get_volume(&self) -> f32 {
@@ -1074,7 +1071,8 @@ impl Logic {
     /// everything that belonged to the previous server, and re-fetches.
     pub fn reload_library(&mut self, server: Server) {
         // Replacing the session retires it, so that none of its tasks touch
-        // the state from here on, and shuts down its playback thread.
+        // the state from here on, shuts down its playback thread, and drops
+        // what it knew about the server.
         self.session = Session::new(
             server,
             self.library_cache_dir.as_deref(),
@@ -1108,7 +1106,7 @@ impl Logic {
 
     /// Sends a message to the playback thread, if it is running.
     fn send_to_playback(&self, message: LogicToPlaybackMessage) {
-        if let Some(pt) = &self.session.playback_thread {
+        if let Some(pt) = self.session.playback_thread() {
             pt.send(message);
         }
     }
@@ -1186,22 +1184,57 @@ mod tests {
 
         logic.update();
 
-        assert!(logic.session.playback_thread.is_some());
+        assert!(logic.session.playback_thread().is_some());
         assert!(logic.read_state().queue.is_loading(&track_id));
     }
 
+    /// A refused play leaves the queue where it was, rather than moving it to
+    /// a track that never plays.
     #[test]
-    fn play_is_refused_while_the_server_is_unreachable() {
-        let (logic, quiet) = quiet_logic();
-        logic.write_state().server_unreachable = Some("connection refused".into());
+    fn play_is_refused_without_moving_the_queue_while_the_server_is_unreachable() {
+        let (mut logic, quiet) = quiet_logic();
+        let tracks: Vec<TrackId> = ["t1", "t2", "t3"].map(|t| TrackId(t.into())).into();
+        logic.set_queue_order(tracks.clone(), 1);
+        logic.session.connection = Connection::Unreachable("connection refused".into());
 
-        logic.schedule_play_track(&TrackId("t".into()));
+        logic.handle(LogicRequestMessage::Next);
+        logic.handle(LogicRequestMessage::Previous);
+        logic.handle(LogicRequestMessage::NextGroup);
+        logic.request_play_track(&tracks[2], PlayPick::Anchor);
 
         let st = logic.read_state();
+        assert_eq!(st.queue.ordered_tracks(), tracks);
+        assert_eq!(st.queue.current_index(), 1);
+        assert!(st.queue.current_target().is_none());
+        assert!(!st.queue.has_pending_play());
+        let errors = quiet.errors();
+        assert_eq!(errors.len(), 4);
+        assert!(
+            errors
+                .iter()
+                .all(|e| matches!(e, LogicError::ServerUnreachable { .. }))
+        );
+    }
+
+    /// A play requested while connecting waits for the connection, and is
+    /// cancelled if the server turns out to be unreachable.
+    #[test]
+    fn an_unreachable_server_cancels_a_pending_play() {
+        let (mut logic, _quiet) = quiet_logic();
+        logic.schedule_play_track(&TrackId("t".into()));
+        assert!(logic.read_state().queue.has_pending_play());
+
+        logic
+            .session
+            .tasks
+            .notify(Internal::Unreachable("offline".into()));
+        logic.update();
+
         assert!(matches!(
-            quiet.errors().as_slice(),
-            [LogicError::PlaybackUnavailable { .. }]
+            logic.session.connection,
+            Connection::Unreachable(_)
         ));
+        let st = logic.read_state();
         assert!(!st.queue.has_pending_play());
         assert!(st.queue.current_target().is_none());
     }
@@ -1328,7 +1361,7 @@ mod tests {
         logic.write_state().queue.play_target(TrackLoadMode::Play);
         logic
             .playback_event_tx
-            .send(PlaybackToLogicMessage::PlaybackUnavailable(
+            .send(PlaybackToLogicMessage::AudioUnavailable(
                 "no audio device".into(),
             ))
             .unwrap();
@@ -1346,13 +1379,14 @@ mod tests {
     fn reloading_drops_everything_from_the_previous_server() {
         let (mut logic, _server) = quiet_logic();
         let new_server = MockServer::never_responding();
-        {
-            let mut st = logic.write_state();
-            st.open_subsonic_extensions = Some(vec![extension("sonicSimilarity")]);
-            st.server_unreachable = Some("offline".into());
-            st.library_load_error = Some("offline".into());
-            st.playback_mode = PlaybackMode::Shuffle;
-        }
+        logic
+            .session
+            .tasks
+            .extensions
+            .set(vec![extension(SONIC_SIMILARITY_EXTENSION)]);
+        logic.session.connection = Connection::Unreachable("offline".into());
+        logic.session.library_load_error = Some("offline".into());
+        logic.write_state().playback_mode = PlaybackMode::Shuffle;
 
         logic.reload_library(Server {
             base_url: new_server.base_url().to_string(),
@@ -1361,12 +1395,17 @@ mod tests {
             transcode: true,
         });
 
-        let st = logic.read_state();
-        assert!(st.open_subsonic_extensions.is_none());
-        assert!(st.server_unreachable.is_none());
-        assert!(st.library_load_error.is_none());
+        assert!(
+            !logic
+                .session
+                .tasks
+                .extensions
+                .supports(SONIC_SIMILARITY_EXTENSION)
+        );
+        assert!(matches!(logic.session.connection, Connection::Connecting));
+        assert!(logic.library_load_error().is_none());
         // Settings survive the switch.
-        assert_eq!(st.playback_mode, PlaybackMode::Shuffle);
+        assert_eq!(logic.get_playback_mode(), PlaybackMode::Shuffle);
         assert!(logic.session.tasks.transcode);
     }
 
@@ -1393,13 +1432,40 @@ mod tests {
         assert_eq!(fetches, 2);
     }
 
+    /// A failed fetch is answered too, so that the requester knows it can
+    /// try again.
+    #[test]
+    fn a_failed_cover_art_fetch_is_delivered_without_an_image() {
+        // `getCoverArt` isn't stubbed, so the fetch fails.
+        let server = MockServer::spawn();
+        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
+        let cover_art_id = CoverArtId("c".into());
+
+        logic.request_cover_art(&cover_art_id, Some(64));
+
+        let delivered = receivers
+            .cover_art_loaded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the cover art delivery should arrive");
+        assert_eq!(delivered.cover_art_id, cover_art_id);
+        assert_eq!(delivered.requested_size, Some(64));
+        assert!(delivered.cover_art.is_none());
+        assert!(receivers.error_rx.try_iter().any(
+            |e| matches!(e, LogicError::CoverArtFetchFailed { cover_art_id, .. } if cover_art_id.0 == "c")
+        ));
+    }
+
     /// A server whose extensions don't include lyrics isn't asked for them,
     /// so it doesn't report a failure for every track played.
     #[test]
     fn lyrics_are_not_fetched_from_a_server_without_the_extension() {
         let server = MockServer::spawn();
         let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
-        logic.write_state().open_subsonic_extensions = Some(vec![extension("sonicSimilarity")]);
+        logic
+            .session
+            .tasks
+            .extensions
+            .set(vec![extension(SONIC_SIMILARITY_EXTENSION)]);
 
         logic.request_lyrics(&TrackId("t".into()));
         let delivered = receivers
@@ -1424,20 +1490,33 @@ mod tests {
 
     #[test]
     fn test_similar_endpoint_selection_by_capability() {
-        // No extensions → fall back to getSimilarSongs.
-        assert_eq!(similar_endpoint_for(&[]), SimilarEndpoint::SimilarSongs);
+        let advertising = |names: &[&str]| {
+            let extensions = ServerExtensions::default();
+            extensions.set(names.iter().map(|name| extension(name)).collect());
+            extensions
+        };
+
+        // Unknown extensions → fall back to getSimilarSongs.
+        assert_eq!(
+            similar_endpoint_for(&ServerExtensions::default()),
+            SimilarEndpoint::SimilarSongs
+        );
+
+        // No extensions → getSimilarSongs.
+        assert_eq!(
+            similar_endpoint_for(&advertising(&[])),
+            SimilarEndpoint::SimilarSongs
+        );
 
         // Unrelated extensions → still getSimilarSongs.
-        let unrelated = [extension("lyrics"), extension("artwork")];
         assert_eq!(
-            similar_endpoint_for(&unrelated),
+            similar_endpoint_for(&advertising(&["lyrics", "artwork"])),
             SimilarEndpoint::SimilarSongs
         );
 
         // Advertising sonicSimilarity → getSonicSimilarTracks.
-        let sonic = [extension("lyrics"), extension("sonicSimilarity")];
         assert_eq!(
-            similar_endpoint_for(&sonic),
+            similar_endpoint_for(&advertising(&["lyrics", SONIC_SIMILARITY_EXTENSION])),
             SimilarEndpoint::SonicSimilarTracks
         );
     }
@@ -1470,7 +1549,7 @@ mod tests {
         let server = MockServer::spawn();
         server.respond(endpoint, fields);
         let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
-        logic.write_state().open_subsonic_extensions = Some(extensions);
+        logic.session.tasks.extensions.set(extensions);
         (logic, receivers.similar_songs_loaded_rx, server)
     }
 

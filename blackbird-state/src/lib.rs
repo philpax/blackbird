@@ -10,14 +10,45 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 
+/// Defines an ID newtype over a [`SmolStr`], which serializes as the bare
+/// string and displays as it.
+macro_rules! id_type {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            Hash,
+            PartialOrd,
+            Ord,
+            serde::Serialize,
+            serde::Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub smol_str::SmolStr);
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
 mod album;
 pub use album::{Album, AlbumId};
 
-mod artist;
-pub use artist::ArtistId;
+id_type! {
+    /// An artist ID.
+    ArtistId
+}
 
-mod cover_art;
-pub use cover_art::CoverArtId;
+id_type! {
+    /// A cover art ID.
+    CoverArtId
+}
 
 mod group;
 pub use group::Group;

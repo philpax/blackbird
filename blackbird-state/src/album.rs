@@ -7,14 +7,9 @@ use crate::{ArtistId, CoverArtId, bs};
 /// maximum the endpoint allows.
 const ALBUM_LIST_PAGE_SIZE: usize = 500;
 
-/// An album ID.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AlbumId(pub SmolStr);
-impl std::fmt::Display for AlbumId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
+id_type! {
+    /// An album ID.
+    AlbumId
 }
 
 /// An album, as `blackbird` cares about it.

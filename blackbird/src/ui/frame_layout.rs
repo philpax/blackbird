@@ -239,7 +239,7 @@ impl FrameLayout {
     /// Plans the frame for the app's current state in a terminal of `size`.
     pub fn compute(app: &App, size: Rect, cells: CellMetrics) -> Self {
         let main = layout::split_main(size);
-        let is_loading = !app.logic.has_loaded_all_tracks();
+        let is_loading = !app.logic.is_library_loaded();
         let focus = app.focus();
         let sidebar_settings = app.config.sidebar();
         let empty_sidebar = sidebar_settings.components().is_empty();
@@ -689,7 +689,7 @@ mod tests {
     fn nothing_hidden_by_the_loading_screen_is_clickable() {
         let mut app = test_app();
         app.config.sidebar_mut().enabled = true;
-        app.logic.set_has_loaded_all_tracks(false);
+        app.logic.set_library_loaded(false);
         let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         assert_eq!(layout.content, MainContent::Loading);
         assert_eq!(layout.sidebar, None);

@@ -228,8 +228,8 @@ impl PlaybackController {
     }
 
     /// Stops playback and clears both the current and next slots. The
-    /// position is reported as zero in the broadcast for parity with the
-    /// previous behavior.
+    /// position is reported as zero, as a stopped track starts again from
+    /// the beginning when it is played.
     pub fn stop(&self) {
         let (track_id, broadcast) = {
             let mut state = self.state.lock().unwrap();

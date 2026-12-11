@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use blackbird_state::TrackId;
-use blackbird_subsonic::OpenSubsonicExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -122,8 +121,10 @@ impl std::fmt::Display for PlaybackMode {
     }
 }
 
-/// Everything the logic knows, shared with its tasks behind a lock. Frontends
-/// read it through the accessors on [`Logic`](crate::Logic).
+/// The settings, library, queue, and playback, shared with the logic's tasks
+/// behind a lock. Frontends read it through the accessors on
+/// [`Logic`](crate::Logic). What belongs to the connection to a server lives
+/// in its [`Session`](crate::session::Session) instead.
 pub(crate) struct AppState {
     pub library: Library,
 
@@ -133,26 +134,13 @@ pub(crate) struct AppState {
     pub scroll_target: Option<TrackId>,
     pub playback_state: PlaybackState,
     pub playback_mode: PlaybackMode,
-    pub sort_order: SortOrder,
     pub queue: QueueState,
     pub audio: AudioSettings,
 
     pub scrobble_state: ScrobbleState,
-
-    /// The OpenSubsonic extensions advertised by the server, fetched at
-    /// library load/reload: `None` until the fetch finishes, and empty for
-    /// servers that don't support the `getOpenSubsonicExtensions` endpoint.
-    pub open_subsonic_extensions: Option<Vec<OpenSubsonicExtension>>,
-
-    /// Why the server couldn't be reached, if it couldn't. The library may
-    /// still be shown from the cache, but tracks can't be played.
-    pub server_unreachable: Option<String>,
-
-    /// Why the library couldn't be loaded, from either the cache or the
-    /// server, if it couldn't. Frontends show this instead of the library.
-    pub library_load_error: Option<String>,
 }
 
+#[cfg(test)]
 impl Default for AppState {
     fn default() -> Self {
         Self::new(
@@ -173,24 +161,20 @@ impl AppState {
         playback_mode: PlaybackMode,
     ) -> Self {
         Self {
-            library: Library::default(),
+            library: Library::new(sort_order),
             current_track_and_position: None,
             scroll_target: None,
             playback_state: PlaybackState::Stopped,
             playback_mode,
-            sort_order,
             queue: QueueState::new(),
             audio,
             scrobble_state: ScrobbleState::default(),
-            open_subsonic_extensions: None,
-            server_unreachable: None,
-            library_load_error: None,
         }
     }
 
     /// The same settings, with everything loaded from the server dropped.
     pub(crate) fn for_new_server(&self) -> Self {
-        Self::new(self.audio, self.sort_order, self.playback_mode)
+        Self::new(self.audio, self.library.sort_order(), self.playback_mode)
     }
 }
 

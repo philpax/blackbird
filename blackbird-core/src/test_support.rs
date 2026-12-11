@@ -32,20 +32,18 @@ impl LogicArgs {
 /// Setters for tests that need the logic in a particular state.
 impl Logic {
     /// Marks the library loaded (or not), whatever it holds.
-    pub fn set_has_loaded_all_tracks(&self, loaded: bool) {
-        self.write_state().library.set_has_loaded_all_tracks(loaded);
+    pub fn set_library_loaded(&self, loaded: bool) {
+        self.write_state().library.set_loaded(loaded);
     }
 
     /// Replaces the library with `raw`.
     pub fn replace_library(&self, raw: RawLibrary) {
-        let mut st = self.write_state();
-        let sort_order = st.sort_order;
-        st.library.replace(raw.build(), sort_order, None);
+        self.write_state().library.replace(raw.build(), None);
     }
 
-    /// Marks a requested track as loading since `since`, or nothing as
-    /// loading.
-    pub fn set_started_loading_track(&self, since: Option<Instant>) {
+    /// Marks a requested play as pending since `since`, or nothing as
+    /// pending.
+    pub fn set_play_pending_since(&self, since: Option<Instant>) {
         self.write_state().queue.set_play_pending_since(since);
     }
 

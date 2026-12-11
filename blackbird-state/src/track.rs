@@ -3,14 +3,9 @@ use smol_str::SmolStr;
 
 use crate::{AlbumId, bs};
 
-/// A track ID.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TrackId(pub SmolStr);
-impl std::fmt::Display for TrackId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
+id_type! {
+    /// A track ID.
+    TrackId
 }
 
 /// A track, as `blackbird` cares about it.

@@ -31,7 +31,7 @@ pub enum LogicError {
         error: String,
     },
     /// A track couldn't be played because the server is unreachable.
-    PlaybackUnavailable {
+    ServerUnreachable {
         error: String,
     },
     CoverArtFetchFailed {
@@ -88,7 +88,7 @@ impl fmt::Display for LogicError {
                 f,
                 "refresh the library, so the cached library shown may be out of date: {error}"
             ),
-            LogicError::PlaybackUnavailable { error } => {
+            LogicError::ServerUnreachable { error } => {
                 write!(f, "play a track, as the server is unreachable: {error}")
             }
             LogicError::CoverArtFetchFailed {
@@ -202,15 +202,11 @@ impl ErrorReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SortOrder, test_support::raw_library};
+    use crate::test_support::raw_library;
 
     fn library() -> Library {
         let mut library = Library::default();
-        library.replace(
-            raw_library(&[("a1", &["t1"])]).build(),
-            SortOrder::Alphabetical,
-            None,
-        );
+        library.replace(raw_library(&[("a1", &["t1"])]).build(), None);
         library
     }
 

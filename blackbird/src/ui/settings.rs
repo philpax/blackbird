@@ -1421,12 +1421,12 @@ mod tests {
         for action in [Action::Select, Action::Select] {
             handle_action(&mut app, action);
         }
-        assert!(app.logic.has_loaded_all_tracks());
+        assert!(app.logic.is_library_loaded());
 
         for action in [Action::Select, Action::Char('x'), Action::Select] {
             handle_action(&mut app, action);
         }
-        assert!(!app.logic.has_loaded_all_tracks());
+        assert!(!app.logic.is_library_loaded());
         // The new server is saved at once.
         let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
         assert_eq!(

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::fs::write_atomic;
+
 /// Filename of the config file inside the platform config dir.
 pub const CONFIG_FILENAME: &str = "config.toml";
 
@@ -47,7 +49,8 @@ pub fn load_from<T: Default + DeserializeOwned>(path: &Path) -> Result<T, Config
 }
 
 /// Serializes `config` to TOML and writes it to [`path()`], creating the
-/// parent directory if needed.
+/// parent directory if needed. The file is replaced atomically, so that a
+/// crash or another instance mid-write never leaves a truncated config.
 ///
 /// # Errors
 ///
@@ -68,7 +71,7 @@ pub fn save_to<T: Serialize>(path: &Path, config: &T) -> Result<(), ConfigError>
         std::fs::create_dir_all(parent)
             .map_err(|e| ConfigError::new(path, ConfigErrorKind::CreateDir(e)))?;
     }
-    std::fs::write(path, contents)
+    write_atomic(path, contents.as_bytes())
         .map_err(|e| ConfigError::new(path, ConfigErrorKind::Write(e)))?;
     tracing::info!("saved config to {}", path.display());
     Ok(())

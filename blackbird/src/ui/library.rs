@@ -711,7 +711,7 @@ pub fn draw_in_frame(frame: &mut Frame, app: &mut App, outer: Rect) {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, inner: Rect) {
-    if !app.logic.has_loaded_all_tracks() {
+    if !app.logic.is_library_loaded() {
         // Check if the initial fetch failed (server unreachable, auth error, etc.).
         if let Some(error) = app.logic.library_load_error() {
             draw_connection_error(frame, &app.palette, &error, app.config_path(), inner);

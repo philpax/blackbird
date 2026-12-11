@@ -140,12 +140,12 @@ impl InitialFetch {
     /// enhancement, and the error is surfaced non-fatally instead.
     async fn fetch_extensions(&self) {
         let result = self.tasks.client.get_open_subsonic_extensions().await;
-        let Some(mut st) = self.tasks.write_state() else {
+        if self.tasks.is_retired() {
             return;
-        };
+        }
         // A server that can't list its extensions is taken to have none, so
         // extension endpoints aren't tried against it.
-        st.open_subsonic_extensions = Some(result.unwrap_or_else(|e| {
+        self.tasks.extensions.set(result.unwrap_or_else(|e| {
             self.tasks
                 .errors
                 .report(LogicError::OpenSubsonicExtensionsFetchFailed {
@@ -187,17 +187,20 @@ impl InitialFetch {
     /// current track. Returns `false` if this run is stale.
     async fn apply(&self, fetched: FetchAllOutput) -> bool {
         // Build the library without holding the lock, as it takes a while;
-        // only carrying over the old library's state has to happen under it.
-        let sort_order = self.tasks.read_state().sort_order;
-        let mut library = run_blocking(move || Library::from_fetched(fetched, sort_order)).await;
+        // only carrying over the old library's state (including a sort order
+        // changed meanwhile) has to happen under it.
+        let sort_order = self.tasks.read_state().library.sort_order();
+        let mut library = run_blocking(move || {
+            let mut library = Library::new(sort_order);
+            library.populate(fetched);
+            library
+        })
+        .await;
 
         let previous = {
             let Some(mut st) = self.tasks.write_state() else {
                 return false;
             };
-            if st.sort_order != sort_order {
-                library.resort(st.sort_order);
-            }
             let playing = st
                 .current_track_and_position
                 .as_ref()
@@ -205,7 +208,7 @@ impl InitialFetch {
             // A track that is being restored hasn't started playing yet, but
             // its details (fetched by the restore) should be kept too.
             let anchor = st.queue.current_target().cloned().or(playing);
-            library.carry_over_from(&st.library, st.sort_order, anchor.as_ref());
+            library.carry_over_from(&st.library, anchor.as_ref());
             let previous = std::mem::replace(&mut st.library, library);
 
             queue::recompute_queue_on_state(&mut st, anchor.as_ref());
@@ -231,37 +234,28 @@ impl InitialFetch {
         playback_tx
     }
 
-    /// Reports that the server couldn't be reached at all.
+    /// Reports that the server couldn't be reached at all. The main thread
+    /// then refuses plays, and cancels any made before the connection failed.
     fn report_unreachable(&self, error: bs::ClientError, has_library: bool) {
-        {
-            let Some(mut st) = self.tasks.write_state() else {
-                return;
-            };
-            // Without a server, tracks can't be played. Refuse further play
-            // requests, and cancel any made before the connection failed.
-            st.server_unreachable = Some(error.to_string());
-            if st.queue.has_pending_play()
-                && let Some((track_id, request_id)) = st.queue.claimed_target()
-            {
-                queue::release_target(&mut st, &track_id, request_id);
-            }
+        if self.tasks.is_retired() {
+            return;
         }
+        self.tasks.notify(Internal::Unreachable(error.to_string()));
         self.report_failure(error, has_library);
     }
 
     fn report_failure(&self, error: bs::ClientError, has_library: bool) {
-        let Some(mut st) = self.tasks.write_state() else {
+        if self.tasks.is_retired() {
             return;
-        };
+        }
         let error = error.to_string();
         if has_library {
-            drop(st);
             self.tasks
                 .errors
                 .report(LogicError::LibraryRefreshFailed { error });
         } else {
-            st.library_load_error = Some(error.clone());
-            drop(st);
+            self.tasks
+                .notify(Internal::LibraryLoadFailed(error.clone()));
             self.tasks
                 .errors
                 .report(LogicError::InitialFetchFailed { error });
@@ -502,7 +496,17 @@ mod tests {
             errors(&h.errors_rx).as_slice(),
             [LogicError::LibraryRefreshFailed { .. }]
         ));
-        assert!(h.state.read().unwrap().library_load_error.is_none());
+        let events: Vec<Internal> = h.events.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Internal::Unreachable(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Internal::LibraryLoadFailed(_)))
+        );
         assert_eq!(h.populated_rx.try_iter().count(), 1);
     }
 
@@ -512,9 +516,12 @@ mod tests {
         let h = harness(&unreachable_base_url(), &dir);
         block_on(h.run.run(None));
 
-        let st = h.state.read().unwrap();
-        assert!(!st.library.has_loaded_all_tracks());
-        assert!(st.library_load_error.is_some());
+        assert!(!h.state.read().unwrap().library.is_loaded());
+        assert!(
+            h.events
+                .try_iter()
+                .any(|event| matches!(event, Internal::LibraryLoadFailed(_)))
+        );
         assert!(matches!(
             errors(&h.errors_rx).as_slice(),
             [LogicError::InitialFetchFailed { .. }]
@@ -572,9 +579,7 @@ mod tests {
         h.run.tasks.retire();
         block_on(h.run.run(None));
 
-        let st = h.state.read().unwrap();
-        assert!(!st.library.has_loaded_all_tracks());
-        assert!(st.library_load_error.is_none());
+        assert!(!h.state.read().unwrap().library.is_loaded());
         assert_eq!(errors(&h.errors_rx), []);
         assert_eq!(h.populated_rx.try_iter().count(), 0);
         assert_eq!(h.events.try_iter().count(), 0);
@@ -650,7 +655,7 @@ mod tests {
 
         assert!(!block_on(h.run.apply(fetched(&["t1"]))));
 
-        assert!(!h.state.read().unwrap().library.has_loaded_all_tracks());
+        assert!(!h.state.read().unwrap().library.is_loaded());
         assert_eq!(h.populated_rx.try_iter().count(), 0);
         assert!(!library_replaced(&h.events));
     }
@@ -672,32 +677,5 @@ mod tests {
         let st = h.state.read().unwrap();
         assert!(st.library.track_map[&TrackId("t1".into())].starred);
         assert!(!st.library.track_map[&TrackId("t2".into())].starred);
-    }
-
-    #[test]
-    fn unreachable_server_cancels_a_pending_play() {
-        let dir = TestDir::new();
-        let server = library_server(&["t1", "t2"]);
-        warm_cache(&server, &dir);
-
-        let mut h = harness(&unreachable_base_url(), &dir);
-        h.run.cache = Some(LibraryCache::new(&dir, server.base_url(), "user"));
-        {
-            // As if the user pressed play on the cached library before the
-            // connection failed.
-            let mut st = h.state.write().unwrap();
-            st.queue.claim_target(TrackId("t1".into()));
-            st.queue.play_target(TrackLoadMode::Play);
-        }
-        block_on(h.run.run(None));
-
-        let st = h.state.read().unwrap();
-        assert!(st.server_unreachable.is_some());
-        assert!(!st.queue.has_pending_play());
-        assert!(st.queue.current_target().is_none());
-        assert!(matches!(
-            errors(&h.errors_rx).as_slice(),
-            [LogicError::LibraryRefreshFailed { .. }]
-        ));
     }
 }

@@ -59,13 +59,15 @@ pub struct Library {
     pub(crate) track_map: FxHashMap<TrackId, Track>,
     pub(crate) groups: Vec<Arc<Group>>,
     pub(crate) albums: FxHashMap<AlbumId, Album>,
-    has_loaded_all_tracks: bool,
+    /// The order of `groups`.
+    sort_order: SortOrder,
+    is_loaded: bool,
     generation: LibraryGeneration,
 
     /// The index into `groups` of each album's group.
     album_to_group_index: FxHashMap<AlbumId, usize>,
 
-    // The library's layout when it was last populated. `resort` only reorders
+    // The library's layout when it was last populated. Sorting only reorders
     // the groups, so data keyed by this layout stays valid across re-sorts,
     // and needs only the small `group_positions` to be kept up to date.
     /// The track IDs in populated order; the search index refers to tracks by
@@ -151,8 +153,13 @@ impl Library {
     }
 
     /// Whether the library has been loaded, from the cache or the server.
-    pub fn has_loaded_all_tracks(&self) -> bool {
-        self.has_loaded_all_tracks
+    pub fn is_loaded(&self) -> bool {
+        self.is_loaded
+    }
+
+    /// The order of [`Self::groups`].
+    pub fn sort_order(&self) -> SortOrder {
+        self.sort_order
     }
 
     /// The current state of the library's contents; see
@@ -194,12 +201,24 @@ impl Library {
         self.generation = LibraryGeneration::next();
     }
 
-    pub(crate) fn populate(
+    /// An empty library, whose groups will be in `sort_order`.
+    pub(crate) fn new(sort_order: SortOrder) -> Self {
+        Self {
+            sort_order,
+            ..Self::default()
+        }
+    }
+
+    /// Fills the library with `fetched`, in the library's sort order.
+    pub(crate) fn populate(&mut self, fetched: FetchAllOutput) {
+        self.populate_with(fetched.track_map, fetched.groups, fetched.albums);
+    }
+
+    fn populate_with(
         &mut self,
         track_map: FxHashMap<TrackId, Track>,
         groups: Vec<Arc<Group>>,
         albums: FxHashMap<AlbumId, Album>,
-        sort_order: SortOrder,
     ) {
         self.albums = albums;
         self.track_map = track_map;
@@ -222,45 +241,29 @@ impl Library {
         self.rebuild_word_index();
 
         // Build the order-dependent structures.
-        self.resort(sort_order);
+        self.sort();
 
-        self.has_loaded_all_tracks = true;
+        self.is_loaded = true;
     }
 
     /// Marks the start of a library refresh, from which point local edits are
-    /// tracked so that [`Self::replace`] can carry them over.
+    /// tracked so that [`Self::carry_over_from`] can carry them over.
     pub(crate) fn begin_refresh(&mut self) {
         self.locally_starred_tracks.clear();
         self.locally_played_tracks.clear();
         self.locally_starred_albums.clear();
     }
 
-    /// Builds a library from a fetch.
-    pub(crate) fn from_fetched(fetched: FetchAllOutput, sort_order: SortOrder) -> Self {
-        let mut library = Library::default();
-        library.populate(
-            fetched.track_map,
-            fetched.groups,
-            fetched.albums,
-            sort_order,
-        );
-        library
-    }
-
     /// Takes over the state of `previous` that a fresh fetch doesn't capture,
     /// in preparation for replacing it with this library.
     ///
     /// Local edits made to `previous` since [`Self::begin_refresh`] are
-    /// carried over, as the fetch may predate them. `keep_track` (e.g. the
+    /// carried over, as the fetch may predate them, and so is its sort order,
+    /// which may have changed while this library was built. `keep_track` (e.g. the
     /// track that is currently playing) is kept in `track_map` even if it is no
     /// longer on the server, so that its details remain available until it
     /// stops playing; it won't appear in the library itself.
-    pub(crate) fn carry_over_from(
-        &mut self,
-        previous: &Library,
-        sort_order: SortOrder,
-        keep_track: Option<&TrackId>,
-    ) {
+    pub(crate) fn carry_over_from(&mut self, previous: &Library, keep_track: Option<&TrackId>) {
         self.changed();
         for track_id in &previous.locally_starred_tracks {
             if let (Some(local), Some(track)) = (
@@ -302,8 +305,10 @@ impl Library {
             self.track_map.insert(track_id.clone(), track.clone());
         }
 
-        if play_counts_changed && sort_order == SortOrder::MostPlayed {
-            self.resort(sort_order);
+        if previous.sort_order != self.sort_order {
+            self.set_sort_order(previous.sort_order);
+        } else if play_counts_changed && self.sort_order == SortOrder::MostPlayed {
+            self.sort();
         }
     }
 
@@ -311,14 +316,10 @@ impl Library {
     /// [`Self::carry_over_from`]. Production code builds the new library
     /// outside the state lock instead (see `InitialFetch::apply`).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn replace(
-        &mut self,
-        fetched: FetchAllOutput,
-        sort_order: SortOrder,
-        keep_track: Option<&TrackId>,
-    ) {
-        let mut library = Self::from_fetched(fetched, sort_order);
-        library.carry_over_from(self, sort_order, keep_track);
+    pub(crate) fn replace(&mut self, fetched: FetchAllOutput, keep_track: Option<&TrackId>) {
+        let mut library = Self::new(self.sort_order);
+        library.populate(fetched);
+        library.carry_over_from(self, keep_track);
         *self = library;
     }
 
@@ -332,9 +333,9 @@ impl Library {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_has_loaded_all_tracks(&mut self, loaded: bool) {
+    pub(crate) fn set_loaded(&mut self, loaded: bool) {
         self.changed();
-        self.has_loaded_all_tracks = loaded;
+        self.is_loaded = loaded;
     }
 
     /// Replaces a single track's data, e.g. after re-fetching it to pick up a
@@ -453,10 +454,17 @@ impl Library {
         matches
     }
 
-    /// Resorts the library groups based on the given sort order and rebuilds
-    /// the structures that depend on the order.
-    pub(crate) fn resort(&mut self, order: SortOrder) {
+    /// Sorts the groups in `order` from now on.
+    pub(crate) fn set_sort_order(&mut self, order: SortOrder) {
+        self.sort_order = order;
+        self.sort();
+    }
+
+    /// Sorts the groups in the library's sort order and rebuilds the
+    /// structures that depend on the order.
+    fn sort(&mut self) {
         self.changed();
+        let order = self.sort_order;
         // Sort a permutation of the groups rather than the groups themselves,
         // so that the comparators can use per-group data computed once up
         // front instead of on every comparison.
@@ -800,11 +808,7 @@ mod tests {
     #[test]
     fn changes_move_the_generation_on() {
         let mut library = Library::default();
-        library.replace(
-            fetched(&[("t1", "a1"), ("t2", "a2")]),
-            SortOrder::Alphabetical,
-            None,
-        );
+        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
         let mut seen = vec![library.generation()];
         let mut assert_moved = |library: &Library, change: &str| {
             assert!(!seen.contains(&library.generation()), "{change}");
@@ -815,11 +819,11 @@ mod tests {
         assert_moved(&library, "starring a track");
         library.apply_album_starred(&AlbumId("a1".into()), true);
         assert_moved(&library, "starring an album");
-        library.resort(SortOrder::NewestFirst);
+        library.set_sort_order(SortOrder::NewestFirst);
         assert_moved(&library, "resorting");
         library.update_track(track("t2", "a2"));
         assert_moved(&library, "updating a track");
-        library.set_has_loaded_all_tracks(true);
+        library.set_loaded(true);
         assert_moved(&library, "finishing loading");
 
         // Reading doesn't.
@@ -833,7 +837,7 @@ mod tests {
         let mut library = Library::default();
         let mut output = fetched(&[("t1", "a1"), ("t2", "a2")]);
         output.track_map.get_mut(&tid("t2")).unwrap().artist = Some("Röyksopp".into());
-        library.replace(output, SortOrder::Alphabetical, None);
+        library.replace(output, None);
 
         assert_eq!(library.search("royksopp"), vec![tid("t2")]);
         assert_eq!(library.search("album a1"), vec![tid("t1")]);
@@ -843,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn resort_orders_groups_for_each_sort_order() {
+    fn groups_are_ordered_for_each_sort_order() {
         // (album id, artist, year, created, play count of its one track)
         let specs = [
             ("g1", "beta", Some(2001), "2024-03", Some(10)),
@@ -888,7 +892,7 @@ mod tests {
         }
 
         let mut library = Library::default();
-        library.populate(track_map, groups, albums, SortOrder::Alphabetical);
+        library.populate_with(track_map, groups, albums);
         let order = |library: &Library| -> Vec<String> {
             library
                 .groups
@@ -900,13 +904,13 @@ mod tests {
         // Artist (case-insensitive), then year ascending with no year last, then album.
         assert_eq!(order(&library), ["g4", "g2", "g3", "g1"]);
         // Year descending with no year last, then artist, then album.
-        library.resort(SortOrder::NewestFirst);
+        library.set_sort_order(SortOrder::NewestFirst);
         assert_eq!(order(&library), ["g1", "g4", "g2", "g3"]);
         // Most recently created first.
-        library.resort(SortOrder::RecentlyAdded);
+        library.set_sort_order(SortOrder::RecentlyAdded);
         assert_eq!(order(&library), ["g4", "g1", "g3", "g2"]);
         // Highest average play count first, unplayed last.
-        library.resort(SortOrder::MostPlayed);
+        library.set_sort_order(SortOrder::MostPlayed);
         assert_eq!(order(&library), ["g2", "g1", "g4", "g3"]);
 
         // The derived structures follow the new order.
@@ -927,13 +931,13 @@ mod tests {
         }
         output.albums = albums;
         let mut library = Library::default();
-        library.replace(output, SortOrder::Alphabetical, None);
+        library.replace(output, None);
         assert_eq!(
             library.search("track"),
             vec![tid("t1"), tid("t2"), tid("t3")]
         );
 
-        library.resort(SortOrder::RecentlyAdded);
+        library.set_sort_order(SortOrder::RecentlyAdded);
         assert_eq!(
             library.search("track"),
             vec![tid("t2"), tid("t3"), tid("t1")]
@@ -942,14 +946,28 @@ mod tests {
         assert_eq!(library.track_ids, vec![tid("t2"), tid("t3"), tid("t1")]);
     }
 
+    /// A refreshed library takes the order of the library it replaces,
+    /// which may have changed while it was built.
+    #[test]
+    fn carrying_over_takes_the_previous_sort_order() {
+        let mut output = fetched(&[("t1", "a1"), ("t2", "a2"), ("t3", "a3")]);
+        for (id, created) in [("a1", "2024-01"), ("a2", "2024-03"), ("a3", "2024-02")] {
+            output.albums.get_mut(&AlbumId(id.into())).unwrap().created = created.into();
+        }
+        let previous = Library::new(SortOrder::RecentlyAdded);
+        let mut library = Library::new(SortOrder::Alphabetical);
+        library.populate(output);
+
+        library.carry_over_from(&previous, None);
+
+        assert_eq!(library.sort_order(), SortOrder::RecentlyAdded);
+        assert_eq!(library.track_ids, vec![tid("t2"), tid("t3"), tid("t1")]);
+    }
+
     #[test]
     fn replace_keeps_local_edits_made_during_the_refresh() {
         let mut library = Library::default();
-        library.replace(
-            fetched(&[("t1", "a1"), ("t2", "a2")]),
-            SortOrder::Alphabetical,
-            None,
-        );
+        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
 
         library.begin_refresh();
         library.set_track_starred(&tid("t1"), true);
@@ -960,11 +978,7 @@ mod tests {
         library.set_album_starred(&AlbumId("a2".into()), true);
 
         // The refresh read the server before the edits landed.
-        library.replace(
-            fetched(&[("t1", "a1"), ("t2", "a2")]),
-            SortOrder::Alphabetical,
-            None,
-        );
+        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
 
         assert!(library.track_map[&tid("t1")].starred);
         assert_eq!(library.track_map[&tid("t2")].play_count, Some(5));
@@ -976,13 +990,13 @@ mod tests {
     #[test]
     fn replace_takes_fresh_play_counts_for_tracks_only_starred_during_the_refresh() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1")]), SortOrder::Alphabetical, None);
+        library.replace(fetched(&[("t1", "a1")]), None);
 
         library.begin_refresh();
         library.set_track_starred(&tid("t1"), true);
         let mut refreshed = fetched(&[("t1", "a1")]);
         refreshed.track_map.get_mut(&tid("t1")).unwrap().play_count = Some(42);
-        library.replace(refreshed, SortOrder::Alphabetical, None);
+        library.replace(refreshed, None);
 
         let track = &library.track_map[&tid("t1")];
         assert!(track.starred);
@@ -992,13 +1006,13 @@ mod tests {
     #[test]
     fn replace_takes_server_values_for_edits_before_the_refresh() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1")]), SortOrder::Alphabetical, None);
+        library.replace(fetched(&[("t1", "a1")]), None);
         library.set_track_starred(&tid("t1"), true);
 
         // The edit predates this refresh, so the server's value wins (e.g. the
         // track was unstarred from another client since).
         library.begin_refresh();
-        library.replace(fetched(&[("t1", "a1")]), SortOrder::Alphabetical, None);
+        library.replace(fetched(&[("t1", "a1")]), None);
 
         assert!(!library.track_map[&tid("t1")].starred);
     }
@@ -1006,18 +1020,10 @@ mod tests {
     #[test]
     fn replace_keeps_the_playing_track_available_after_removal() {
         let mut library = Library::default();
-        library.replace(
-            fetched(&[("t1", "a1"), ("t2", "a2")]),
-            SortOrder::Alphabetical,
-            None,
-        );
+        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
 
         library.begin_refresh();
-        library.replace(
-            fetched(&[("t1", "a1")]),
-            SortOrder::Alphabetical,
-            Some(&tid("t2")),
-        );
+        library.replace(fetched(&[("t1", "a1")]), Some(&tid("t2")));
 
         // Still resolvable for the now-playing display...
         assert!(library.track_map.contains_key(&tid("t2")));
@@ -1030,19 +1036,11 @@ mod tests {
     #[test]
     fn replace_drops_removed_tracks_that_are_not_playing() {
         let mut library = Library::default();
-        library.replace(
-            fetched(&[("t1", "a1"), ("t2", "a2")]),
-            SortOrder::Alphabetical,
-            None,
-        );
+        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
         assert_eq!(library.search("track"), vec![tid("t1"), tid("t2")]);
 
         library.begin_refresh();
-        library.replace(
-            fetched(&[("t1", "a1")]),
-            SortOrder::Alphabetical,
-            Some(&tid("t1")),
-        );
+        library.replace(fetched(&[("t1", "a1")]), Some(&tid("t1")));
 
         assert!(!library.track_map.contains_key(&tid("t2")));
         // Cached search results from the old library are discarded.
@@ -1169,11 +1167,11 @@ mod tests {
             .collect();
 
         let mut library = Library::default();
-        library.populate(track_map, groups, albums, SortOrder::Alphabetical);
+        library.populate_with(track_map, groups, albums);
         library
     }
 
-    fn search_ids(library: &mut Library, query: &str) -> Vec<String> {
+    fn search_ids(library: &Library, query: &str) -> Vec<String> {
         library
             .search(query)
             .into_iter()
@@ -1183,35 +1181,35 @@ mod tests {
 
     #[test]
     fn search_finds_track_with_punctuation_in_title() {
-        let mut lib = build_library(&[
+        let lib = build_library(&[
             ("t1", "Mr. Invisible", "Some Artist", "a1", "Album One"),
             ("t2", "Something Else", "Other Artist", "a2", "Album Two"),
         ]);
 
         // The original motivating case.
-        assert_eq!(search_ids(&mut lib, "mr invisible"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "mr invisible"), vec!["t1"]);
         // Punctuation in the query itself is also normalized.
-        assert_eq!(search_ids(&mut lib, "Mr. Invisible"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "Mr. Invisible"), vec!["t1"]);
     }
 
     #[test]
     fn search_matches_both_intra_word_forms() {
-        let mut lib = build_library(&[
+        let lib = build_library(&[
             ("t1", "Thunderstruck", "AC/DC", "a1", "The Razors Edge"),
             ("t2", "Starlight", "Muse", "a2", "Black Holes"),
         ]);
 
         // Collapsed form.
-        assert_eq!(search_ids(&mut lib, "acdc"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "acdc"), vec!["t1"]);
         // Spaced form.
-        assert_eq!(search_ids(&mut lib, "ac dc"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "ac dc"), vec!["t1"]);
         // Original form.
-        assert_eq!(search_ids(&mut lib, "AC/DC"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "AC/DC"), vec!["t1"]);
     }
 
     #[test]
     fn search_intersects_tokens_regardless_of_order() {
-        let mut lib = build_library(&[
+        let lib = build_library(&[
             ("t1", "Invisible Touch", "Genesis", "a1", "Invisible Touch"),
             ("t2", "Mr. Invisible", "Genesis", "a1", "Invisible Touch"),
             (
@@ -1226,70 +1224,67 @@ mod tests {
         // All three tracks are on the "Invisible Touch" album, so all three
         // index the word "invisible". Adding "mr" narrows to t2 only, and
         // order of the query tokens should not matter.
-        let forward = search_ids(&mut lib, "mr invisible");
-        let reverse = search_ids(&mut lib, "invisible mr");
+        let forward = search_ids(&lib, "mr invisible");
+        let reverse = search_ids(&lib, "invisible mr");
         assert_eq!(forward, vec!["t2"]);
         assert_eq!(forward, reverse);
     }
 
     #[test]
     fn search_uses_prefix_matching_per_token() {
-        let mut lib = build_library(&[
+        let lib = build_library(&[
             ("t1", "Invisible Touch", "Genesis", "a1", "Invisible Touch"),
             ("t2", "Mr. Invisible", "Genesis", "a1", "Invisible Touch"),
         ]);
 
         // Prefix of a word matches.
-        let mut got = search_ids(&mut lib, "invis");
+        let mut got = search_ids(&lib, "invis");
         got.sort();
         assert_eq!(got, vec!["t1", "t2"]);
         // A non-prefix substring does not match (this is the intentional
         // semantic change from the previous substring-on-full-haystack
         // behavior).
-        assert!(search_ids(&mut lib, "sible").is_empty());
+        assert!(search_ids(&lib, "sible").is_empty());
     }
 
     #[test]
     fn search_folds_diacritics_both_sides() {
-        let mut lib = build_library(&[
+        let lib = build_library(&[
             ("t1", "Eple", "Röyksopp", "a1", "Melody A.M."),
             ("t2", "Starálfur", "Sigur Rós", "a2", "Takk..."),
         ]);
 
         // Indexed with diacritics, queried without: the motivating case.
-        assert_eq!(search_ids(&mut lib, "royksopp"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "royksopp"), vec!["t1"]);
         // Indexed with diacritics, queried with diacritics: also works.
-        assert_eq!(search_ids(&mut lib, "Röyksopp"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "Röyksopp"), vec!["t1"]);
         // Works across tokens: "Sigur Rós" is indexed with the fold applied.
-        assert_eq!(search_ids(&mut lib, "sigur ros"), vec!["t2"]);
+        assert_eq!(search_ids(&lib, "sigur ros"), vec!["t2"]);
         // And so is the track title ("Starálfur" -> "staralfur").
-        assert_eq!(search_ids(&mut lib, "staralfur"), vec!["t2"]);
+        assert_eq!(search_ids(&lib, "staralfur"), vec!["t2"]);
     }
 
     #[test]
     fn search_folds_unicode_lookalikes() {
-        let mut lib = build_library(&[
+        let lib = build_library(&[
             ("t1", "i\u{2019}m the president", "Artist", "a1", "Album"),
             ("t2", "rock\u{2014}n\u{2014}roll", "Band", "a2", "Album Two"),
         ]);
 
         // Curly apostrophe in the title, ASCII apostrophe in the query.
-        assert_eq!(search_ids(&mut lib, "i'm the president"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "i'm the president"), vec!["t1"]);
         // And the reverse: ASCII in title is not present here, but curly
         // apostrophe in the query should also find the curly-apostrophe title.
-        assert_eq!(search_ids(&mut lib, "i\u{2019}m the president"), vec!["t1"]);
+        assert_eq!(search_ids(&lib, "i\u{2019}m the president"), vec!["t1"]);
         // Em dash (U+2014) in the title, ASCII hyphen in the query.
-        assert_eq!(search_ids(&mut lib, "rock-n-roll"), vec!["t2"]);
+        assert_eq!(search_ids(&lib, "rock-n-roll"), vec!["t2"]);
         // Em dash in the query as well.
-        assert_eq!(
-            search_ids(&mut lib, "rock\u{2014}n\u{2014}roll"),
-            vec!["t2"]
-        );
+        assert_eq!(search_ids(&lib, "rock\u{2014}n\u{2014}roll"), vec!["t2"]);
     }
 
     #[test]
     fn search_returns_empty_for_no_match() {
-        let mut lib = build_library(&[("t1", "Hello World", "Artist", "a1", "Album")]);
-        assert!(search_ids(&mut lib, "xyz").is_empty());
+        let lib = build_library(&[("t1", "Hello World", "Artist", "a1", "Album")]);
+        assert!(search_ids(&lib, "xyz").is_empty());
     }
 }

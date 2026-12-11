@@ -9,12 +9,9 @@
 //! The format version is part of the file name, so a build with a different
 //! format simply doesn't see files written by another build. Any file that
 //! fails to decode is treated as a cache miss.
-use std::{
-    io::Write as _,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::path::{Path, PathBuf};
 
+use blackbird_shared::fs::write_atomic;
 use blackbird_state::RawLibrary;
 
 /// The version of the cache format. Bump this whenever [`RawLibrary`] or any
@@ -66,56 +63,17 @@ impl LibraryCache {
     /// Atomically replaces the cache with `encoded`, which must have been
     /// produced by [`encode`].
     pub fn store(&self, encoded: &[u8]) -> Result<(), LibraryCacheError> {
-        let write_error = |error| LibraryCacheError::Write {
-            path: self.path.clone(),
-            error,
-        };
-
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(|error| LibraryCacheError::CreateDir {
             path: dir.to_owned(),
             error,
         })?;
 
-        // Write to a temporary file in the same directory and rename it over
-        // the cache, so that a crash mid-write never leaves a truncated cache.
-        // The temporary file is unique to this write, so that concurrent
-        // writers (e.g. two instances of the app) can't interleave their
-        // writes; the last rename wins.
-        static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let mut temp_path = self.path.clone().into_os_string();
-        temp_path.push(format!(
-            ".{}-{}.tmp",
-            std::process::id(),
-            WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let temp_path = PathBuf::from(temp_path);
-        let result = (|| {
-            let mut file = std::fs::File::create(&temp_path)?;
-            file.write_all(encoded)?;
-            file.sync_all()?;
-            std::fs::rename(&temp_path, &self.path)?;
-            sync_dir(dir)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        result.map_err(write_error)
+        write_atomic(&self.path, encoded).map_err(|error| LibraryCacheError::Write {
+            path: self.path.clone(),
+            error,
+        })
     }
-}
-
-/// Makes a rename within `dir` durable. On Unix, a rename is only durable
-/// once the directory itself is synced.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
-/// Makes a rename within `dir` durable. Windows offers no way to sync a
-/// directory; `MoveFileEx`-based renames are journaled by NTFS.
-#[cfg(windows)]
-fn sync_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Encodes `library` in the cache format. The same library always encodes to

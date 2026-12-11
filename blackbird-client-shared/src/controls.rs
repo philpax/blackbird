@@ -136,7 +136,7 @@ impl Controls {
                 PlaybackToLogicMessage::TrackEnded
                 | PlaybackToLogicMessage::FailedToPlayTrack(..)
                 | PlaybackToLogicMessage::FailedToQueueNextTrack(..)
-                | PlaybackToLogicMessage::PlaybackUnavailable(..) => {
+                | PlaybackToLogicMessage::AudioUnavailable(..) => {
                     // The state change that follows these is reported.
                     Ok(())
                 }

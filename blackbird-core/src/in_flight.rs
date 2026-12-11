@@ -2,7 +2,7 @@
 
 use std::{
     hash::Hash,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use rustc_hash::FxHashSet;
@@ -22,14 +22,19 @@ impl<K: Eq + Hash + Clone> InFlight<K> {
     /// returned guard should be held by the request until it completes or
     /// fails; dropping it allows the next request for `key`.
     pub fn begin(&self, key: K) -> Option<InFlightGuard<K>> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(key.clone())
-            .then(|| InFlightGuard {
-                in_flight: self.clone(),
-                key,
-            })
+        self.keys().insert(key.clone()).then(|| InFlightGuard {
+            in_flight: self.clone(),
+            key,
+        })
+    }
+}
+
+impl<K> InFlight<K> {
+    /// Locks the keys. A poisoned lock means that another request panicked
+    /// while holding it; every change to the set is a single insertion or
+    /// removal, so it is still consistent, and the requests carry on.
+    fn keys(&self) -> MutexGuard<'_, FxHashSet<K>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -41,13 +46,7 @@ pub(crate) struct InFlightGuard<K: Eq + Hash> {
 
 impl<K: Eq + Hash> Drop for InFlightGuard<K> {
     fn drop(&mut self) {
-        // A poisoned lock means that another request panicked while holding
-        // it; the set is still consistent, so carry on.
-        let mut keys = match self.in_flight.0.lock() {
-            Ok(keys) => keys,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        keys.remove(&self.key);
+        self.in_flight.keys().remove(&self.key);
     }
 }
 
