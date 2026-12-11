@@ -4,6 +4,51 @@ use crate::{Child, Client, ClientResult};
 
 /// Similar-songs functionality.
 impl Client {
+    /// Get a random selection of songs by the artist of the given song,
+    /// album, or artist and by similar artists (`getSimilarSongs`, Subsonic
+    /// 1.11).
+    ///
+    /// The server decides how similarity is computed, typically from external
+    /// metadata services or a similarity plugin.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The ID of the song, album, or artist to find similar songs
+    ///   for.
+    /// * `count` - The maximum number of songs to return. `None` applies the
+    ///   server default (50 per the specification).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the response is not valid.
+    pub async fn get_similar_songs(
+        &self,
+        id: impl Into<String>,
+        count: Option<usize>,
+    ) -> ClientResult<Vec<Child>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SimilarSongsApiResponse {
+            similar_songs: SimilarSongsResponse,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SimilarSongsResponse {
+            #[serde(default)]
+            song: Vec<Child>,
+        }
+
+        Ok(self
+            .request::<SimilarSongsApiResponse>(
+                "getSimilarSongs",
+                &similar_songs_parameters(&id.into(), count),
+            )
+            .await?
+            .similar_songs
+            .song)
+    }
+
     /// Get a random selection of songs by the given artist and similar
     /// artists, organised by ID3 tags (`getSimilarSongs2`, Subsonic 1.11).
     ///
