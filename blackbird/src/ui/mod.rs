@@ -1,4 +1,6 @@
 pub mod album_art_overlay;
+pub(crate) mod frame_layout;
+pub(crate) mod help_bar;
 pub(crate) mod layout;
 pub(crate) mod library;
 pub(crate) mod loading;
@@ -8,6 +10,7 @@ pub(crate) mod now_playing;
 pub(crate) mod panel;
 pub(crate) mod queue;
 pub(crate) mod scroll;
+pub(crate) mod scrub_bar;
 pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
@@ -30,6 +33,8 @@ use crate::{
     cover_art::ArtColorGrid,
     keys,
 };
+
+use frame_layout::{FrameLayout, MainContent};
 
 /// The indicator prefix for a track line in a list view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,10 +216,10 @@ pub(crate) fn framed_block(title: &str, border_color: Color) -> Block<'static> {
 /// Returns the effective background color: either the configured background
 /// or `Color::Reset` (terminal native) when `use_terminal_background` is set.
 pub(crate) fn effective_bg(config: &crate::config::Config) -> Color {
-    if config.layout.use_terminal_background {
+    if config.shared.layout.use_terminal_background {
         Color::Reset
     } else {
-        config.style.general.background().to_color()
+        config.shared.style.general.background().to_color()
     }
 }
 
@@ -306,8 +311,8 @@ pub(crate) fn art_row_spans(
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let size = frame.area();
-    app.terminal_size = size;
-    app.dropdown_rect = now_playing::playback_mode_dropdown_rect(size);
+    layout::refresh_cell_metrics();
+    app.layout = FrameLayout::compute(app, size);
 
     // Fill entire terminal with background color.
     //
@@ -318,161 +323,125 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // loop, this forces a full redraw every frame, preventing artifacts during
     // rapid scrolling.
     let bg_color = effective_bg(&app.config);
-    let fill_style = if app.config.layout.use_terminal_background {
+    let fill_style = if app.config.shared.layout.use_terminal_background {
         Style::default().bg(bg_color).fg(Color::DarkGray)
     } else {
         Style::default().bg(bg_color)
     };
     frame.render_widget(Block::default().style(fill_style), size);
 
-    // Main layout: [NowPlaying] | [Scrub+Volume] | [Content] | [Help].
-    let main = layout::split_main(size);
-
-    let is_loading = !app.logic.has_loaded_all_tracks();
-
-    // Hide the now-playing header and scrub bar while the loading animation is active,
-    // so only the centered flock animation is visible.
-    if !is_loading {
-        now_playing::draw(frame, app, main.now_playing);
-        draw_scrub_bar(frame, app, main.scrub_bar);
+    let main = app.layout.main;
+    // The now-playing header and scrub bar are hidden while the loading
+    // animation is active, so only the centered flock animation is visible.
+    if let Some(scrub) = app.layout.scrub {
+        let now_playing = app.layout.now_playing;
+        now_playing::draw(frame, app, main.now_playing, now_playing.as_ref());
+        scrub_bar::draw(frame, app, &scrub);
     }
 
-    // Plan the whole screen once. Both the draw path and the input paths in
-    // `main.rs` consume the same rects, so draw and hit-testing agree.
-    let layout = layout::layout_for(app, size);
-
-    // Dispatch each visible content component exactly once from this single
-    // point. The modal overlays (playback dropdown, album art, quit dialog)
-    // are drawn separately below by design.
-    for component in layout::visible_components(&layout) {
-        match component {
-            layout::VisibleComponent::MainPanel => {
-                // The library is the main panel for Library and Settings
-                // focus, and for Lyrics-with-sidebar (which renders the
-                // library in the main area). The Settings arm is the same
-                // code path as Library — no special casing.
-                match layout.render_panel {
-                    FocusedPanel::Library | FocusedPanel::Settings => {
-                        // When a sidebar is shown, the library is framed; the
-                        // frame's outer area is `layout.panel` and its inner
-                        // rect is `layout.library`.
-                        if layout.show_sidebar {
-                            let border_color = app.config.style.library.border().to_color();
-                            library::draw_in_frame(frame, app, layout.panel, border_color);
-                        } else {
-                            library::draw(frame, app, layout.panel);
-                        }
-                    }
-                    FocusedPanel::Search => {
-                        let scroll_line = app.search.viewport.line;
-                        let hovered = search::hovered_result_index(
-                            app.panel_mouse_position(),
-                            layout.panel,
-                            scroll_line,
-                        );
-                        search::draw(
-                            frame,
-                            &mut app.search,
-                            &app.config.style,
-                            &app.logic,
-                            hovered,
-                            layout.panel,
-                        );
-                    }
-                    FocusedPanel::Lyrics => {
-                        if app.sidebar.is_empty() {
-                            // The sidebar has no components enabled while
-                            // Lyrics was focused: fall back to the library
-                            // (unframed, since no sidebar is present) with a
-                            // hint that nothing is configured.
-                            library::draw(frame, app, layout.panel);
-                            let hint = Paragraph::new("No sidebar components enabled.").style(
-                                Style::default().fg(app
-                                    .config
-                                    .style
-                                    .library
-                                    .track_duration()
-                                    .to_color()),
-                            );
-                            frame.render_widget(
-                                hint,
-                                Rect::new(
-                                    layout.panel.x + 1,
-                                    layout.panel.y + 1,
-                                    layout.panel.width.saturating_sub(2),
-                                    1,
-                                ),
-                            );
-                        } else {
-                            sidebar::draw_panel(frame, app, layout.panel)
-                        }
-                    }
-                    FocusedPanel::Logs => {
-                        logs::draw(frame, &mut app.logs, &app.config.style, layout.panel);
-                    }
-                    FocusedPanel::Queue => queue::draw(
-                        frame,
-                        &app.queue,
-                        &app.config.style,
-                        &app.logic,
-                        layout.panel,
-                    ),
-                }
+    let panel = app.layout.panel;
+    match app.layout.content {
+        MainContent::Library { framed } | MainContent::LibraryPreview { framed } => {
+            if framed {
+                let border_color = app.config.shared.style.library.border().to_color();
+                library::draw_in_frame(frame, app, panel, border_color);
+            } else {
+                library::draw(frame, app, panel);
             }
-            layout::VisibleComponent::Settings => {
-                if let Some(settings_rect) = layout.settings {
-                    settings::draw(frame, &mut app.settings, &app.config, settings_rect);
-                }
-            }
-            layout::VisibleComponent::LyricsSidebar => {
-                if let Some(sidebar_area) = layout.lyrics_sidebar {
-                    let sidebar_focused = app.focused_panel == FocusedPanel::Lyrics;
-                    sidebar::draw_sidebar(frame, app, sidebar_area, sidebar_focused);
-                }
-            }
-            layout::VisibleComponent::InlineLyrics => {
-                if let Some(inline_area) = layout.inline_lyrics {
-                    draw_inline_lyrics(frame, app, inline_area);
-                }
-            }
+        }
+        MainContent::Loading => library::draw(frame, app, panel),
+        MainContent::EmptySidebar => {
+            library::draw(frame, app, panel);
+            let hint = Paragraph::new(sidebar::EMPTY_SIDEBAR_MESSAGE).style(
+                Style::default().fg(app.config.shared.style.library.track_duration().to_color()),
+            );
+            frame.render_widget(
+                hint,
+                Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1),
+            );
+        }
+        MainContent::Search => {
+            let results = app.layout.search_results;
+            let hovered = search::hovered_result_index(
+                app.panel_mouse_position(),
+                results,
+                app.search.viewport.line,
+            );
+            search::draw(
+                frame,
+                &mut app.search,
+                &app.config.shared.style,
+                &app.logic,
+                hovered,
+                panel,
+            );
+        }
+        MainContent::Sidebar => sidebar::draw_components(frame, app, true),
+        MainContent::Logs => logs::draw(frame, &mut app.logs, &app.config.shared.style, panel),
+        MainContent::Queue => {
+            app.layout.rows.queue_offset = queue::draw(
+                frame,
+                &app.queue,
+                &app.config.shared.style,
+                &app.logic,
+                panel,
+            );
         }
     }
 
-    draw_help_bar(frame, app, main.help_bar);
-
-    // Draw playback mode dropdown if open.
-    if app.playback_mode_dropdown {
-        now_playing::draw_playback_mode_dropdown(frame, app, size);
+    if let Some(settings) = app.layout.settings {
+        app.layout.rows.settings = settings::draw(frame, &app.settings, &app.config, settings.rect);
+    }
+    if let Some(column) = app.layout.sidebar {
+        if app.sidebar.is_empty() {
+            sidebar::draw_empty(frame, app, column.area);
+        } else {
+            let focused = app.focus() == FocusedPanel::Sidebar;
+            sidebar::draw_components(frame, app, focused);
+        }
+    }
+    if let Some(inline_area) = app.layout.inline_lyrics {
+        draw_inline_lyrics(frame, app, inline_area);
     }
 
-    // Draw album art overlay on top of everything if active.
-    if app.album_art_overlay.is_some() {
-        album_art_overlay::draw(frame, app, size);
+    frame.render_widget(
+        Paragraph::new(app.layout.help_bar.line.clone()).style(Style::default().bg(bg_color)),
+        main.help_bar,
+    );
+
+    if let Some(rect) = app.layout.dropdown {
+        now_playing::draw_playback_mode_dropdown(frame, app, rect);
     }
-
-    // Draw quit confirmation dialog on top of everything.
-    if app.quit_confirming {
-        let yes = keys::KEY_CONFIRM_YES.to_smolstr();
-        let no = keys::KEY_CONFIRM_NO.to_smolstr();
-        let prompt = format!("Quit? {yes}/{no}");
-        let popup_width = prompt.len() as u16 + 4; // border (2) + padding (2)
-        let popup_height = 3_u16;
-        let x = size.x + (size.width.saturating_sub(popup_width)) / 2;
-        let y = size.y + (size.height.saturating_sub(popup_height)) / 2;
-        let popup_area = Rect::new(x, y, popup_width, popup_height);
-
-        // Clear the area behind the popup.
-        let clear = Block::default().style(Style::default().bg(bg_color));
-        frame.render_widget(clear, popup_area);
-
-        let popup = Paragraph::new(format!(" {prompt}"))
-            .block(
-                Block::bordered()
-                    .style(Style::default().fg(app.config.style.general.text().to_color())),
-            )
-            .style(Style::default().fg(app.config.style.general.text().to_color()));
-        frame.render_widget(popup, popup_area);
+    if let Some(rect) = app.layout.overlay {
+        album_art_overlay::draw(frame, app, rect);
     }
+    if let Some(rect) = app.layout.quit_dialog {
+        let text_style = Style::default().fg(app.config.shared.style.general.text().to_color());
+        frame.render_widget(Block::default().style(Style::default().bg(bg_color)), rect);
+        frame.render_widget(
+            Paragraph::new(format!(" {}", quit_prompt()))
+                .block(Block::bordered().style(text_style))
+                .style(text_style),
+            rect,
+        );
+    }
+}
+
+/// The quit dialog's prompt.
+fn quit_prompt() -> String {
+    let yes = keys::KEY_CONFIRM_YES.to_smolstr();
+    let no = keys::KEY_CONFIRM_NO.to_smolstr();
+    format!("Quit? {yes}/{no}")
+}
+
+/// The quit dialog, centred in a terminal of `size`.
+pub(crate) fn quit_dialog_rect(size: Rect) -> Rect {
+    // The prompt is padded by a space on each side, inside the border.
+    let width = (quit_prompt().width() as u16 + 4).min(size.width);
+    let height = 3_u16.min(size.height);
+    let x = size.x + (size.width - width) / 2;
+    let y = size.y + (size.height - height) / 2;
+    Rect::new(x, y, width, height)
 }
 
 /// Hashes a string to produce a pleasing, gamma-corrected colour.
@@ -480,149 +449,8 @@ pub fn string_to_color(s: &str) -> Color {
     style_color(shared_style::string_to_hsv(s))
 }
 
-/// The time label rendered at the right edge of the scrub bar:
-/// ` position / duration `. Uses the drag preview ratio when set, matching
-/// the fill shown while dragging, so the label width agrees between render
-/// and hit-testing.
-fn scrub_time_label(app: &App) -> String {
-    let details = app.logic.get_track_display_details();
-    let (position_secs, duration_secs) = details
-        .as_ref()
-        .map(|d| {
-            (
-                d.track_position.as_secs_f32(),
-                d.track_duration.as_secs_f32(),
-            )
-        })
-        .unwrap_or((0.0, 0.0));
-
-    let display_position_secs = if let Some(preview) = app.scrub_preview_ratio {
-        preview.clamp(0.0, 1.0) * duration_secs
-    } else if duration_secs > 0.0 {
-        position_secs
-    } else {
-        0.0
-    };
-
-    let position_str =
-        blackbird_core::util::seconds_to_hms_string(display_position_secs as u32, true);
-    let duration_str = blackbird_core::util::seconds_to_hms_string(duration_secs as u32, true);
-    format!(" {position_str} / {duration_str} ")
-}
-
-fn draw_scrub_bar(frame: &mut Frame, app: &mut App, area: Rect) {
-    let style = &app.config.style;
-    let details = app.logic.get_track_display_details();
-
-    let (position_secs, duration_secs) = details
-        .as_ref()
-        .map(|d| {
-            (
-                d.track_position.as_secs_f32(),
-                d.track_duration.as_secs_f32(),
-            )
-        })
-        .unwrap_or((0.0, 0.0));
-
-    // Use the preview ratio during scrub bar drags for instant visual feedback,
-    // falling back to the playback thread's reported position otherwise.
-    let ratio = if let Some(preview) = app.scrub_preview_ratio {
-        preview.clamp(0.0, 1.0)
-    } else if duration_secs > 0.0 {
-        (position_secs / duration_secs).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let label = scrub_time_label(app);
-    let volume = app.logic.get_volume();
-
-    // Split area: scrub bar | volume slider.
-    let sv = layout::split_scrub_volume(area);
-
-    // The time label sits at the right edge of the scrub bar; the progress
-    // fill occupies the remaining width so its end aligns with the seekable
-    // range (see `handle_scrub_volume_click`).
-    let label_width = label.len() as u16;
-    let bar_width = sv.scrub_bar.width.saturating_sub(label_width);
-
-    // Render the scrub bar with half-block precision. Each column can show
-    // empty, a left-half block (▌), or a full block (█), giving twice the
-    // resolution of the built-in Gauge widget.
-    let filled_half_blocks = (ratio as f64 * bar_width as f64 * 2.0).round() as u16;
-    let full_cols = filled_half_blocks / 2;
-    let has_half = filled_half_blocks % 2 == 1;
-
-    let fg = style.library.track_name_playing().to_color();
-    let bg = effective_bg(&app.config);
-    let buf = frame.buffer_mut();
-    let y = sv.scrub_bar.y;
-
-    for col in 0..bar_width {
-        let x = sv.scrub_bar.x + col;
-        let pos = ratatui::layout::Position::new(x, y);
-        if !sv.scrub_bar.contains(pos) {
-            continue;
-        }
-        let cell = &mut buf[pos];
-        if col < full_cols {
-            cell.set_char('█');
-            cell.set_style(Style::default().fg(fg));
-        } else if col == full_cols && has_half {
-            cell.set_char('▌');
-            cell.set_style(Style::default().fg(fg).bg(bg));
-        } else {
-            cell.set_char(' ');
-            cell.set_style(Style::default().bg(bg));
-        }
-    }
-
-    // Right-align the time label at the end of the scrub bar, just left of
-    // the volume slider. It uses the app background and the default text
-    // colour, so it reads as part of the surrounding chrome rather than an
-    // overlay cut out of the bar.
-    let label_start = sv.scrub_bar.x + sv.scrub_bar.width.saturating_sub(label_width);
-    let label_fg = style.general.text().to_color();
-    for (ci, ch) in label.chars().enumerate() {
-        let x = label_start + ci as u16;
-        let pos = ratatui::layout::Position::new(x, y);
-        if sv.scrub_bar.contains(pos) {
-            let cell = &mut buf[pos];
-            cell.set_char(ch);
-            cell.set_style(Style::default().fg(label_fg).bg(bg));
-        }
-    }
-
-    // Draw volume as a visual slider: "♪ ████░░░░ nn%"
-    let vol_area = sv.volume;
-    let bar_width = (vol_area.width as usize).saturating_sub(layout::VOLUME_BAR_PADDING as usize);
-    let filled = ((volume * bar_width as f32).round() as usize).min(bar_width);
-    let empty = bar_width.saturating_sub(filled);
-
-    let vol_pct = format!("{:3.0}%", volume * 100.0);
-    let vol_active_color = if app.volume_editing {
-        style.library.track_name_playing().to_color()
-    } else {
-        style.library.track_duration().to_color()
-    };
-
-    let vol_line = Line::from(vec![
-        Span::styled("\u{266A} ", Style::default().fg(vol_active_color)),
-        Span::styled(
-            "\u{2588}".repeat(filled),
-            Style::default().fg(vol_active_color),
-        ),
-        Span::styled(
-            "\u{2591}".repeat(empty),
-            Style::default().fg(effective_bg(&app.config)),
-        ),
-        Span::styled(format!(" {vol_pct}"), Style::default().fg(vol_active_color)),
-    ]);
-    frame.render_widget(Paragraph::new(vol_line), vol_area);
-}
-
 fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
-    let style = &app.config.style;
+    let style = &app.config.shared.style;
     let position = app.logic.get_playing_position();
     let lyrics_line = app.lyrics.shared.current_inline_line(position);
 
@@ -664,152 +492,6 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
     // Clear the area first so library content underneath doesn't bleed through.
     frame.render_widget(Clear, area);
     frame.render_widget(paragraph.block(block), area);
-}
-
-/// Handle click on scrub bar or volume slider area.
-pub fn handle_scrub_volume_click(app: &mut App, scrub_area: Rect, x: u16) {
-    // Recompute the scrub bar layout matching draw_scrub_bar.
-    let sv = layout::split_scrub_volume(scrub_area);
-
-    if x >= sv.volume.x && x < sv.volume.x + sv.volume.width {
-        // Click on volume slider: "♪ ████░░░░ nnn%"
-        // The slider bar starts at offset VOLUME_ICON_WIDTH ("♪ ") and ends VOLUME_LABEL_WIDTH before the end (" nnn%")
-        let bar_start = sv.volume.x + layout::VOLUME_ICON_WIDTH;
-        let bar_width = sv.volume.width.saturating_sub(layout::VOLUME_BAR_PADDING);
-        if bar_width > 1 && x >= bar_start && x < bar_start + bar_width {
-            let ratio = (x - bar_start) as f32 / (bar_width - 1) as f32;
-            app.logic.set_volume(ratio.clamp(0.0, 1.0));
-        }
-    } else if x >= sv.scrub_bar.x && x < sv.scrub_bar.x + sv.scrub_bar.width {
-        // The time label owns the right edge of the scrub bar; the seekable
-        // range is the remaining width. Overshoot into the label clamps to
-        // the end of the bar.
-        let label_width = scrub_time_label(app).len() as u16;
-        let interactive = sv.scrub_bar.width.saturating_sub(label_width);
-        if interactive > 0 {
-            let clamped_x = x.min(sv.scrub_bar.x + interactive - 1);
-            let ratio = (clamped_x - sv.scrub_bar.x) as f32 / interactive as f32;
-            // Set preview ratio for instant visual feedback; the actual seek
-            // is deferred until mouse-up via `LogicRequestMessage::SeekImmediate`.
-            app.scrub_preview_ratio = Some(ratio);
-        }
-    }
-}
-
-fn draw_help_bar(frame: &mut Frame, app: &mut App, area: Rect) {
-    let style = &app.config.style;
-
-    let help_entries: &[keys::HelpEntry] = match app.focused_panel {
-        FocusedPanel::Library => keys::LIBRARY_HELP,
-        FocusedPanel::Search => keys::SEARCH_HELP,
-        FocusedPanel::Lyrics => keys::LYRICS_HELP,
-        FocusedPanel::Logs => keys::LOGS_HELP,
-        FocusedPanel::Queue => keys::QUEUE_HELP,
-        FocusedPanel::Settings => keys::settings_help(app.settings.edit_mode()),
-    };
-
-    let mut spans: Vec<Span> = Vec::new();
-    let mut x_pos = area.x + 1; // Account for the leading space.
-    spans.push(Span::raw(" "));
-
-    let highlight = Style::default().fg(style.library.track_name_playing().to_color());
-
-    app.help_bar_items.clear();
-
-    for entry in help_entries {
-        // Hide the queue overlay keybinding when the queue sidebar is active.
-        if app.sidebar.queue_enabled()
-            && matches!(entry, keys::HelpEntry::Single(keys::Action::Queue))
-        {
-            continue;
-        }
-        match entry {
-            keys::HelpEntry::Single(action) => {
-                let Some((key, label)) = action.help_label(&app.logic) else {
-                    continue;
-                };
-                let key_str = String::from(key);
-                let label_str = format!(":{label} ");
-                let item_width = key_str.len() as u16 + label_str.len() as u16;
-
-                app.help_bar_items
-                    .push((x_pos, x_pos + item_width, *action));
-
-                spans.push(Span::styled(key_str, highlight));
-                spans.push(Span::raw(label_str));
-
-                x_pos += item_width;
-            }
-            keys::HelpEntry::Custom(action, desc) => {
-                let Some((key, _)) = action.help_label(&app.logic) else {
-                    continue;
-                };
-                let key_str = String::from(key);
-                let label_str = format!(":{desc} ");
-                let item_width = key_str.len() as u16 + label_str.len() as u16;
-
-                app.help_bar_items
-                    .push((x_pos, x_pos + item_width, *action));
-
-                spans.push(Span::styled(key_str, highlight));
-                spans.push(Span::raw(label_str));
-
-                x_pos += item_width;
-            }
-            keys::HelpEntry::Pair(a, b, desc) => {
-                let la = a.help_label(&app.logic);
-                let lb = b.help_label(&app.logic);
-
-                let (key_a_str, key_b_str) = match (&la, &lb) {
-                    (Some((ka, _)), Some((kb, _))) => {
-                        (String::from(ka.as_str()), String::from(kb.as_str()))
-                    }
-                    // If only one is visible, render it as a single entry.
-                    (Some((key, desc)), None) | (None, Some((key, desc))) => {
-                        let action = if la.is_some() { *a } else { *b };
-                        let key_str = String::from(key.as_str());
-                        let label_str = format!(":{desc} ");
-                        let item_width = key_str.len() as u16 + label_str.len() as u16;
-
-                        app.help_bar_items.push((x_pos, x_pos + item_width, action));
-
-                        spans.push(Span::styled(key_str, highlight));
-                        spans.push(Span::raw(label_str));
-
-                        x_pos += item_width;
-                        continue;
-                    }
-                    (None, None) => continue,
-                };
-
-                let desc_str = format!(":{desc} ");
-
-                // Click target for first key.
-                let ka_width = key_a_str.len() as u16;
-                app.help_bar_items.push((x_pos, x_pos + ka_width, *a));
-                spans.push(Span::styled(key_a_str, highlight));
-                x_pos += ka_width;
-
-                // Separator `/` (highlighted but not clickable).
-                spans.push(Span::styled("/", highlight));
-                x_pos += 1;
-
-                // Click target for second key.
-                let kb_width = key_b_str.len() as u16;
-                app.help_bar_items.push((x_pos, x_pos + kb_width, *b));
-                spans.push(Span::styled(key_b_str, highlight));
-                x_pos += kb_width;
-
-                // Description (not clickable).
-                x_pos += desc_str.len() as u16;
-                spans.push(Span::raw(desc_str));
-            }
-        }
-    }
-
-    let help_line = Line::from(spans);
-    let help = Paragraph::new(help_line).style(Style::default().bg(effective_bg(&app.config)));
-    frame.render_widget(help, area);
 }
 
 #[cfg(test)]

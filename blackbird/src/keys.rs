@@ -35,6 +35,10 @@ pub enum SettingsEditMode {
 }
 
 /// Centrally defined key actions for the TUI.
+///
+/// Keys are mapped to actions per [`KeyContext`] by [`action_for`]; the help
+/// bar dispatches the same actions when an entry is clicked, so a key and its
+/// help-bar entry always do the same thing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Quit,
@@ -75,6 +79,23 @@ pub enum Action {
     MoveRight,
     ResetField,
     ResetSection,
+    AddComponent,
+}
+
+/// Where a key press is interpreted: a modal layer if one is open, otherwise
+/// the focused panel. Each context has its own key map (see [`action_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyContext {
+    Library,
+    Search,
+    Sidebar,
+    Logs,
+    Queue,
+    Settings(SettingsEditMode),
+    Volume,
+    PlaybackModeDropdown,
+    AlbumArtOverlay,
+    QuitConfirm,
 }
 
 // ── Key code constants ───────────────────────────────────────────
@@ -114,6 +135,9 @@ pub const KEY_GOTO_TOP: KeyCode = KeyCode::Home;
 pub const KEY_GOTO_BOTTOM: KeyCode = KeyCode::End;
 pub const KEY_DELETE_CHAR: KeyCode = KeyCode::Backspace;
 pub const KEY_SETTINGS: KeyCode = KeyCode::Char('i');
+pub const KEY_RESET_FIELD: KeyCode = KeyCode::Char('d');
+pub const KEY_RESET_SECTION: KeyCode = KeyCode::Char('D');
+pub const KEY_ADD_COMPONENT: KeyCode = KeyCode::Char('a');
 pub const KEY_CONFIRM_YES: KeyCode = KeyCode::Char('y');
 pub const KEY_CONFIRM_NO: KeyCode = KeyCode::Char('n');
 
@@ -174,11 +198,9 @@ impl Action {
             Action::Settings => (key_label(KEY_SETTINGS), "settings".into()),
             Action::MoveLeft => (key_label(KEY_LEFT), "left".into()),
             Action::MoveRight => (key_label(KEY_RIGHT), "right".into()),
-            Action::ResetField => (key_label(KeyCode::Char('d')), "reset field".into()),
-            Action::ResetSection => (key_label(KeyCode::Char('D')), "reset section".into()),
-            // Char keys are only rendered through `HelpEntry::Custom`, which
-            // supplies its own description (the default label is the key).
-            Action::Char(c) => (key_label(KeyCode::Char(*c)), c.to_string().into()),
+            Action::ResetField => (key_label(KEY_RESET_FIELD), "reset field".into()),
+            Action::ResetSection => (key_label(KEY_RESET_SECTION), "reset section".into()),
+            Action::AddComponent => (key_label(KEY_ADD_COMPONENT), "add".into()),
             Action::DeleteChar => (key_label(KEY_DELETE_CHAR), "delete".into()),
             _ => return None,
         };
@@ -200,48 +222,164 @@ fn pair_label(forward: KeyCode, backward: KeyCode) -> SmolStr {
     format!("{}/{}", key_label(forward), key_label(backward)).into()
 }
 
-/// Resolve a key event into an action in library context.
-pub fn library_action(key: &KeyEvent) -> Option<Action> {
-    match key.code {
-        KEY_QUIT => Some(Action::Quit),
-        KEY_PLAY_PAUSE => Some(Action::PlayPause),
-        KEY_NEXT => Some(Action::Next),
-        KEY_PREVIOUS => Some(Action::Previous),
-        KEY_NEXT_GROUP => Some(Action::NextGroup),
-        KEY_PREVIOUS_GROUP => Some(Action::PreviousGroup),
-        KEY_STOP => Some(Action::Stop),
-        KEY_CYCLE_MODE_FWD => Some(Action::CyclePlaybackMode(Direction::Forward)),
-        KEY_CYCLE_MODE_BWD => Some(Action::CyclePlaybackMode(Direction::Backward)),
-        KEY_TOGGLE_SORT_FWD => Some(Action::ToggleSortOrder(Direction::Forward)),
-        KEY_TOGGLE_SORT_BWD => Some(Action::ToggleSortOrder(Direction::Backward)),
-        KEY_SEARCH => Some(Action::Search),
-        KEY_LYRICS => Some(Action::Lyrics),
-        KEY_TOGGLE_SIDEBAR => Some(Action::ToggleSidebar),
-        KEY_LOGS => Some(Action::Logs),
-        KEY_QUEUE => Some(Action::Queue),
-        KEY_VOLUME => Some(Action::VolumeMode),
-        KEY_GOTO_PLAYING => Some(Action::GotoPlaying),
-        KEY_SEEK_BACK | KEY_SEEK_BACK_ALT => Some(Action::SeekBackward),
-        KEY_SEEK_FWD | KEY_SEEK_FWD_ALT => Some(Action::SeekForward),
-        KEY_STAR => Some(Action::Star),
-        KEY_UP => Some(Action::MoveUp),
-        KEY_DOWN => Some(Action::MoveDown),
-        KEY_PAGE_UP => Some(Action::PageUp),
-        KEY_PAGE_DOWN => Some(Action::PageDown),
-        KEY_GOTO_TOP => Some(Action::GotoTop),
-        KEY_GOTO_BOTTOM => Some(Action::GotoBottom),
-        KEY_SELECT => Some(Action::Select),
-        KEY_SETTINGS => Some(Action::Settings),
-        _ => None,
+/// A group of key bindings that several contexts share.
+type Bindings = &'static [(KeyCode, Action)];
+
+const TRANSPORT_KEYS: Bindings = &[
+    (KEY_PLAY_PAUSE, Action::PlayPause),
+    (KEY_NEXT, Action::Next),
+    (KEY_PREVIOUS, Action::Previous),
+    (KEY_NEXT_GROUP, Action::NextGroup),
+    (KEY_PREVIOUS_GROUP, Action::PreviousGroup),
+];
+
+const SEEK_KEYS: Bindings = &[
+    (KEY_SEEK_BACK, Action::SeekBackward),
+    (KEY_SEEK_BACK_ALT, Action::SeekBackward),
+    (KEY_SEEK_FWD, Action::SeekForward),
+    (KEY_SEEK_FWD_ALT, Action::SeekForward),
+];
+
+const CYCLE_MODE_KEYS: Bindings = &[
+    (
+        KEY_CYCLE_MODE_FWD,
+        Action::CyclePlaybackMode(Direction::Forward),
+    ),
+    (
+        KEY_CYCLE_MODE_BWD,
+        Action::CyclePlaybackMode(Direction::Backward),
+    ),
+];
+
+const LIST_KEYS: Bindings = &[
+    (KEY_UP, Action::MoveUp),
+    (KEY_DOWN, Action::MoveDown),
+    (KEY_PAGE_UP, Action::PageUp),
+    (KEY_PAGE_DOWN, Action::PageDown),
+];
+
+const JUMP_KEYS: Bindings = &[
+    (KEY_GOTO_TOP, Action::GotoTop),
+    (KEY_GOTO_BOTTOM, Action::GotoBottom),
+];
+
+const LIBRARY_KEYS: Bindings = &[
+    (KEY_QUIT, Action::Quit),
+    (KEY_STOP, Action::Stop),
+    (
+        KEY_TOGGLE_SORT_FWD,
+        Action::ToggleSortOrder(Direction::Forward),
+    ),
+    (
+        KEY_TOGGLE_SORT_BWD,
+        Action::ToggleSortOrder(Direction::Backward),
+    ),
+    (KEY_SEARCH, Action::Search),
+    (KEY_LYRICS, Action::Lyrics),
+    (KEY_TOGGLE_SIDEBAR, Action::ToggleSidebar),
+    (KEY_LOGS, Action::Logs),
+    (KEY_QUEUE, Action::Queue),
+    (KEY_VOLUME, Action::VolumeMode),
+    (KEY_GOTO_PLAYING, Action::GotoPlaying),
+    (KEY_STAR, Action::Star),
+    (KEY_SELECT, Action::Select),
+    (KEY_SETTINGS, Action::Settings),
+];
+
+// Panels other than the library close on their own key as well as on Esc
+// and `q`, so `q` never quits from inside a panel.
+const SIDEBAR_KEYS: Bindings = &[
+    (KEY_BACK, Action::Back),
+    (KEY_LYRICS, Action::Back),
+    (KEY_QUIT, Action::Back),
+    (KEY_TOGGLE_SIDEBAR, Action::ToggleSidebar),
+    (KEY_SELECT, Action::Select),
+];
+
+const QUEUE_KEYS: Bindings = &[
+    (KEY_BACK, Action::Back),
+    (KEY_QUEUE, Action::Back),
+    (KEY_QUIT, Action::Back),
+    (KEY_SELECT, Action::Select),
+];
+
+const LOGS_KEYS: Bindings = &[
+    (KEY_BACK, Action::Back),
+    (KEY_LOGS, Action::Back),
+    (KEY_QUIT, Action::Back),
+];
+
+const VOLUME_KEYS: Bindings = &[
+    (KEY_UP, Action::VolumeUp),
+    (KEY_RIGHT, Action::VolumeUp),
+    (KEY_DOWN, Action::VolumeDown),
+    (KEY_LEFT, Action::VolumeDown),
+    (KEY_BACK, Action::Back),
+    (KEY_VOLUME, Action::Back),
+    (KEY_SELECT, Action::Back),
+];
+
+const OVERLAY_KEYS: Bindings = &[
+    (KEY_BACK, Action::Back),
+    (KEY_QUIT, Action::Back),
+    (KEY_SELECT, Action::Back),
+];
+
+const DROPDOWN_KEYS: Bindings = &[
+    (KEY_BACK, Action::Back),
+    (KEY_QUIT, Action::Back),
+    (KEY_SELECT, Action::Select),
+    (KEY_UP, Action::MoveUp),
+    (KEY_DOWN, Action::MoveDown),
+];
+
+/// The first action bound to `code` in `groups`, searched in order.
+fn lookup(code: KeyCode, groups: &[Bindings]) -> Option<Action> {
+    groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .find(|(key, _)| *key == code)
+        .map(|(_, action)| *action)
+}
+
+/// Resolves a key event into an action in `context`.
+pub fn action_for(context: KeyContext, key: &KeyEvent) -> Option<Action> {
+    let code = key.code;
+    match context {
+        KeyContext::Library => lookup(
+            code,
+            &[
+                LIBRARY_KEYS,
+                TRANSPORT_KEYS,
+                SEEK_KEYS,
+                CYCLE_MODE_KEYS,
+                LIST_KEYS,
+                JUMP_KEYS,
+            ],
+        ),
+        KeyContext::Sidebar => lookup(code, &[SIDEBAR_KEYS, LIST_KEYS, SEEK_KEYS, TRANSPORT_KEYS]),
+        KeyContext::Queue => lookup(
+            code,
+            &[QUEUE_KEYS, LIST_KEYS, TRANSPORT_KEYS, CYCLE_MODE_KEYS],
+        ),
+        KeyContext::Logs => lookup(code, &[LOGS_KEYS, LIST_KEYS, JUMP_KEYS]),
+        KeyContext::Search => search_action(key),
+        KeyContext::Settings(mode) => settings_action(code, mode),
+        KeyContext::Volume => lookup(code, &[VOLUME_KEYS]),
+        KeyContext::PlaybackModeDropdown => lookup(code, &[DROPDOWN_KEYS]),
+        KeyContext::AlbumArtOverlay => lookup(code, &[OVERLAY_KEYS]),
+        // `y` / Enter confirms; any other key cancels.
+        KeyContext::QuitConfirm => Some(match code {
+            KEY_CONFIRM_YES | KEY_SELECT => Action::Select,
+            _ => Action::Back,
+        }),
     }
 }
 
-/// Resolve a key event into an action in settings context.
-/// When `editing` is true, `KEY_QUIT` falls through to `Char` input instead
-/// of closing the panel.
-pub fn settings_action(key: &KeyEvent, editing: bool) -> Option<Action> {
-    match key.code {
-        KEY_QUIT if !editing => Some(Action::Back),
+/// The settings key map, which depends on what is being edited: while a
+/// field takes text, letters are text rather than commands.
+fn settings_action(code: KeyCode, mode: SettingsEditMode) -> Option<Action> {
+    match code {
         KEY_BACK => Some(Action::Back),
         KEY_SELECT => Some(Action::Select),
         KEY_UP => Some(Action::MoveUp),
@@ -251,15 +389,26 @@ pub fn settings_action(key: &KeyEvent, editing: bool) -> Option<Action> {
         KEY_PAGE_UP => Some(Action::PageUp),
         KEY_PAGE_DOWN => Some(Action::PageDown),
         KEY_DELETE_CHAR => Some(Action::DeleteChar),
-        KeyCode::Char('d') => Some(Action::ResetField),
-        KeyCode::Char('D') => Some(Action::ResetSection),
-        KeyCode::Char(c) => Some(Action::Char(c)),
+        KeyCode::Char(c) => Some(match mode {
+            SettingsEditMode::Navigating => match code {
+                KEY_QUIT => Action::Back,
+                KEY_RESET_FIELD => Action::ResetField,
+                KEY_RESET_SECTION => Action::ResetSection,
+                _ => Action::Char(c),
+            },
+            SettingsEditMode::ComponentList { .. } if code == KEY_ADD_COMPONENT => {
+                Action::AddComponent
+            }
+            SettingsEditMode::TextEdit
+            | SettingsEditMode::HsvEdit
+            | SettingsEditMode::ComponentList { .. } => Action::Char(c),
+        }),
         _ => None,
     }
 }
 
-/// Resolve a key event into an action in search context.
-pub fn search_action(key: &KeyEvent) -> Option<Action> {
+/// The search key map: everything printable is query text.
+fn search_action(key: &KeyEvent) -> Option<Action> {
     match key.code {
         KEY_BACK => Some(Action::Back),
         KEY_SELECT if key.modifiers.contains(KeyModifiers::SHIFT) => Some(Action::GotoSelected),
@@ -280,96 +429,19 @@ pub fn search_action(key: &KeyEvent) -> Option<Action> {
     }
 }
 
-/// Resolve a key event into an action in lyrics context.
-pub fn lyrics_action(key: &KeyEvent) -> Option<Action> {
-    match key.code {
-        KEY_BACK | KEY_LYRICS | KEY_QUIT => Some(Action::Back),
-        KEY_TOGGLE_SIDEBAR => Some(Action::ToggleSidebar),
-        KEY_UP => Some(Action::MoveUp),
-        KEY_DOWN => Some(Action::MoveDown),
-        KEY_PAGE_UP => Some(Action::PageUp),
-        KEY_PAGE_DOWN => Some(Action::PageDown),
-        KEY_SELECT => Some(Action::Select),
-        KEY_SEEK_BACK | KEY_SEEK_BACK_ALT => Some(Action::SeekBackward),
-        KEY_SEEK_FWD | KEY_SEEK_FWD_ALT => Some(Action::SeekForward),
-        KEY_PLAY_PAUSE => Some(Action::PlayPause),
-        KEY_NEXT => Some(Action::Next),
-        KEY_PREVIOUS => Some(Action::Previous),
-        KEY_NEXT_GROUP => Some(Action::NextGroup),
-        KEY_PREVIOUS_GROUP => Some(Action::PreviousGroup),
-        _ => None,
-    }
-}
-
-/// Resolve a key event into an action in volume-editing context.
-pub fn volume_action(key: &KeyEvent) -> Option<Action> {
-    match key.code {
-        KEY_UP | KEY_RIGHT => Some(Action::VolumeUp),
-        KEY_DOWN | KEY_LEFT => Some(Action::VolumeDown),
-        KEY_BACK | KEY_VOLUME | KEY_SELECT => Some(Action::Back),
-        _ => None,
-    }
-}
-
-/// Resolve a key event into an action in album art overlay context.
-pub fn album_art_overlay_action(key: &KeyEvent) -> Option<Action> {
-    match key.code {
-        KEY_BACK | KEY_QUIT | KEY_SELECT => Some(Action::Back),
-        _ => None,
-    }
-}
-
-/// Resolve a key event into an action in playback mode dropdown context.
-pub fn playback_mode_dropdown_action(key: &KeyEvent) -> Option<Action> {
-    match key.code {
-        KEY_BACK | KEY_QUIT => Some(Action::Back),
-        KEY_SELECT => Some(Action::Select),
-        KEY_UP => Some(Action::MoveUp),
-        KEY_DOWN => Some(Action::MoveDown),
-        _ => None,
-    }
-}
-
-/// Resolve a key event into an action in quit-confirmation context.
-/// `y` / Enter confirms; any other key cancels.
-pub fn quit_confirm_action(key: &KeyEvent) -> Action {
-    match key.code {
-        KEY_CONFIRM_YES | KEY_SELECT => Action::Select,
-        _ => Action::Back,
-    }
-}
-
-/// Resolve a key event into an action in queue context.
-pub fn queue_action(key: &KeyEvent) -> Option<Action> {
-    match key.code {
-        KEY_BACK | KEY_QUEUE | KEY_QUIT => Some(Action::Back),
-        KEY_UP => Some(Action::MoveUp),
-        KEY_DOWN => Some(Action::MoveDown),
-        KEY_PAGE_UP => Some(Action::PageUp),
-        KEY_PAGE_DOWN => Some(Action::PageDown),
-        KEY_SELECT => Some(Action::Select),
-        KEY_PLAY_PAUSE => Some(Action::PlayPause),
-        KEY_NEXT => Some(Action::Next),
-        KEY_PREVIOUS => Some(Action::Previous),
-        KEY_NEXT_GROUP => Some(Action::NextGroup),
-        KEY_PREVIOUS_GROUP => Some(Action::PreviousGroup),
-        KEY_CYCLE_MODE_FWD => Some(Action::CyclePlaybackMode(Direction::Forward)),
-        KEY_CYCLE_MODE_BWD => Some(Action::CyclePlaybackMode(Direction::Backward)),
-        _ => None,
-    }
-}
-
-/// Resolve a key event into an action in logs context.
-pub fn logs_action(key: &KeyEvent) -> Option<Action> {
-    match key.code {
-        KEY_BACK | KEY_LOGS | KEY_QUIT => Some(Action::Back),
-        KEY_UP => Some(Action::MoveUp),
-        KEY_DOWN => Some(Action::MoveDown),
-        KEY_PAGE_UP => Some(Action::PageUp),
-        KEY_PAGE_DOWN => Some(Action::PageDown),
-        KEY_GOTO_TOP => Some(Action::GotoTop),
-        KEY_GOTO_BOTTOM => Some(Action::GotoBottom),
-        _ => None,
+/// The help bar entries for `context`. Modal contexts have none.
+pub fn help_entries(context: KeyContext) -> &'static [HelpEntry] {
+    match context {
+        KeyContext::Library => LIBRARY_HELP,
+        KeyContext::Search => SEARCH_HELP,
+        KeyContext::Sidebar => SIDEBAR_HELP,
+        KeyContext::Logs => LOGS_HELP,
+        KeyContext::Queue => QUEUE_HELP,
+        KeyContext::Settings(mode) => settings_help(mode),
+        KeyContext::Volume
+        | KeyContext::PlaybackModeDropdown
+        | KeyContext::AlbumArtOverlay
+        | KeyContext::QuitConfirm => &[],
     }
 }
 
@@ -429,7 +501,7 @@ pub const SETTINGS_HELP_COMPONENT_LIST: &[HelpEntry] = &[
     HelpEntry::Custom(Action::Back, "cancel"),
     HelpEntry::Custom(Action::Select, "select"),
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, "nav"),
-    HelpEntry::Custom(Action::Char('a'), "add"),
+    HelpEntry::Custom(Action::AddComponent, "add"),
 ];
 
 /// Ordered list of entries to show in the settings help bar while editing the
@@ -465,8 +537,8 @@ pub const SEARCH_HELP: &[HelpEntry] = &[
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, "up/down"),
 ];
 
-/// Ordered list of entries to show in the lyrics/sidebar help bar.
-pub const LYRICS_HELP: &[HelpEntry] = &[
+/// Ordered list of entries to show in the sidebar help bar.
+pub const SIDEBAR_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::Back),
     HelpEntry::Single(Action::ToggleSidebar),
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, "up/down"),
@@ -498,6 +570,83 @@ pub const LOGS_HELP: &[HelpEntry] = &[
 mod tests {
     use super::*;
     use crate::test_support::test_app;
+
+    /// Every key code a context could be sent, for searching its key map.
+    fn candidate_keys() -> impl Iterator<Item = KeyEvent> {
+        let codes = (' '..='~').map(KeyCode::Char).chain([
+            KEY_SELECT,
+            KEY_BACK,
+            KEY_UP,
+            KEY_DOWN,
+            KEY_LEFT,
+            KEY_RIGHT,
+            KEY_PAGE_UP,
+            KEY_PAGE_DOWN,
+            KEY_GOTO_TOP,
+            KEY_GOTO_BOTTOM,
+            KEY_DELETE_CHAR,
+        ]);
+        codes.flat_map(|code| {
+            [KeyModifiers::NONE, KeyModifiers::SHIFT]
+                .map(|modifiers| KeyEvent::new(code, modifiers))
+        })
+    }
+
+    /// A help bar click dispatches the entry's action, so every entry must be
+    /// an action some key produces in the same context; otherwise a click
+    /// would do something no key does.
+    #[test]
+    fn every_help_entry_is_a_key_in_its_context() {
+        let contexts = [
+            KeyContext::Library,
+            KeyContext::Search,
+            KeyContext::Sidebar,
+            KeyContext::Logs,
+            KeyContext::Queue,
+            KeyContext::Settings(SettingsEditMode::Navigating),
+            KeyContext::Settings(SettingsEditMode::TextEdit),
+            KeyContext::Settings(SettingsEditMode::HsvEdit),
+            KeyContext::Settings(SettingsEditMode::ComponentList { armed: false }),
+            KeyContext::Settings(SettingsEditMode::ComponentList { armed: true }),
+        ];
+        for context in contexts {
+            let produced: Vec<Action> = candidate_keys()
+                .filter_map(|key| action_for(context, &key))
+                .collect();
+            for entry in help_entries(context) {
+                let actions = match *entry {
+                    HelpEntry::Single(a) | HelpEntry::Custom(a, _) => vec![a],
+                    HelpEntry::Pair(a, b, _) => vec![a, b],
+                };
+                for action in actions {
+                    assert!(
+                        produced.contains(&action),
+                        "{action:?} is in the help for {context:?} but no key produces it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The settings letters are commands only while navigating; while a field
+    /// takes text they are text.
+    #[test]
+    fn settings_letters_are_text_while_editing() {
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let navigating = KeyContext::Settings(SettingsEditMode::Navigating);
+        assert_eq!(action_for(navigating, &key('q')), Some(Action::Back));
+        assert_eq!(action_for(navigating, &key('d')), Some(Action::ResetField));
+        assert_eq!(
+            action_for(navigating, &key('D')),
+            Some(Action::ResetSection)
+        );
+        let editing = KeyContext::Settings(SettingsEditMode::TextEdit);
+        for c in ['q', 'd', 'D', 'a'] {
+            assert_eq!(action_for(editing, &key(c)), Some(Action::Char(c)));
+        }
+        let list = KeyContext::Settings(SettingsEditMode::ComponentList { armed: false });
+        assert_eq!(action_for(list, &key('a')), Some(Action::AddComponent));
+    }
 
     /// Every entry in every `SETTINGS_HELP*` list must resolve to a label via
     /// `help_label`; a `None` here would render a dangling help entry (this
@@ -576,6 +725,9 @@ mod tests {
             KEY_SEEK_FWD_ALT,    // '.'
             KEY_STAR,            // '*'
             KEY_SETTINGS,        // 'i'
+            KEY_RESET_FIELD,     // 'd'
+            KEY_RESET_SECTION,   // 'D'
+            KEY_ADD_COMPONENT,   // 'a'
             KEY_CONFIRM_YES,     // 'y'
             KEY_CONFIRM_NO,      // 'n' — shared with Next
         ];
@@ -596,6 +748,9 @@ mod tests {
                     'g' => "GotoPlaying",
                     '*' => "Star",
                     'i' => "Settings",
+                    'd' => "ResetField",
+                    'D' => "ResetSection",
+                    'a' => "AddComponent",
                     'y' => "ConfirmYes",
                     'n' => "Next/ConfirmNo",
                     _ => "other",

@@ -3,15 +3,12 @@
 //! The TUI config embeds the sections every frontend shares
 //! ([`blackbird_client_shared::config::Config`]) with `#[serde(flatten)]` and
 //! adds the sections and fields only the TUI uses, following the convention in
-//! `CONTRIBUTING.md`. The wrappers deref to the shared structs they embed, so
-//! shared fields read as `config.layout.sidebar` rather than through the
-//! embedding fields. Unknown keys, such as settings only another frontend
+//! `CONTRIBUTING.md`. Shared fields are reached through the embedding fields
+//! (`config.shared.layout.shared.sidebar`), so it is always visible which
+//! struct a field belongs to. Unknown keys, such as settings only another frontend
 //! uses, are preserved via `#[serde(flatten)]` catch-all fields, so saving the
 //! config doesn't lose them.
-use std::{
-    ops::{Deref, DerefMut},
-    path::Path,
-};
+use std::path::Path;
 
 use blackbird_client_shared::config as shared;
 use blackbird_core as bc;
@@ -28,20 +25,6 @@ pub struct Config {
     /// Catch-all for unknown top-level sections.
     #[serde(flatten)]
     pub extra: toml::Table,
-}
-
-impl Deref for Config {
-    type Target = shared::Config<Layout>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.shared
-    }
-}
-
-impl DerefMut for Config {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.shared
-    }
 }
 
 /// Controls how album art is rendered in the TUI.
@@ -101,20 +84,6 @@ impl Default for Layout {
     }
 }
 
-impl Deref for Layout {
-    type Target = shared::Layout;
-
-    fn deref(&self) -> &Self::Target {
-        &self.shared
-    }
-}
-
-impl DerefMut for Layout {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.shared
-    }
-}
-
 impl Config {
     /// Saves the config to `path`. A failure is logged rather than returned,
     /// as it must not interrupt the session.
@@ -127,10 +96,10 @@ impl Config {
     /// The settings for connecting to the configured server.
     pub fn server_settings(&self) -> bc::ServerSettings {
         bc::ServerSettings {
-            base_url: self.server.base_url.clone(),
-            username: self.server.username.clone(),
-            password: self.server.password.clone(),
-            transcode: self.server.transcode,
+            base_url: self.shared.server.base_url.clone(),
+            username: self.shared.server.username.clone(),
+            password: self.shared.server.password.clone(),
+            transcode: self.shared.server.transcode,
         }
     }
 
@@ -139,8 +108,8 @@ impl Config {
         bc::AudioSettings {
             volume: self.general.volume,
             replaygain: bc::ReplayGainSettings {
-                enabled: self.playback.apply_replaygain,
-                preamp_db: self.playback.replaygain_preamp_db,
+                enabled: self.shared.playback.apply_replaygain,
+                preamp_db: self.shared.playback.replaygain_preamp_db,
             },
         }
     }
@@ -280,82 +249,88 @@ play = "space"
         assert_ne!(config.general.volume, default.general.volume);
         assert_ne!(config.general.tick_rate_ms, default.general.tick_rate_ms);
         assert_ne!(
-            config.layout.use_terminal_background,
-            default.layout.use_terminal_background
+            config.shared.layout.use_terminal_background,
+            default.shared.layout.use_terminal_background
         );
         assert_ne!(
-            config.layout.album_art_protocol,
-            default.layout.album_art_protocol
-        );
-        assert_ne!(config.layout.sidebar_width, default.layout.sidebar_width);
-        assert_ne!(
-            config.layout.settings_sidebar_width,
-            default.layout.settings_sidebar_width
+            config.shared.layout.album_art_protocol,
+            default.shared.layout.album_art_protocol
         );
         assert_ne!(
-            config.layout.show_inline_lyrics,
-            default.layout.show_inline_lyrics
+            config.shared.layout.sidebar_width,
+            default.shared.layout.sidebar_width
         );
         assert_ne!(
-            config.layout.album_art_style,
-            default.layout.album_art_style
-        );
-        assert_ne!(config.layout.album_spacing, default.layout.album_spacing);
-        assert_ne!(
-            config.layout.scroll_multiplier,
-            default.layout.scroll_multiplier
+            config.shared.layout.settings_sidebar_width,
+            default.shared.layout.settings_sidebar_width
         );
         assert_ne!(
-            config.layout.sidebar.enabled,
-            default.layout.sidebar.enabled
+            config.shared.layout.show_inline_lyrics,
+            default.shared.layout.show_inline_lyrics
         );
         assert_ne!(
-            config.layout.sidebar.position,
-            default.layout.sidebar.position
+            config.shared.layout.shared.album_art_style,
+            default.shared.layout.shared.album_art_style
         );
         assert_ne!(
-            config.layout.sidebar.components(),
-            default.layout.sidebar.components()
+            config.shared.layout.shared.album_spacing,
+            default.shared.layout.shared.album_spacing
         );
         assert_ne!(
-            config.layout.sidebar.similar_songs_count,
-            default.layout.sidebar.similar_songs_count
+            config.shared.layout.shared.scroll_multiplier,
+            default.shared.layout.shared.scroll_multiplier
         );
         assert_ne!(
-            config.layout.sidebar.heights(),
-            default.layout.sidebar.heights()
-        );
-        assert_ne!(config.server, default.server);
-        assert_ne!(
-            config.last_playback.track_id,
-            default.last_playback.track_id
+            config.shared.layout.shared.sidebar.enabled,
+            default.shared.layout.shared.sidebar.enabled
         );
         assert_ne!(
-            config.last_playback.track_position_secs,
-            default.last_playback.track_position_secs
+            config.shared.layout.shared.sidebar.position,
+            default.shared.layout.shared.sidebar.position
         );
         assert_ne!(
-            config.last_playback.playback_mode,
-            default.last_playback.playback_mode
+            config.shared.layout.shared.sidebar.components(),
+            default.shared.layout.shared.sidebar.components()
         );
         assert_ne!(
-            config.last_playback.sort_order,
-            default.last_playback.sort_order
+            config.shared.layout.shared.sidebar.similar_songs_count,
+            default.shared.layout.shared.sidebar.similar_songs_count
         );
         assert_ne!(
-            config.playback.apply_replaygain,
-            default.playback.apply_replaygain
+            config.shared.layout.shared.sidebar.heights(),
+            default.shared.layout.shared.sidebar.heights()
+        );
+        assert_ne!(config.shared.server, default.shared.server);
+        assert_ne!(
+            config.shared.last_playback.track_id,
+            default.shared.last_playback.track_id
         );
         assert_ne!(
-            config.playback.replaygain_preamp_db,
-            default.playback.replaygain_preamp_db
+            config.shared.last_playback.track_position_secs,
+            default.shared.last_playback.track_position_secs
+        );
+        assert_ne!(
+            config.shared.last_playback.playback_mode,
+            default.shared.last_playback.playback_mode
+        );
+        assert_ne!(
+            config.shared.last_playback.sort_order,
+            default.shared.last_playback.sort_order
+        );
+        assert_ne!(
+            config.shared.playback.apply_replaygain,
+            default.shared.playback.apply_replaygain
+        );
+        assert_ne!(
+            config.shared.playback.replaygain_preamp_db,
+            default.shared.playback.replaygain_preamp_db
         );
         for field in blackbird_client_shared::style::GROUPS
             .iter()
             .flat_map(|group| group.fields)
         {
             assert!(
-                !field.is_default(&config.style),
+                !field.is_default(&config.shared.style),
                 "{} is left at its default",
                 field.label
             );
@@ -380,7 +355,7 @@ play = "space"
     #[test]
     fn config_roundtrip_with_tui_field() {
         let mut config = Config::default();
-        config.layout.use_terminal_background = true;
+        config.shared.layout.use_terminal_background = true;
         let toml_str = toml::to_string(&config).unwrap();
         assert!(toml_str.contains("use_terminal_background = true"));
         let parsed: Config = toml::from_str(&toml_str).unwrap();
@@ -399,13 +374,13 @@ another_frontends_field = 42
         // `lyrics_display` is an obsolete key, now an unknown field that
         // must be preserved in the catch-all rather than erroring.
         assert_eq!(
-            config.layout.extra.get("lyrics_display"),
+            config.shared.layout.extra.get("lyrics_display"),
             Some(&toml::Value::String("right".to_string()))
         );
-        assert!(!config.layout.use_terminal_background);
+        assert!(!config.shared.layout.use_terminal_background);
         // The unknown field should be preserved in the catch-all.
         assert_eq!(
-            config.layout.extra.get("another_frontends_field"),
+            config.shared.layout.extra.get("another_frontends_field"),
             Some(&toml::Value::Integer(42))
         );
         // And it roundtrips.
@@ -421,7 +396,7 @@ another_frontends_field = 42
             AlbumArtProtocol::Halfblock,
         ] {
             let mut config = Config::default();
-            config.layout.album_art_protocol = protocol;
+            config.shared.layout.album_art_protocol = protocol;
             let toml_str = toml::to_string(&config).unwrap();
             let parsed: Config = toml::from_str(&toml_str).unwrap();
             assert_eq!(config, parsed, "roundtrip failed for {protocol:?}");
@@ -435,13 +410,16 @@ another_frontends_field = 42
 album_art_protocol = "image"
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.layout.album_art_protocol, AlbumArtProtocol::Image);
+        assert_eq!(
+            config.shared.layout.album_art_protocol,
+            AlbumArtProtocol::Image
+        );
     }
 
     #[test]
     fn config_roundtrip_sidebar_width() {
         let mut config = Config::default();
-        config.layout.sidebar_width = 42;
+        config.shared.layout.sidebar_width = 42;
         let toml_str = toml::to_string(&config).unwrap();
         assert!(toml_str.contains("sidebar_width = 42"));
         let parsed: Config = toml::from_str(&toml_str).unwrap();
@@ -454,7 +432,7 @@ album_art_protocol = "image"
 [layout]
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.layout.sidebar_width, 30);
+        assert_eq!(config.shared.layout.sidebar_width, 30);
     }
 
     #[test]
@@ -466,7 +444,7 @@ album_art_protocol = "image"
 lyrics_sidebar_width = 42
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.layout.sidebar_width, 42);
+        assert_eq!(config.shared.layout.sidebar_width, 42);
     }
 
     #[test]
@@ -482,10 +460,10 @@ show_inline_lyrics = true
         let config: Config = toml::from_str(toml_str).unwrap();
         // `lyrics_display` is obsolete and preserved as an unknown field.
         assert_eq!(
-            config.layout.extra.get("lyrics_display"),
+            config.shared.layout.extra.get("lyrics_display"),
             Some(&toml::Value::String("right".to_string()))
         );
-        assert!(config.layout.show_inline_lyrics);
+        assert!(config.shared.layout.show_inline_lyrics);
         // And it roundtrips through the field, not the catch-all.
         let re_serialized = toml::to_string(&config).unwrap();
         assert!(re_serialized.contains("show_inline_lyrics = true"));
@@ -494,6 +472,6 @@ show_inline_lyrics = true
     #[test]
     fn config_defaults_show_inline_lyrics_off() {
         let config = Config::default();
-        assert!(!config.layout.show_inline_lyrics);
+        assert!(!config.shared.layout.show_inline_lyrics);
     }
 }

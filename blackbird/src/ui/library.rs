@@ -1,8 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
 use blackbird_client_shared::{
-    SEEK_STEP_SECS, config::AlbumArtStyle, cover_art_cache::Resolution, library_scroll,
-    style::HeartState,
+    config::AlbumArtStyle, cover_art_cache::Resolution, library_scroll, style::HeartState,
 };
 use blackbird_core::{
     self as bc, SortOrder,
@@ -26,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::App,
     cover_art::{ArtColorGrid, THUMBNAIL_GRID_SIZE},
+    input::Handled,
     keys::Action,
     ui::album_art_overlay::AlbumArtOverlay,
 };
@@ -643,19 +643,38 @@ pub fn total_entry_lines(entries: &[LibraryEntry]) -> usize {
 
 /// Returns the entry index whose line span contains `target_line`, if any.
 fn entry_at_line(entries: &[LibraryEntry], target_line: usize) -> Option<usize> {
+    entry_and_line_at(entries, target_line).map(|(index, _)| index)
+}
+
+/// Returns the entry whose line span contains `target_line`, with the line
+/// of the entry `target_line` is, if any.
+fn entry_and_line_at(entries: &[LibraryEntry], target_line: usize) -> Option<(usize, usize)> {
     let mut current_line = 0usize;
     for (i, entry) in entries.iter().enumerate() {
         let h = entry.height();
         if target_line < current_line + h {
-            return Some(i);
+            return Some((i, target_line - current_line));
         }
         current_line += h;
     }
     None
 }
 
+/// The entry drawn at row `y` of a library drawn into `area` with
+/// `top_line` on its first row, with the line of the entry that row shows.
+fn entry_at_row(
+    entries: &[LibraryEntry],
+    area: Rect,
+    top_line: usize,
+    y: u16,
+) -> Option<(usize, usize)> {
+    if y < area.y || y >= area.bottom() {
+        return None;
+    }
+    entry_and_line_at(entries, top_line + (y - area.y) as usize)
+}
+
 pub struct LibraryState {
-    pub scroll_offset: usize,
     pub selected_index: usize,
     pub needs_scroll_to_playing: bool,
     pub scroll_to_track: Option<TrackId>,
@@ -677,7 +696,6 @@ pub struct LibraryState {
 impl LibraryState {
     pub fn new() -> Self {
         Self {
-            scroll_offset: 0,
             selected_index: 0,
             needs_scroll_to_playing: true,
             scroll_to_track: None,
@@ -1102,16 +1120,28 @@ pub fn draw_in_frame(frame: &mut Frame, app: &mut App, outer: Rect, border_color
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Extract style colors upfront to avoid borrow conflicts later.
     let background_color = super::effective_bg(&app.config);
-    let text_color = app.config.style.general.text().to_color();
-    let album_color = app.config.style.library.album().to_color();
-    let album_year_color = app.config.style.library.album_year().to_color();
-    let album_length_color = app.config.style.library.album_length().to_color();
-    let track_number_color = app.config.style.library.track_number().to_color();
-    let track_name_color = app.config.style.library.track_name().to_color();
-    let track_name_playing_color = app.config.style.library.track_name_playing().to_color();
-    let track_length_color = app.config.style.library.track_length().to_color();
-    let track_duration_color = app.config.style.library.track_duration().to_color();
-    let track_name_hovered_color = app.config.style.library.track_name_hovered().to_color();
+    let text_color = app.config.shared.style.general.text().to_color();
+    let album_color = app.config.shared.style.library.album().to_color();
+    let album_year_color = app.config.shared.style.library.album_year().to_color();
+    let album_length_color = app.config.shared.style.library.album_length().to_color();
+    let track_number_color = app.config.shared.style.library.track_number().to_color();
+    let track_name_color = app.config.shared.style.library.track_name().to_color();
+    let track_name_playing_color = app
+        .config
+        .shared
+        .style
+        .library
+        .track_name_playing()
+        .to_color();
+    let track_length_color = app.config.shared.style.library.track_length().to_color();
+    let track_duration_color = app.config.shared.style.library.track_duration().to_color();
+    let track_name_hovered_color = app
+        .config
+        .shared
+        .style
+        .library
+        .track_name_hovered()
+        .to_color();
 
     let has_loaded = app.logic.has_loaded_all_tracks();
 
@@ -1121,7 +1151,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if !has_loaded {
         // Check if the initial fetch failed (server unreachable, auth error, etc.).
         if let Some(error) = app.logic.library_load_error() {
-            draw_connection_error(frame, &app.config.style, &error, app.config_path(), inner);
+            draw_connection_error(
+                frame,
+                &app.config.shared.style,
+                &error,
+                app.config_path(),
+                inner,
+            );
             return;
         }
 
@@ -1130,21 +1166,21 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         // it is on screen; nothing else changes during the initial fetch.
         app.request_render_animation(super::loading::FRAME_INTERVAL);
         let elapsed = app.elapsed();
-        super::loading::draw(frame, elapsed, &app.config.style, track_count, inner);
+        super::loading::draw(frame, elapsed, &app.config.shared.style, track_count, inner);
         return;
     }
 
     // Copy values we need before borrowing entries.
     let selected_index = app.library.selected_index;
     let playing_track_id = app.logic.get_playing_track_id();
-    let album_art_style = app.config.layout.album_art_style;
+    let album_art_style = app.config.shared.layout.shared.album_art_style;
 
     // Ensure the flat library cache is fresh and perform all library mutations
     // before taking an immutable borrow on entries.
     app.library.ensure_flat_library(&app.logic);
     app.library.set_album_art_style(album_art_style);
     app.library
-        .set_album_spacing(app.config.layout.album_spacing);
+        .set_album_spacing(app.config.shared.layout.shared.album_spacing);
 
     if app.library.flat_library().is_empty() {
         let empty =
@@ -1171,9 +1207,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Convert line offset back to item offset for ListState.
     let item_offset = compute_item_offset(app.library.flat_library(), centered_offset);
 
-    // Update scroll_offset now so that hover hit-testing (below) uses the
-    // current viewport position rather than the stale value from last frame.
-    app.library.scroll_offset = item_offset;
+    // Hover hit-testing (below) and clicks map rows through the line drawn
+    // on the first row, which can be partway into the first entry.
+    app.layout.rows.library_top_line = centered_offset;
 
     // Determine which entry's heart is being hovered (for hover color effect).
     let hovered_heart_index = compute_hovered_heart_index(app, area);
@@ -1547,8 +1583,8 @@ fn compute_hovered_heart_index(app: &App, area: Rect) -> Option<usize> {
         return None;
     }
 
-    let scroll_offset = app.library.scroll_offset;
-    let album_art_style = app.config.layout.album_art_style;
+    let top_line = app.layout.rows.library_top_line;
+    let album_art_style = app.config.shared.layout.shared.album_art_style;
     let entries = app.library.flat_library();
 
     // Compute list_width and heart column.
@@ -1562,35 +1598,18 @@ fn compute_hovered_heart_index(app: &App, area: Rect) -> Option<usize> {
         return None;
     }
 
-    // Determine which entry is at this Y position
-    let inner_y = my.saturating_sub(area.y) as usize;
-
-    let mut line = 0usize;
-    for (i, entry) in entries.iter().enumerate().skip(scroll_offset) {
-        let h = entry.height();
-
-        if inner_y >= line && inner_y < line + h {
-            // Suppress hover for entries under the art area in BelowAlbum mode.
-            if is_over_below_album_art(album_art_style, mx, area, entry) {
-                return None;
-            }
-            match entry {
-                // For group headers, heart is only on line 2 (index 1).
-                LibraryEntry::GroupHeader { .. } => {
-                    if inner_y - line == 1 {
-                        return Some(i);
-                    }
-                    return None;
-                }
-                LibraryEntry::Track { .. } | LibraryEntry::GroupSpacer { .. } => {
-                    return Some(i);
-                }
-                LibraryEntry::AlbumGap => return None,
-            }
-        }
-        line += h;
+    let (i, line_in_entry) = entry_at_row(entries, area, top_line, my)?;
+    let entry = &entries[i];
+    // Suppress hover for entries under the art area in BelowAlbum mode.
+    if is_over_below_album_art(album_art_style, mx, area, entry) {
+        return None;
     }
-    None
+    match entry {
+        // For group headers, the heart is only on the second line.
+        LibraryEntry::GroupHeader { .. } => (line_in_entry == 1).then_some(i),
+        LibraryEntry::Track { .. } | LibraryEntry::GroupSpacer { .. } => Some(i),
+        LibraryEntry::AlbumGap => None,
+    }
 }
 
 /// Computes which library entry is being hovered by the mouse, if any.
@@ -1605,31 +1624,22 @@ fn compute_hovered_entry_index(app: &App, area: Rect) -> Option<usize> {
         return None;
     }
 
-    let scroll_offset = app.library.scroll_offset;
-    let album_art_style = app.config.layout.album_art_style;
+    let top_line = app.layout.rows.library_top_line;
+    let album_art_style = app.config.shared.layout.shared.album_art_style;
     let entries = app.library.flat_library();
 
-    let inner_y = my.saturating_sub(area.y) as usize;
-
-    let mut line = 0usize;
-    for (i, entry) in entries.iter().enumerate().skip(scroll_offset) {
-        let h = entry.height();
-
-        if inner_y >= line && inner_y < line + h {
-            // Suppress hover for entries under the art area in BelowAlbum mode.
-            if is_over_below_album_art(album_art_style, mx, area, entry) {
-                return None;
-            }
-            match entry {
-                LibraryEntry::Track { .. } => return Some(i),
-                // Only the second line (album name) triggers hover.
-                LibraryEntry::GroupHeader { .. } if inner_y - line == 1 => return Some(i),
-                _ => return None,
-            }
-        }
-        line += h;
+    let (i, line_in_entry) = entry_at_row(entries, area, top_line, my)?;
+    let entry = &entries[i];
+    // Suppress hover for entries under the art area in BelowAlbum mode.
+    if is_over_below_album_art(album_art_style, mx, area, entry) {
+        return None;
     }
-    None
+    match entry {
+        LibraryEntry::Track { .. } => Some(i),
+        // Only the second line (album name) triggers hover.
+        LibraryEntry::GroupHeader { .. } if line_in_entry == 1 => Some(i),
+        _ => None,
+    }
 }
 
 /// Renders a combined scrollbar + library scroll indicator on the rightmost column.
@@ -1775,56 +1785,13 @@ fn render_scrollbar_with_library_indicator(
     }
 }
 
-pub fn handle_key(app: &mut App, action: Action) {
+/// Handles `action` with the library focused: navigation and playing the
+/// selected track. Any action stops a fling first.
+pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
     app.library.cancel_inertia(&app.logic);
     let entries_len = app.library.flat_library_len();
 
     match action {
-        Action::Quit => app.quit_confirming = true,
-        Action::PlayPause => app.logic.handle(bc::LogicRequestMessage::ToggleCurrent),
-        Action::Next => app.logic.handle(bc::LogicRequestMessage::Next),
-        Action::Previous => app.logic.handle(bc::LogicRequestMessage::Previous),
-        Action::NextGroup => app.logic.handle(bc::LogicRequestMessage::NextGroup),
-        Action::PreviousGroup => app.logic.handle(bc::LogicRequestMessage::PreviousGroup),
-        Action::Stop => app.logic.handle(bc::LogicRequestMessage::StopCurrent),
-        Action::CyclePlaybackMode(dir) => app.cycle_playback_mode(dir),
-        Action::ToggleSortOrder(dir) => {
-            let scroll_target = app.library.selected_track_id().cloned();
-            let next = blackbird_client_shared::cycle(
-                &bc::SortOrder::ALL,
-                app.logic.get_sort_order(),
-                dir,
-            );
-            app.logic.set_sort_order(next);
-            app.library.mark_dirty();
-            app.library.scroll_to_track = scroll_target;
-            // Viewport will be re-centered when scroll_to_track resolves in tick().
-        }
-        Action::Search => app.toggle_search(),
-        Action::Lyrics => app.toggle_lyrics(),
-        Action::ToggleSidebar => app.toggle_sidebar(),
-        Action::Logs => app.toggle_logs(),
-        Action::Queue => app.toggle_queue(),
-        Action::Settings => app.toggle_settings(),
-        Action::VolumeMode => app.volume_editing = true,
-        Action::GotoPlaying => {
-            if let Some(track_id) = app.logic.get_playing_track_id() {
-                app.library.scroll_to_track = Some(track_id);
-            }
-        }
-        Action::SeekBackward => app.seek_relative(-SEEK_STEP_SECS),
-        Action::SeekForward => app.seek_relative(SEEK_STEP_SECS),
-        Action::Star => {
-            if let Some(track_id) = app.logic.get_playing_track_id() {
-                let starred = app
-                    .logic
-                    .library()
-                    .track(&track_id)
-                    .is_some_and(|t| t.starred);
-                app.logic.set_track_starred(&track_id, !starred);
-                app.library.mark_dirty();
-            }
-        }
         Action::MoveUp => {
             let mut new_index = app.library.selected_index;
             while new_index > 0 {
@@ -1930,8 +1897,11 @@ pub fn handle_key(app: &mut App, action: Action) {
                 app.logic.request_play_track(&id, bc::PlayPick::Anchor);
             }
         }
-        _ => {}
+        // Without entries to move to, navigation does nothing.
+        Action::PageDown | Action::GotoBottom => {}
+        _ => return Handled::No,
     }
+    Handled::Yes
 }
 
 /// Handle click in the library area.
@@ -1951,27 +1921,10 @@ pub fn handle_mouse_click(app: &mut App, library_area: Rect, x: u16, y: u16) {
         return;
     }
 
-    // Calculate which entry was clicked.
-    let inner_y = y.saturating_sub(library_area.y);
-    let scroll_offset = app.library.scroll_offset;
-
-    let mut line = 0usize;
-    let mut clicked_index = None;
-    let mut click_line_in_entry = 0usize;
-
-    let entries = app.library.flat_library();
-    for (i, entry) in entries.iter().enumerate().skip(scroll_offset) {
-        let h = entry.height();
-
-        if inner_y as usize >= line && (inner_y as usize) < line + h {
-            clicked_index = Some(i);
-            click_line_in_entry = inner_y as usize - line;
-            break;
-        }
-        line += h;
-    }
-
-    let Some(index) = clicked_index else {
+    let top_line = app.layout.rows.library_top_line;
+    let Some((index, click_line_in_entry)) =
+        entry_at_row(app.library.flat_library(), library_area, top_line, y)
+    else {
         return;
     };
 
@@ -1980,7 +1933,7 @@ pub fn handle_mouse_click(app: &mut App, library_area: Rect, x: u16, y: u16) {
     let geo = super::layout::library_geometry(library_area, total_lines, indicator_width);
     let heart_col = geo.heart_col;
     let is_heart_click = x as usize >= heart_col && x as usize <= heart_col + 1;
-    let album_art_style = app.config.layout.album_art_style;
+    let album_art_style = app.config.shared.layout.shared.album_art_style;
 
     // Extract the data we need from the entry before dropping the borrow.
     let entries = app.library.flat_library();

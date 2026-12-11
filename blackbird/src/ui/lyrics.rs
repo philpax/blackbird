@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use blackbird_client_shared::{SEEK_STEP_SECS, style as shared_style};
+use blackbird_client_shared::style as shared_style;
 use blackbird_core::{self as bc, Lyrics, util::seconds_to_hms_string};
 use ratatui::{
     Frame,
@@ -11,15 +11,9 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::keys::Action;
+use crate::{input::Handled, keys::Action};
 
 use super::ToColor;
-
-pub enum LyricsAction {
-    ToggleLyrics,
-    Quit,
-    SeekRelative(i64),
-}
 
 /// TUI-specific lyrics view state wrapping the shared data state.
 ///
@@ -216,41 +210,22 @@ fn draw_lyrics_content(
     }
 }
 
-pub fn handle_key(
+/// Handles `action` with the lyrics component focused.
+pub(crate) fn handle_action(
     lyrics: &mut LyricsViewState,
     logic: &bc::Logic,
     action: Action,
-) -> Option<LyricsAction> {
+) -> Handled {
+    let page = super::layout::PAGE_SCROLL_SIZE as i32;
     match action {
-        Action::Back => return Some(LyricsAction::ToggleLyrics),
-        Action::Quit => return Some(LyricsAction::Quit),
         Action::MoveUp => move_selection(lyrics, logic.get_playing_position(), -1),
         Action::MoveDown => move_selection(lyrics, logic.get_playing_position(), 1),
-        Action::PageUp => move_selection(
-            lyrics,
-            logic.get_playing_position(),
-            -(super::layout::PAGE_SCROLL_SIZE as i32),
-        ),
-        Action::PageDown => move_selection(
-            lyrics,
-            logic.get_playing_position(),
-            super::layout::PAGE_SCROLL_SIZE as i32,
-        ),
+        Action::PageUp => move_selection(lyrics, logic.get_playing_position(), -page),
+        Action::PageDown => move_selection(lyrics, logic.get_playing_position(), page),
         Action::Select => seek_to_selected(lyrics, logic),
-        Action::SeekForward => {
-            return Some(LyricsAction::SeekRelative(SEEK_STEP_SECS));
-        }
-        Action::SeekBackward => {
-            return Some(LyricsAction::SeekRelative(-SEEK_STEP_SECS));
-        }
-        Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
-        Action::Next => logic.handle(bc::LogicRequestMessage::Next),
-        Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
-        Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
-        Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
-        _ => {}
+        _ => return Handled::No,
     }
-    None
+    Handled::Yes
 }
 
 /// Unified click handler for both the full-panel and sidebar lyrics views.
@@ -617,28 +592,6 @@ pub fn line_index_to_duration(lyrics_data: &Lyrics, line_index: usize) -> Option
     lyrics_data.lines.get(line_index)?.start
 }
 
-/// Pure function: computes the new sidebar width from a drag position.
-///
-/// For a left sidebar, `sidebar_outer_x` is the sidebar's left edge X coordinate,
-/// and the width grows as the mouse moves right (`mouse_x - sidebar_outer_x`).
-/// For a right sidebar, `sidebar_outer_x` is the sidebar's right edge X coordinate,
-/// and the width grows as the mouse moves left (`sidebar_outer_x - mouse_x`).
-/// The result is clamped to `[min, max]`.
-pub fn compute_sidebar_width_from_drag(
-    mouse_x: u16,
-    sidebar_outer_x: u16,
-    is_left: bool,
-    min: u16,
-    max: u16,
-) -> u16 {
-    let raw_width = if is_left {
-        mouse_x.saturating_sub(sidebar_outer_x)
-    } else {
-        sidebar_outer_x.saturating_sub(mouse_x)
-    };
-    raw_width.clamp(min, max)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,28 +743,6 @@ mod tests {
     fn line_index_to_duration_returns_none_for_unsynced() {
         let lyrics = make_lyrics(true, &[(None, "no timestamp")]);
         assert_eq!(line_index_to_duration(&lyrics, 0), None);
-    }
-
-    #[test]
-    fn compute_width_from_drag_right_sidebar() {
-        // Right sidebar: width = right_edge - mouse_x.
-        // right_edge = 80, mouse_x = 50 → width = 30.
-        assert_eq!(compute_sidebar_width_from_drag(50, 80, false, 10, 40), 30);
-        // Clamp to min.
-        assert_eq!(compute_sidebar_width_from_drag(75, 80, false, 10, 40), 10);
-        // Clamp to max.
-        assert_eq!(compute_sidebar_width_from_drag(10, 80, false, 10, 40), 40);
-    }
-
-    #[test]
-    fn compute_width_from_drag_left_sidebar() {
-        // Left sidebar: width = mouse_x - left_edge.
-        // left_edge = 0, mouse_x = 30 → width = 30.
-        assert_eq!(compute_sidebar_width_from_drag(30, 0, true, 10, 40), 30);
-        // Clamp to min.
-        assert_eq!(compute_sidebar_width_from_drag(5, 0, true, 10, 40), 10);
-        // Clamp to max.
-        assert_eq!(compute_sidebar_width_from_drag(50, 0, true, 10, 40), 40);
     }
 
     // ── Selection indicator tests ──────────────────────────────────────────

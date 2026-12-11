@@ -12,7 +12,7 @@ use blackbird_state::{AlbumId, CoverArtId, TrackId};
 use crate::{Library, TrackDisplayDetails, deliver};
 
 /// A failure that a frontend should tell the user about, delivered on
-/// [`LogicArgs::error_tx`](crate::LogicArgs::error_tx) as it happens.
+/// [`LogicReceivers::error_rx`](crate::LogicReceivers::error_rx) as it happens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppStateError {
     /// The library couldn't be loaded, from either the cache or the server.

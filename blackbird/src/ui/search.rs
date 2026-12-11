@@ -2,20 +2,19 @@ use blackbird_client_shared::style as shared_style;
 use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
-use crate::keys::Action;
+use crate::{
+    app::{App, FocusedPanel},
+    input::Handled,
+    keys::Action,
+};
 
 use super::{ToColor, TrackIndicator};
-
-pub enum SearchAction {
-    ToggleSearch,
-    GotoTrack(TrackId),
-}
 
 pub struct SearchState {
     pub query: String,
@@ -94,8 +93,7 @@ impl SearchState {
     /// Handle a left-mouse-down inside the search panel. Either starts a
     /// scrollbar drag (click in the rightmost column) or records a pending
     /// click that `handle_mouse_up` will resolve as a track play.
-    pub fn handle_mouse_click(&mut self, area: Rect, x: u16, y: u16) {
-        let results = results_area(area);
+    pub fn handle_mouse_click(&mut self, results: Rect, x: u16, y: u16) {
         if y < results.y || y >= results.y + results.height || self.results.is_empty() {
             return;
         }
@@ -125,8 +123,7 @@ impl SearchState {
     /// drags to `apply_scrollbar_drag` and content drags to
     /// `apply_content_drag`. Promotes a pending click to a drag so mouse-up
     /// won't play a track.
-    pub fn handle_mouse_drag(&mut self, area: Rect, x: u16, y: u16) {
-        let results = results_area(area);
+    pub fn handle_mouse_drag(&mut self, results: Rect, x: u16, y: u16) {
         let total = self.results.len();
 
         // Continue an in-progress scrollbar drag regardless of x.
@@ -157,22 +154,23 @@ impl SearchState {
     }
 
     /// Handle a left-mouse-up inside the search panel. If a click is still
-    /// pending (no drag intervened), play the clicked track and close search.
-    pub fn handle_mouse_up(&mut self, logic: &bc::Logic) -> Option<SearchAction> {
+    /// pending (no drag intervened), play the clicked track and return
+    /// `true`, so the caller can close search.
+    pub fn handle_mouse_up(&mut self, logic: &bc::Logic) -> bool {
         let pending = self.click_pending.take();
         let outcome = self.viewport.end_drag();
 
         if outcome != super::scroll::EndDragOutcome::Idle {
-            return None;
+            return false;
         }
 
         if let Some((_x, _y, index)) = pending
             && let Some(track_id) = self.results.get(index)
         {
             logic.request_play_track(track_id, bc::PlayPick::Anchor);
-            return Some(SearchAction::ToggleSearch);
+            return true;
         }
-        None
+        false
     }
 
     /// Handle a mouse-wheel scroll inside the search panel. `direction` is
@@ -191,29 +189,21 @@ impl SearchState {
         )
     }
 
-    pub fn handle_key(&mut self, logic: &bc::Logic, action: Action) -> Option<SearchAction> {
+    /// Moves the selection and edits the query. Returns `false` for actions
+    /// that need the rest of the app, which [`handle_action`] handles.
+    fn handle_list_action(&mut self, logic: &bc::Logic, action: Action) -> bool {
         match action {
-            Action::Back => return Some(SearchAction::ToggleSearch),
-            Action::Select => {
-                if let Some(track_id) = self.results.get(self.selected_index) {
-                    logic.request_play_track(track_id, bc::PlayPick::Anchor);
-                    return Some(SearchAction::ToggleSearch);
+            Action::MoveUp => {
+                if self.selected_index > 0 {
+                    self.selected_index -= 1;
+                    self.ensure_selection_visible();
                 }
             }
-            Action::GotoSelected => {
-                if let Some(track_id) = self.results.get(self.selected_index) {
-                    return Some(SearchAction::GotoTrack(track_id.clone()));
+            Action::MoveDown => {
+                if self.selected_index + 1 < self.results.len() {
+                    self.selected_index += 1;
+                    self.ensure_selection_visible();
                 }
-            }
-            Action::MoveUp if self.selected_index > 0 => {
-                self.selected_index -= 1;
-                self.ensure_selection_visible();
-            }
-            Action::MoveDown
-                if !self.results.is_empty() && self.selected_index < self.results.len() - 1 =>
-            {
-                self.selected_index += 1;
-                self.ensure_selection_visible();
             }
             Action::DeleteChar => {
                 self.query.pop();
@@ -227,10 +217,35 @@ impl SearchState {
                 self.query.push(c);
                 self.update(logic);
             }
-            _ => {}
+            _ => return false,
         }
-        None
+        true
     }
+}
+
+/// Handles `action` with search focused. `Select` plays the selected result
+/// and `GotoSelected` shows it in the library; both close search.
+pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
+    let selected = app.search.results.get(app.search.selected_index).cloned();
+    match action {
+        Action::Select => {
+            if let Some(track_id) = selected {
+                app.logic
+                    .request_play_track(&track_id, bc::PlayPick::Anchor);
+                app.set_focus(FocusedPanel::Library);
+            }
+        }
+        Action::GotoSelected => {
+            if let Some(track_id) = selected {
+                app.logic.set_scroll_target(&track_id);
+                app.library.scroll_to_track = Some(track_id);
+                app.set_focus(FocusedPanel::Library);
+            }
+        }
+        _ if app.search.handle_list_action(&app.logic, action) => {}
+        _ => return Handled::No,
+    }
+    Handled::Yes
 }
 
 pub fn draw(
@@ -245,14 +260,8 @@ pub fn draw(
         .title(" Search ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(style.panels.border().to_color()));
-
-    let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
+    let chunks = split(area);
 
     search.viewport.visible_height = chunks[1].height as usize;
     search.viewport.clamp(search.results.len());
@@ -353,31 +362,24 @@ pub fn draw(
     );
 }
 
-/// `(start_y, end_y)` row range covered by the results list, mirroring the
-/// layout in `draw` (border + 1-row input + content + border).
-fn results_y_range(area: Rect) -> (u16, u16) {
-    let start = area.y + 2;
-    let end = area.y + area.height.saturating_sub(1);
-    (start, end)
+/// The query line and the results list of the search panel at `area`.
+fn split(area: Rect) -> [Rect; 2] {
+    let inner = Block::bordered().inner(area);
+    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner)
 }
 
-/// `Rect` covering the results list, matching the layout in `draw`.
-fn results_area(area: Rect) -> Rect {
-    let (start, end) = results_y_range(area);
-    Rect {
-        x: area.x + 1,
-        y: start,
-        width: area.width.saturating_sub(2),
-        height: end.saturating_sub(start),
-    }
+/// The results list of the search panel at `area`.
+pub(crate) fn results_rect(area: Rect) -> Rect {
+    split(area)[1]
 }
 
 /// Computes which search result row the mouse is hovering over, if any.
-/// `scroll_line` is the viewport's first visible row (`SearchState.viewport.line`).
+/// `results` is the results list (see [`results_rect`]) and `scroll_line`
+/// the viewport's first visible row (`SearchState.viewport.line`).
 pub fn hovered_result_index(
     mouse: Option<(u16, u16)>,
-    area: Rect,
+    results: Rect,
     scroll_line: usize,
 ) -> Option<usize> {
-    super::panel::hovered_row(mouse, results_area(area), scroll_line)
+    super::panel::hovered_row(mouse, results, scroll_line)
 }

@@ -7,14 +7,16 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState},
 };
 
-use crate::{keys::Action, log_buffer::LogBuffer};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::{app::App, input::Handled, keys::Action, log_buffer::LogBuffer};
 
 use super::ToColor;
 
-pub enum LogsAction {
-    ToggleLogs,
-    Quit,
-}
+/// The display width of the log target column.
+const LOG_TARGET_WIDTH: usize = 24;
+/// The ellipsis that marks a shortened target.
+const LOG_TARGET_ELLIPSIS: &str = "...";
 
 pub struct LogsState {
     pub log_buffer: LogBuffer,
@@ -36,7 +38,7 @@ impl LogsState {
 }
 
 pub fn draw(frame: &mut Frame, logs: &mut LogsState, style: &shared_style::Style, area: Rect) {
-    let entries = logs.log_buffer.get_entries();
+    let entries = logs.log_buffer.entries();
 
     let block = Block::default()
         .title(format!(" Logs ({}) ", entries.len()))
@@ -78,15 +80,7 @@ pub fn draw(frame: &mut Frame, logs: &mut LogsState, style: &shared_style::Style
                 tracing::Level::TRACE => "TRC",
             };
 
-            // Truncate target if too long.
-            let target = if entry.target.len() > super::layout::LOG_TARGET_WIDTH {
-                format!(
-                    "...{}",
-                    &entry.target[entry.target.len() - super::layout::LOG_TARGET_SUFFIX_LEN..]
-                )
-            } else {
-                entry.target.clone()
-            };
+            let target = shorten_target(&entry.target);
 
             let line = Line::from(vec![
                 Span::styled(
@@ -96,10 +90,7 @@ pub fn draw(frame: &mut Frame, logs: &mut LogsState, style: &shared_style::Style
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
-                Span::styled(
-                    format!("{target:width$}", width = super::layout::LOG_TARGET_WIDTH),
-                    Style::default().fg(track_duration_color),
-                ),
+                Span::styled(target, Style::default().fg(track_duration_color)),
                 Span::raw(" "),
                 Span::styled(&entry.message, Style::default().fg(text_color)),
             ]);
@@ -127,34 +118,65 @@ pub fn draw(frame: &mut Frame, logs: &mut LogsState, style: &shared_style::Style
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
-pub fn handle_key(logs: &mut LogsState, action: Action) -> Option<LogsAction> {
-    let log_len = logs.log_buffer.len();
-
-    match action {
-        Action::Back => return Some(LogsAction::ToggleLogs),
-        Action::Quit => return Some(LogsAction::Quit),
-        Action::MoveUp => {
-            logs.scroll_offset = logs.scroll_offset.saturating_sub(1);
-        }
-        Action::MoveDown if log_len > 0 => {
-            logs.scroll_offset = (logs.scroll_offset + 1).min(log_len - 1);
-        }
-        Action::PageUp => {
-            logs.scroll_offset = logs
-                .scroll_offset
-                .saturating_sub(super::layout::PAGE_SCROLL_SIZE);
-        }
-        Action::PageDown if log_len > 0 => {
-            logs.scroll_offset =
-                (logs.scroll_offset + super::layout::PAGE_SCROLL_SIZE).min(log_len - 1);
-        }
-        Action::GotoTop => {
-            logs.scroll_offset = 0;
-        }
-        Action::GotoBottom if log_len > 0 => {
-            logs.scroll_offset = log_len - 1;
-        }
-        _ => {}
+/// The target padded or shortened to exactly [`LOG_TARGET_WIDTH`] columns.
+/// A long target keeps its end, which names the most specific module.
+fn shorten_target(target: &str) -> String {
+    let width = target.width();
+    if width <= LOG_TARGET_WIDTH {
+        return format!("{target}{}", " ".repeat(LOG_TARGET_WIDTH - width));
     }
-    None
+    let budget = LOG_TARGET_WIDTH - LOG_TARGET_ELLIPSIS.width();
+    let mut used = 0;
+    let start = target
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| {
+            used += c.width().unwrap_or(0);
+            used <= budget
+        })
+        .last()
+        .map_or(target.len(), |(i, _)| i);
+    let tail = &target[start..];
+    let pad = budget - tail.width();
+    format!("{LOG_TARGET_ELLIPSIS}{tail}{}", " ".repeat(pad))
+}
+
+/// Moves the selected log entry by `delta`, clamped to the entries.
+pub fn scroll_by(logs: &mut LogsState, delta: isize) {
+    let last = logs.log_buffer.len().saturating_sub(1);
+    logs.scroll_offset = logs.scroll_offset.saturating_add_signed(delta).min(last);
+}
+
+/// Handles `action` with the logs panel focused.
+pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
+    let page = super::layout::PAGE_SCROLL_SIZE as isize;
+    let logs = &mut app.logs;
+    match action {
+        Action::MoveUp => scroll_by(logs, -1),
+        Action::MoveDown => scroll_by(logs, 1),
+        Action::PageUp => scroll_by(logs, -page),
+        Action::PageDown => scroll_by(logs, page),
+        Action::GotoTop => logs.scroll_offset = 0,
+        Action::GotoBottom => logs.scroll_to_end(),
+        _ => return Handled::No,
+    }
+    Handled::Yes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_fill_the_column_by_display_width() {
+        assert_eq!(shorten_target("blackbird").width(), LOG_TARGET_WIDTH);
+        let long = "blackbird_core::some::deeply::nested::module";
+        let shortened = shorten_target(long);
+        assert_eq!(shortened.width(), LOG_TARGET_WIDTH);
+        assert!(shortened.starts_with(LOG_TARGET_ELLIPSIS));
+        assert!(long.ends_with(shortened.trim_start_matches(LOG_TARGET_ELLIPSIS)));
+        // Wide characters are measured by their display width, not bytes.
+        let wide = "ブラックバードの非常に長いモジュール名";
+        assert_eq!(shorten_target(wide).width(), LOG_TARGET_WIDTH);
+    }
 }

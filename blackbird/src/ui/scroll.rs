@@ -12,9 +12,14 @@ use ratatui::{
     style::{Color, Style},
 };
 
-use super::layout::{
-    DRAG_VELOCITY_SMOOTHING, INERTIA_FRICTION, INERTIA_INITIAL_BOOST, INERTIA_STOP_THRESHOLD,
-};
+// Drag inertia scrolling parameters.
+const INERTIA_FRICTION: f64 = 0.973;
+const INERTIA_STOP_THRESHOLD: f64 = 0.1;
+/// Multiplier applied to the drag velocity when seeding inertia on release.
+const INERTIA_INITIAL_BOOST: f64 = 0.7;
+/// Exponential smoothing factor for drag velocity (0 = no smoothing, 1 =
+/// ignore new samples).
+const DRAG_VELOCITY_SMOOTHING: f64 = 0.3;
 
 #[derive(Debug, Default)]
 pub struct Scroller {

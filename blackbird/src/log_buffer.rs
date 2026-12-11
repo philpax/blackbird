@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use tracing::Subscriber;
 use tracing_subscriber::Layer;
@@ -17,33 +20,43 @@ pub struct LogEntry {
 /// Shared log buffer that can be written to by the tracing layer and read by the UI.
 #[derive(Clone)]
 pub struct LogBuffer {
-    entries: Arc<Mutex<Vec<LogEntry>>>,
+    entries: Arc<Mutex<VecDeque<LogEntry>>>,
 }
 
 impl LogBuffer {
     pub fn new() -> Self {
         Self {
-            entries: Arc::new(Mutex::new(Vec::new())),
+            entries: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
         }
     }
 
     /// Push a new log entry, evicting old entries if the buffer is full.
     fn push(&self, entry: LogEntry) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.lock();
         if entries.len() >= MAX_LOG_ENTRIES {
-            entries.remove(0);
+            entries.pop_front();
         }
-        entries.push(entry);
+        entries.push_back(entry);
     }
 
-    /// Get a snapshot of all log entries.
-    pub fn get_entries(&self) -> Vec<LogEntry> {
-        self.entries.lock().unwrap().clone()
+    /// Locks the entries, oldest first. Logging from any thread blocks while
+    /// the guard is held, so hold it only to read.
+    pub fn entries(&self) -> MutexGuard<'_, VecDeque<LogEntry>> {
+        self.lock()
     }
 
     /// Get the number of log entries.
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.lock().len()
+    }
+
+    /// Locks the entries. A thread that panicked while logging leaves them
+    /// intact (a push either happened or didn't), so a poisoned lock is
+    /// still usable.
+    fn lock(&self) -> MutexGuard<'_, VecDeque<LogEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

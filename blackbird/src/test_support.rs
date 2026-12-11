@@ -2,10 +2,10 @@
 
 use std::ops::{Deref, DerefMut};
 
-use blackbird_core::{self as bc, test_support::LogicReceivers};
+use blackbird_core as bc;
 use blackbird_test_support::{MockServer, TestDir};
 
-use crate::{app::App, config::Config, cover_art::CoverArtCache, log_buffer::LogBuffer};
+use crate::{app::App, config::Config, log_buffer::LogBuffer};
 
 /// An [`App`] for tests, along with the resources it uses that must outlive
 /// it. Dereferences to the app.
@@ -41,32 +41,17 @@ pub(crate) fn test_app() -> TestApp {
     let server = MockServer::never_responding();
     let dir = TestDir::new();
 
-    let (args, receivers) = bc::LogicArgs::for_test(server.base_url());
-    let LogicReceivers {
-        cover_art_loaded_rx,
-        lyrics_loaded_rx,
-        similar_songs_loaded_rx,
-        library_populated_rx,
-        track_updated_rx,
-        error_rx,
-    } = receivers;
-    let logic = bc::Logic::new(args);
-    let playback_to_logic_rx = logic.subscribe_to_playback_events();
+    let (logic, receivers) = bc::Logic::new(bc::LogicArgs::for_test(server.base_url()));
     let mut app = App::new(
         Config::default(),
         dir.join("config.toml"),
         logic,
-        playback_to_logic_rx,
-        CoverArtCache::new(cover_art_loaded_rx, dir.join("album-art-cache")),
-        lyrics_loaded_rx,
-        similar_songs_loaded_rx,
-        library_populated_rx,
-        track_updated_rx,
-        error_rx,
+        receivers,
+        dir.join("album-art-cache"),
         LogBuffer::new(),
     );
     app.logic.set_has_loaded_all_tracks(true);
-    app.config.layout.sidebar.enabled = false;
+    app.config.shared.layout.shared.sidebar.enabled = false;
 
     TestApp {
         app,

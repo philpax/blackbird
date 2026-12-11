@@ -1,15 +1,15 @@
-use blackbird_client_shared::{SEEK_STEP_SECS, config::SidebarComponent};
+use blackbird_client_shared::config::SidebarComponent;
 use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{
     Frame,
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{List, ListItem, ListState, Paragraph},
+    widgets::{Block, List, ListItem, ListState, Paragraph},
 };
 use smallvec::SmallVec;
 
-use crate::{app::App, keys::Action};
+use crate::{app::App, input::Handled, keys::Action};
 
 use super::{ToColor, layout};
 
@@ -19,7 +19,7 @@ use super::{ToColor, layout};
 /// `App` (`app.lyrics`, `app.similar_songs`); this struct only holds the
 /// configured order and which component has keyboard focus. To add a new
 /// component: add a config variant, plus switch arms in `draw_component`,
-/// `handle_key`, `handle_mouse_click`, and `handle_scroll`.
+/// `handle_action`, `handle_mouse_click`, and `handle_scroll`.
 #[derive(Debug, Clone)]
 pub struct SidebarState {
     /// The configured component order, mapped from the shared config.
@@ -50,7 +50,9 @@ impl SidebarState {
     /// Builds the runtime order from the shared config.
     pub fn from_config(config: &crate::config::Config) -> Self {
         let order = config
+            .shared
             .layout
+            .shared
             .sidebar
             .components()
             .iter()
@@ -66,7 +68,9 @@ impl SidebarState {
     /// component to the new order so focus doesn't drift.
     pub fn update_from_config(&mut self, config: &crate::config::Config) {
         let order: SmallVec<[SidebarComponentId; 4]> = config
+            .shared
             .layout
+            .shared
             .sidebar
             .components()
             .iter()
@@ -259,18 +263,20 @@ impl SimilarSongsState {
         )
     }
 
-    /// Handle a key; plays the selected track on `Select`.
-    pub fn handle_key(&mut self, logic: &bc::Logic, action: Action) {
+    /// Handle an action; plays the selected track on `Select`.
+    pub fn handle_action(&mut self, logic: &bc::Logic, action: Action) -> Handled {
         match action {
-            Action::MoveUp if self.selected_index > 0 => {
-                self.selected_index -= 1;
-                self.ensure_selection_visible();
+            Action::MoveUp => {
+                if self.selected_index > 0 {
+                    self.selected_index -= 1;
+                    self.ensure_selection_visible();
+                }
             }
-            Action::MoveDown
-                if !self.results.is_empty() && self.selected_index < self.results.len() - 1 =>
-            {
-                self.selected_index += 1;
-                self.ensure_selection_visible();
+            Action::MoveDown => {
+                if self.selected_index + 1 < self.results.len() {
+                    self.selected_index += 1;
+                    self.ensure_selection_visible();
+                }
             }
             Action::PageUp => move_selection_by(self, -(layout::PAGE_SCROLL_SIZE as i32)),
             Action::PageDown => move_selection_by(self, layout::PAGE_SCROLL_SIZE as i32),
@@ -279,13 +285,9 @@ impl SimilarSongsState {
                     logic.request_play_track(track_id, bc::PlayPick::Anchor);
                 }
             }
-            Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
-            Action::Next => logic.handle(bc::LogicRequestMessage::Next),
-            Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
-            Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
-            Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
-            _ => {}
+            _ => return Handled::No,
         }
+        Handled::Yes
     }
 }
 
@@ -426,118 +428,54 @@ impl QueueSidebarState {
         )
     }
 
-    /// Handle a key; plays the selected track on `Select`.
-    pub fn handle_key(&mut self, logic: &bc::Logic, action: Action) {
+    /// Handle an action; plays the selected track on `Select`.
+    pub fn handle_action(&mut self, logic: &bc::Logic, action: Action) -> Handled {
         let total_items = logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
-        // Nothing to navigate if the queue is empty.
-        if total_items == 0 {
-            match action {
-                Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
-                Action::Next => logic.handle(bc::LogicRequestMessage::Next),
-                Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
-                Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
-                Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
-                Action::CyclePlaybackMode(dir) => {
-                    let next = blackbird_client_shared::cycle(
-                        &bc::PlaybackMode::ALL,
-                        logic.get_playback_mode(),
-                        dir,
-                    );
-                    logic.set_playback_mode(next);
-                }
-                _ => {}
-            }
-            return;
-        }
+        let page = layout::PAGE_SCROLL_SIZE;
         match action {
-            Action::MoveUp if self.selected_index > 0 => {
-                self.selected_index -= 1;
+            Action::MoveUp | Action::MoveDown | Action::PageUp | Action::PageDown
+                if total_items == 0 => {}
+            Action::MoveUp => {
+                self.selected_index = self.selected_index.saturating_sub(1);
                 self.ensure_selection_visible();
             }
-            Action::MoveDown if self.selected_index < total_items.saturating_sub(1) => {
-                self.selected_index += 1;
+            Action::MoveDown => {
+                self.selected_index = (self.selected_index + 1).min(total_items - 1);
                 self.ensure_selection_visible();
             }
             Action::PageUp => {
-                let new_index =
-                    (self.selected_index as i32 - layout::PAGE_SCROLL_SIZE as i32).max(0);
-                self.selected_index = new_index as usize;
+                self.selected_index = self.selected_index.saturating_sub(page);
                 self.ensure_selection_visible();
             }
             Action::PageDown => {
-                let new_index = (self.selected_index as i32 + layout::PAGE_SCROLL_SIZE as i32)
-                    .min(total_items as i32 - 1);
-                self.selected_index = new_index as usize;
+                self.selected_index = (self.selected_index + page).min(total_items - 1);
                 self.ensure_selection_visible();
             }
-            Action::Select => {
-                super::queue::play_queue_index(logic, self.selected_index);
-            }
-            Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
-            Action::Next => logic.handle(bc::LogicRequestMessage::Next),
-            Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
-            Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
-            Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
-            Action::CyclePlaybackMode(dir) => {
-                let next = blackbird_client_shared::cycle(
-                    &bc::PlaybackMode::ALL,
-                    logic.get_playback_mode(),
-                    dir,
-                );
-                logic.set_playback_mode(next);
-            }
-            _ => {}
+            Action::Select => super::queue::play_queue_index(logic, self.selected_index),
+            _ => return Handled::No,
         }
+        Handled::Yes
     }
 }
 
-/// Draws the full sidebar: the component sub-areas stacked vertically, each
-/// drawing its own bordered block. `area` is the sidebar region from the
-/// content layout (no outer border).
-pub fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, is_focused: bool) {
-    if app.sidebar.is_empty() {
-        let msg = Paragraph::new("No sidebar components enabled.")
-            .style(Style::default().fg(app.config.style.library.track_duration().to_color()));
-        let inner = Rect::new(
-            area.x + 1,
-            area.y + 1,
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        );
-        frame.render_widget(msg, inner);
-        return;
-    }
+/// The message shown in place of a sidebar with no components.
+pub(crate) const EMPTY_SIDEBAR_MESSAGE: &str = "No sidebar components enabled.";
 
-    let component_rects = sidebar_layout(area, app);
-    // Clone the order so `draw_component` can borrow `app` mutably.
-    let order: SmallVec<[SidebarComponentId; 4]> = app.sidebar.order.clone();
-    for (idx, component) in order.iter().enumerate() {
-        let Some(rect) = component_rects.get(idx).copied() else {
-            continue;
-        };
-        let focused = is_focused && idx == app.sidebar.focused_component;
-        draw_component(frame, app, *component, rect, focused);
-    }
+/// Draws the sidebar column at `area` when it has no components.
+pub fn draw_empty(frame: &mut Frame, app: &App, area: Rect) {
+    let msg = Paragraph::new(EMPTY_SIDEBAR_MESSAGE)
+        .style(Style::default().fg(app.config.shared.style.library.track_duration().to_color()));
+    frame.render_widget(msg, Block::bordered().inner(area));
 }
 
-/// Draws the full-panel view of the sidebar components (used when no sidebar is
-/// visible), filling the content area. The caller guarantees the component list
-/// is non-empty; an empty sidebar renders the library with a hint instead.
-pub fn draw_panel(frame: &mut Frame, app: &mut App, area: Rect) {
-    let component_rects = sidebar_layout(area, app);
-    // Clone the order so `draw_component` can borrow `app` mutably.
-    let order: SmallVec<[SidebarComponentId; 4]> = app.sidebar.order.clone();
-    for (idx, component) in order.iter().enumerate() {
-        let Some(rect) = component_rects.get(idx).copied() else {
-            continue;
-        };
-        draw_component(
-            frame,
-            app,
-            *component,
-            rect,
-            idx == app.sidebar.focused_component,
-        );
+/// Draws each sidebar component into its rect from the frame layout, in the
+/// sidebar column or as the main panel. The focused component is drawn as
+/// focused when `focused` is set.
+pub fn draw_components(frame: &mut Frame, app: &mut App, focused: bool) {
+    let components = app.layout.sidebar_components.clone();
+    for (idx, (component, rect)) in components.into_iter().enumerate() {
+        let is_focused = focused && idx == app.sidebar.focused_component;
+        draw_component(frame, app, component, rect, is_focused);
     }
 }
 
@@ -555,7 +493,7 @@ fn draw_component(
             super::lyrics::draw_lyrics_component(
                 frame,
                 &mut app.lyrics,
-                &app.config.style,
+                &app.config.shared.style,
                 app.logic.get_playing_position(),
                 area,
                 focused,
@@ -571,22 +509,16 @@ fn draw_component(
     }
 }
 
-/// Public wrapper over [`sidebar_layout`] so other modules (e.g. mouse
-/// hit-testing in `ui::panel`) can compute component rects.
-pub fn layout_for(app: &App, area: Rect) -> SmallVec<[Rect; 4]> {
-    sidebar_layout(area, app)
-}
-
 /// Splits `area` vertically among the sidebar components by proportional
-/// height. The fractions come from `config.layout.sidebar.heights`; when
+/// height. The fractions come from `config.shared.layout.shared.sidebar.heights`; when
 /// they're missing or mismatched, falls back to equal shares.
-fn sidebar_layout(area: Rect, app: &App) -> SmallVec<[Rect; 4]> {
+pub(crate) fn sidebar_layout(area: Rect, app: &App) -> SmallVec<[Rect; 4]> {
     let order = &app.sidebar.order;
     let mut rects = SmallVec::new();
     if order.is_empty() || area.height == 0 {
         return rects;
     }
-    let heights = app.config.layout.sidebar.heights();
+    let heights = app.config.shared.layout.shared.sidebar.heights();
     let fractions: SmallVec<[f32; 4]> = if heights.len() == order.len() {
         let sum: f32 = heights.iter().sum();
         if sum <= 0.0 {
@@ -615,7 +547,7 @@ fn sidebar_layout(area: Rect, app: &App) -> SmallVec<[Rect; 4]> {
 
 /// Draws the similar-songs component (bordered block + result list).
 pub fn draw_similar_songs(frame: &mut Frame, app: &mut App, area: Rect, focused: bool) {
-    let style = &app.config.style;
+    let style = &app.config.shared.style;
     let block = super::framed_block(" Similar songs ", style.sidebar.similar_border().to_color());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -677,7 +609,7 @@ pub fn draw_similar_songs(frame: &mut Frame, app: &mut App, area: Rect, focused:
             let line = super::render_track_line(
                 track_id,
                 &library,
-                &app.config.style,
+                &app.config.shared.style,
                 is_selected,
                 super::TrackIndicator::None,
                 false,
@@ -719,7 +651,7 @@ pub fn draw_similar_songs(frame: &mut Frame, app: &mut App, area: Rect, focused:
 
 /// Draws the queue sidebar component (bordered block + track list).
 pub fn draw_queue_sidebar(frame: &mut Frame, app: &mut App, area: Rect, focused: bool) {
-    let style = &app.config.style;
+    let style = &app.config.shared.style;
     let block = super::framed_block(" Queue ", style.sidebar.queue_border().to_color());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -786,7 +718,7 @@ pub fn draw_queue_sidebar(frame: &mut Frame, app: &mut App, area: Rect, focused:
             let line = super::render_track_line(
                 track_id,
                 &library,
-                &app.config.style,
+                &app.config.shared.style,
                 is_selected,
                 indicator,
                 dimmed,
@@ -826,60 +758,23 @@ pub fn draw_queue_sidebar(frame: &mut Frame, app: &mut App, area: Rect, focused:
     );
 }
 
-/// Handle a key in the sidebar, dispatching to the focused component.
-pub fn handle_key(app: &mut App, action: Action) -> Option<SidebarKeyAction> {
-    let component = app
+/// Handles `action` with the sidebar focused, in its focused component.
+pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
+    let Some(component) = app
         .sidebar
         .order
         .get(app.sidebar.focused_component)
-        .copied()?;
+        .copied()
+    else {
+        return Handled::No;
+    };
     match component {
         SidebarComponentId::Lyrics => {
-            let la = super::lyrics::handle_key(&mut app.lyrics, &app.logic, action);
-            match la {
-                Some(super::lyrics::LyricsAction::ToggleLyrics) => {
-                    Some(SidebarKeyAction::TogglePanel)
-                }
-                Some(super::lyrics::LyricsAction::Quit) => Some(SidebarKeyAction::Quit),
-                Some(super::lyrics::LyricsAction::SeekRelative(secs)) => {
-                    Some(SidebarKeyAction::SeekRelative(secs))
-                }
-                None => None,
-            }
+            super::lyrics::handle_action(&mut app.lyrics, &app.logic, action)
         }
-        SidebarComponentId::SimilarSongs => {
-            // Transport keys work while similar songs has focus too. Seek is
-            // returned as an action for main.rs to apply (like lyrics).
-            match action {
-                Action::Back => Some(SidebarKeyAction::TogglePanel),
-                Action::SeekForward => Some(SidebarKeyAction::SeekRelative(SEEK_STEP_SECS)),
-                Action::SeekBackward => Some(SidebarKeyAction::SeekRelative(-SEEK_STEP_SECS)),
-                _ => {
-                    app.similar_songs.handle_key(&app.logic, action);
-                    None
-                }
-            }
-        }
-        SidebarComponentId::Queue => {
-            // Transport and navigation keys work in the queue sidebar.
-            match action {
-                Action::Back => Some(SidebarKeyAction::TogglePanel),
-                Action::SeekForward => Some(SidebarKeyAction::SeekRelative(SEEK_STEP_SECS)),
-                Action::SeekBackward => Some(SidebarKeyAction::SeekRelative(-SEEK_STEP_SECS)),
-                _ => {
-                    app.queue_sidebar.handle_key(&app.logic, action);
-                    None
-                }
-            }
-        }
+        SidebarComponentId::SimilarSongs => app.similar_songs.handle_action(&app.logic, action),
+        SidebarComponentId::Queue => app.queue_sidebar.handle_action(&app.logic, action),
     }
-}
-
-/// Actions the sidebar key handler returns to `main.rs`.
-pub enum SidebarKeyAction {
-    TogglePanel,
-    Quit,
-    SeekRelative(i64),
 }
 
 /// Handle a coalesced scroll in the sidebar, dispatching to the focused
@@ -911,121 +806,35 @@ pub fn handle_scroll(app: &mut App, direction: i32, steps: usize) {
     }
 }
 
-/// Handle a mouse drag inside the sidebar content, dispatching to the
-/// similar-songs or queue component under the cursor. The lyrics component has
-/// no content-drag behavior, so drags over it are no-ops.
-pub fn handle_mouse_drag(app: &mut App, sidebar_area: Rect, x: u16, y: u16) {
-    if app.sidebar.is_empty() {
-        return;
-    }
-    let component_rects = sidebar_layout(sidebar_area, app);
-    let order: SmallVec<[SidebarComponentId; 4]> = app.sidebar.order.clone();
-    for (idx, component) in order.iter().enumerate() {
-        let Some(rect) = component_rects.get(idx).copied() else {
-            continue;
-        };
-        if y >= rect.y && y < rect.y + rect.height {
-            match *component {
-                SidebarComponentId::SimilarSongs => {
-                    app.similar_songs.handle_mouse_drag(rect, x, y);
-                }
-                SidebarComponentId::Queue => {
-                    let total_items = app.logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
-                    app.queue_sidebar.handle_mouse_drag(rect, x, y, total_items);
-                }
-                _ => {}
-            }
-            return;
-        }
-    }
-}
-
-/// Feeds a component-boundary drag to the similar-songs or queue component
-/// adjacent to the boundary, so its list keeps tracking the cursor while the
-/// user resizes. Components on the other side of the boundary (lyrics) have no
-/// content-drag behavior, so this is a no-op for them.
-pub fn handle_boundary_drag(app: &mut App, sidebar_area: Rect, boundary: usize, x: u16, y: u16) {
-    let order: SmallVec<[SidebarComponentId; 4]> = app.sidebar.order.clone();
-    let Some(component) = order.get(boundary).or_else(|| order.get(boundary + 1)) else {
+/// Continues a drag in the similar-songs or queue component's list, using
+/// the component's rect from the frame layout.
+pub(crate) fn handle_list_drag(app: &mut App, id: SidebarComponentId, x: u16, y: u16) {
+    let Some(rect) = app.layout.sidebar_component_rect(id) else {
         return;
     };
-    let component_rects = sidebar_layout(sidebar_area, app);
-    let Some(rect) = component_rects
-        .get(boundary)
-        .or_else(|| component_rects.get(boundary + 1))
-        .copied()
-    else {
-        return;
-    };
-    match *component {
-        SidebarComponentId::SimilarSongs => {
-            app.similar_songs.handle_mouse_drag(rect, x, y);
-        }
+    match id {
+        SidebarComponentId::SimilarSongs => app.similar_songs.handle_mouse_drag(rect, x, y),
         SidebarComponentId::Queue => {
             let total_items = app.logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
             app.queue_sidebar.handle_mouse_drag(rect, x, y, total_items);
         }
-        _ => {}
+        SidebarComponentId::Lyrics => {}
     }
 }
 
-/// Returns the sidebar component boundary index whose dividing row is under
-/// `y` (with a small vertical tolerance), or `None`. The boundary between
-/// component `i` and `i+1` sits at the top row of component `i+1`.
-pub fn boundary_at_y(app: &App, sidebar_area: Rect, y: u16) -> Option<usize> {
-    if app.sidebar.is_empty() {
-        return None;
-    }
-    let component_rects = sidebar_layout(sidebar_area, app);
-    // Boundaries are the top row of each component after the first, with a
-    // 1-row tolerance so the drag handle is grabbable.
-    for i in 1..component_rects.len() {
-        let top = component_rects[i].y;
-        if y >= top.saturating_sub(1) && y <= top {
-            return Some(i - 1);
-        }
-    }
-    None
-}
-
-/// Moves the boundary below component `boundary` so that it tracks the drag
-/// row `y`, resizing the components on either side of it.
-pub fn adjust_component_heights(app: &mut App, sidebar_area: Rect, boundary: usize, y: u16) {
-    let inner_height = sidebar_area.height.saturating_sub(2).max(1) as f32;
-    let fraction = y.saturating_sub(sidebar_area.y) as f32 / inner_height;
-    app.config.layout.sidebar.move_boundary(boundary, fraction);
-}
-
-/// Handle a mouse click inside the sidebar content, hit-testing the component
-/// sub-areas. `area` is the sidebar region from the content layout (no border);
-/// each component has its own border.
-pub fn handle_mouse_click(app: &mut App, sidebar_area: Rect, x: u16, y: u16) {
-    if app.sidebar.is_empty() {
-        return;
-    }
-    let component_rects = sidebar_layout(sidebar_area, app);
-    let order: SmallVec<[SidebarComponentId; 4]> = app.sidebar.order.clone();
-    let mut clicked_idx = None;
-    for (idx, component) in order.iter().enumerate() {
-        let Some(rect) = component_rects.get(idx).copied() else {
-            continue;
-        };
-        // Include the component's own border row in the hit test.
-        if y >= rect.y && y < rect.y + rect.height {
-            clicked_idx = Some((idx, *component, rect));
-            break;
-        }
-    }
-    let Some((idx, component, rect)) = clicked_idx else {
+/// Handles a click on sidebar component `index` (its rect from the frame
+/// layout), focusing the component and passing the click to it.
+pub(crate) fn handle_mouse_click(app: &mut App, index: usize, x: u16, y: u16) {
+    let Some(&(component, rect)) = app.layout.sidebar_components.get(index) else {
         return;
     };
-    app.sidebar.focused_component = idx;
+    app.sidebar.focused_component = index;
     match component {
         SidebarComponentId::Lyrics => {
             super::lyrics::handle_mouse_click(
                 &mut app.lyrics,
                 &app.logic,
-                &app.config.style,
+                &app.config.shared.style,
                 rect,
                 y,
             );
@@ -1111,7 +920,7 @@ mod tests {
         .into_iter()
         .collect();
         // Proportions like these can only come from a hand-edited config.
-        app.config.layout.sidebar = toml::from_str(
+        app.config.shared.layout.shared.sidebar = toml::from_str(
             r#"
 components = ["lyrics", "similar_songs", "queue"]
 heights = [0.95, 0.95, 0.95]
@@ -1158,7 +967,7 @@ heights = [0.95, 0.95, 0.95]
     #[test]
     fn sidebar_component_order_from_config() {
         let mut config = crate::config::Config::default();
-        config.layout.sidebar.set_components(vec![
+        config.shared.layout.shared.sidebar.set_components(vec![
             SidebarComponent::SimilarSongs,
             SidebarComponent::Lyrics,
         ]);
@@ -1179,11 +988,16 @@ heights = [0.95, 0.95, 0.95]
 
         // Config with queue enabled.
         let mut config_with_queue = crate::config::Config::default();
-        config_with_queue.layout.sidebar.set_components(vec![
-            SidebarComponent::Lyrics,
-            SidebarComponent::Queue,
-            SidebarComponent::SimilarSongs,
-        ]);
+        config_with_queue
+            .shared
+            .layout
+            .shared
+            .sidebar
+            .set_components(vec![
+                SidebarComponent::Lyrics,
+                SidebarComponent::Queue,
+                SidebarComponent::SimilarSongs,
+            ]);
         let state_queue = SidebarState::from_config(&config_with_queue);
         assert!(state_queue.queue_enabled());
         assert!(state_queue.similar_songs_enabled());

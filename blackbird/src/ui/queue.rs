@@ -1,4 +1,4 @@
-use blackbird_client_shared::{self, style as shared_style};
+use blackbird_client_shared::style as shared_style;
 use blackbird_core::{self as bc, PlayPick, blackbird_state::TrackId};
 use ratatui::{
     Frame,
@@ -7,32 +7,24 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState},
 };
 
-use crate::keys::Action;
+use crate::{app::App, input::Handled, keys::Action};
 
 use super::ToColor;
-
-pub enum QueueAction {
-    ToggleQueue,
-    Quit,
-}
 
 pub struct QueueState {
     /// Keyboard-selected line index. `None` = auto-follow current track.
     pub selected_index: Option<usize>,
-    pub scroll_offset: usize,
 }
 
 impl QueueState {
     pub fn new() -> Self {
         Self {
             selected_index: None,
-            scroll_offset: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.selected_index = None;
-        self.scroll_offset = 0;
     }
 }
 
@@ -55,13 +47,14 @@ pub fn play_queue_index(logic: &bc::Logic, index: usize) {
     }
 }
 
+/// Draws the queue panel, returning the index of the first item drawn.
 pub fn draw(
     frame: &mut Frame,
     queue_state: &QueueState,
     style: &shared_style::Style,
     logic: &bc::Logic,
     area: Rect,
-) {
+) -> usize {
     let mode = logic.get_playback_mode();
     let block = Block::default()
         .title(format!(" Queue [{}] ", mode))
@@ -77,7 +70,7 @@ pub fn draw(
         let msg = ratatui::widgets::Paragraph::new("No tracks in the queue.")
             .style(Style::default().fg(style.library.track_duration().to_color()));
         frame.render_widget(msg, inner);
-        return;
+        return 0;
     };
 
     let library = logic.library();
@@ -114,81 +107,50 @@ pub fn draw(
 
     let list = List::new(items);
 
-    let mut list_state = ListState::default();
+    // The focused item is centred. The selection is drawn by
+    // `render_track_line`, so the list is given no selection: it draws from
+    // exactly this offset.
     let focus_line = selected_index.unwrap_or(current_list_index);
-    list_state.select(Some(focus_line));
-    let visible_height = inner.height as usize;
-    let offset = focus_line.saturating_sub(visible_height / 2);
-    *list_state.offset_mut() = offset;
-
+    let offset = focus_line.saturating_sub(inner.height as usize / 2);
+    let mut list_state = ListState::default().with_offset(offset);
     frame.render_stateful_widget(list, inner, &mut list_state);
+    offset
 }
 
-pub fn handle_key(
-    queue_state: &mut QueueState,
-    logic: &bc::Logic,
-    action: Action,
-) -> Option<QueueAction> {
+/// Handles `action` with the queue panel focused.
+pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
+    let (queue_state, logic) = (&mut app.queue, &app.logic);
     match action {
-        Action::Back => return Some(QueueAction::ToggleQueue),
-        Action::Quit => return Some(QueueAction::Quit),
         Action::MoveUp => move_selection(queue_state, logic, -1),
         Action::MoveDown => move_selection(queue_state, logic, 1),
-        Action::PageUp => {
-            move_selection(
-                queue_state,
-                logic,
-                -(super::layout::PAGE_SCROLL_SIZE as i32),
-            );
-        }
+        Action::PageUp => move_selection(
+            queue_state,
+            logic,
+            -(super::layout::PAGE_SCROLL_SIZE as i32),
+        ),
         Action::PageDown => {
-            move_selection(queue_state, logic, super::layout::PAGE_SCROLL_SIZE as i32);
+            move_selection(queue_state, logic, super::layout::PAGE_SCROLL_SIZE as i32)
         }
         Action::Select => play_selected(queue_state, logic),
-        Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
-        Action::Next => logic.handle(bc::LogicRequestMessage::Next),
-        Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
-        Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
-        Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
-        Action::CyclePlaybackMode(dir) => {
-            let next = blackbird_client_shared::cycle(
-                &bc::PlaybackMode::ALL,
-                logic.get_playback_mode(),
-                dir,
-            );
-            logic.set_playback_mode(next);
-        }
-        _ => {}
+        _ => return Handled::No,
     }
-    None
+    Handled::Yes
 }
 
-/// Handle a mouse click in the queue area — play the clicked track.
+/// Handles a click at row `y` of the queue panel's list, drawn into `list`
+/// starting from item `offset`: plays the clicked track.
 pub fn handle_mouse_click(
     queue_state: &mut QueueState,
     logic: &bc::Logic,
-    area: Rect,
-    _x: u16,
+    list: Rect,
+    offset: usize,
     y: u16,
 ) {
-    let inner_y = area.y + 1;
-    let inner_height = area.height.saturating_sub(2);
-    if y < inner_y || y >= inner_y + inner_height {
+    if y < list.y || y >= list.bottom() {
         return;
     }
-
-    let window = logic.queue_window(QUEUE_RADIUS);
-    let Some(current_list_index) = window.current_index() else {
-        return;
-    };
-    let visible_height = inner_height as usize;
-    let focus_line = queue_state.selected_index.unwrap_or(current_list_index);
-    let scroll_offset = focus_line.saturating_sub(visible_height / 2);
-
-    let row_in_list = (y - inner_y) as usize;
-    let clicked_index = scroll_offset + row_in_list;
-
-    if clicked_index < window.len() {
+    let clicked_index = offset + (y - list.y) as usize;
+    if clicked_index < logic.queue_window(QUEUE_RADIUS).len() {
         play_queue_index(logic, clicked_index);
         queue_state.selected_index = None;
     }

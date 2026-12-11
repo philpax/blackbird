@@ -1,9 +1,13 @@
-use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
+//! Screen geometry shared by drawing and input: the main vertical split, the
+//! sidebar and settings columns, and the art, overlay, and library geometry.
+//! The per-frame plan built from these lives in
+//! [`frame_layout`](super::frame_layout).
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use blackbird_client_shared::config::SidebarPosition;
-use smallvec::SmallVec;
-
-use crate::app::{App, FocusedPanel};
+use crossterm::terminal::WindowSize;
+use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 
 // ── Main vertical layout ────────────────────────────────────────────────────
 
@@ -13,6 +17,7 @@ pub const INLINE_LYRICS_HEIGHT: u16 = 3;
 pub const CONTENT_MIN_HEIGHT: u16 = 3;
 pub const HELP_BAR_HEIGHT: u16 = 1;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MainLayout {
     pub now_playing: Rect,
     pub scrub_bar: Rect,
@@ -65,52 +70,69 @@ pub fn split_inline_lyrics(content: Rect) -> (Rect, Option<Rect>) {
     (main, Some(lyrics))
 }
 
-// ── Lyrics sidebar horizontal layout ───────────────────────────────────────
+// ── Sidebar column ──────────────────────────────────────────────────────────
 
-/// Minimum width of the lyrics sidebar in terminal columns.
-pub const LYRICS_SIDEBAR_MIN_WIDTH: u16 = 10;
+/// Minimum width of the sidebar in terminal columns.
+pub const SIDEBAR_MIN_WIDTH: u16 = 10;
 /// Width of the separator border between the sidebar and main content.
-pub const LYRICS_SIDEBAR_BORDER_WIDTH: u16 = 1;
+pub const SIDEBAR_BORDER_WIDTH: u16 = 1;
 /// Extra columns on each side of the border that count as drag handles, so
 /// the 1-column border is easier to grab between the scrollbar and content.
-pub const LYRICS_SIDEBAR_DRAG_TOLERANCE: u16 = 2;
+pub const SIDEBAR_DRAG_TOLERANCE: u16 = 2;
 
-/// The result of splitting the content area with an optional lyrics sidebar.
+/// The result of splitting the content area with an optional sidebar.
 pub struct ContentLayout {
     /// The main content area (library, search, queue, etc.).
     pub main: Rect,
-    /// The lyrics sidebar rect, if a sidebar is shown.
-    pub lyrics_sidebar: Option<Rect>,
+    /// The sidebar rect, if a sidebar is shown.
+    pub sidebar: Option<Rect>,
     /// The 1-column border between sidebar and main content, for drag hit-testing.
-    pub lyrics_border: Option<Rect>,
+    pub border: Option<Rect>,
+}
+
+/// Clamps a configured sidebar width to what fits in a content area
+/// `content_width` columns wide: `[SIDEBAR_MIN_WIDTH, content_width / 2]`,
+/// and never so wide that the border doesn't fit. Shared by the layout and
+/// the border drag, so a dragged border lands where it is drawn.
+pub(crate) fn clamp_sidebar_width(content_width: u16, sidebar_width: u16) -> u16 {
+    let max_width = (content_width / 2).max(SIDEBAR_MIN_WIDTH);
+    sidebar_width
+        .clamp(SIDEBAR_MIN_WIDTH, max_width)
+        .min(content_width.saturating_sub(SIDEBAR_BORDER_WIDTH))
+}
+
+/// The sidebar width that puts the border between the sidebar and the main
+/// content at column `x`, clamped as the layout clamps it.
+pub(crate) fn sidebar_width_from_drag(content: Rect, position: SidebarPosition, x: u16) -> u16 {
+    let raw = match position {
+        // [sidebar][border][main]: the border is at `content.x + width`.
+        SidebarPosition::Left => x.saturating_sub(content.x),
+        // [main][border][sidebar]: the border is one column before the
+        // sidebar, which ends at the right edge.
+        SidebarPosition::Right => content.right().saturating_sub(x + SIDEBAR_BORDER_WIDTH),
+    };
+    clamp_sidebar_width(content.width, raw)
 }
 
 /// Splits the content area into a main region and an optional sidebar.
 ///
 /// For `Left`/`Right`, carves out the sidebar and a 1-column separator border.
-/// The sidebar width is clamped to `[LYRICS_SIDEBAR_MIN_WIDTH, content.width / 2]`.
+/// The sidebar width is clamped to `[SIDEBAR_MIN_WIDTH, content.width / 2]`.
 pub fn split_content_with_sidebar(
     content: Rect,
     position: SidebarPosition,
     sidebar_width: u16,
 ) -> ContentLayout {
-    // Position is always Left/Right (existence is `sidebar.enabled`, handled
-    // by the caller), so the sidebar is always carved out here.
-    // Clamp the sidebar width to valid bounds.
-    let max_width = (content.width / 2).max(LYRICS_SIDEBAR_MIN_WIDTH);
-    let sidebar_w = sidebar_width
-        .clamp(LYRICS_SIDEBAR_MIN_WIDTH, max_width)
-        // Ensure sidebar + border doesn't exceed content width.
-        .min(content.width.saturating_sub(LYRICS_SIDEBAR_BORDER_WIDTH));
+    let sidebar_w = clamp_sidebar_width(content.width, sidebar_width);
 
     // If there isn't enough room for sidebar + border + at least 1 column of
     // main content, skip the sidebar.
-    let total_sidebar = sidebar_w + LYRICS_SIDEBAR_BORDER_WIDTH;
+    let total_sidebar = sidebar_w + SIDEBAR_BORDER_WIDTH;
     if total_sidebar >= content.width {
         return ContentLayout {
             main: content,
-            lyrics_sidebar: None,
-            lyrics_border: None,
+            sidebar: None,
+            border: None,
         };
     }
 
@@ -120,7 +142,7 @@ pub fn split_content_with_sidebar(
             let border = Rect::new(
                 content.x + sidebar_w,
                 content.y,
-                LYRICS_SIDEBAR_BORDER_WIDTH,
+                SIDEBAR_BORDER_WIDTH,
                 content.height,
             );
             let main = Rect::new(
@@ -131,8 +153,8 @@ pub fn split_content_with_sidebar(
             );
             ContentLayout {
                 main,
-                lyrics_sidebar: Some(sidebar),
-                lyrics_border: Some(border),
+                sidebar: Some(sidebar),
+                border: Some(border),
             }
         }
         // Left/Right are the only positions.
@@ -142,303 +164,43 @@ pub fn split_content_with_sidebar(
             let border = Rect::new(
                 content.x + main_width,
                 content.y,
-                LYRICS_SIDEBAR_BORDER_WIDTH,
+                SIDEBAR_BORDER_WIDTH,
                 content.height,
             );
             let sidebar = Rect::new(
-                content.x + main_width + LYRICS_SIDEBAR_BORDER_WIDTH,
+                content.x + main_width + SIDEBAR_BORDER_WIDTH,
                 content.y,
                 sidebar_w,
                 content.height,
             );
             ContentLayout {
                 main,
-                lyrics_sidebar: Some(sidebar),
-                lyrics_border: Some(border),
+                sidebar: Some(sidebar),
+                border: Some(border),
             }
         }
     }
 }
 
-// ── Unified screen layout (draw + input) ────────────────────────────────────
-//
-// This is the single planning point for rendering and input. `ui::draw` and
-// the mouse/scroll handlers in `main.rs` both call `layout_for` and consume
-// the same rects, so draw and hit-testing can never disagree about geometry.
+// ── Settings panel ──────────────────────────────────────────────────────────
 
-/// The settings sidebar minimum and reserved library-preview widths.
+/// The settings panel minimum and reserved library-preview widths.
 const SETTINGS_SIDEBAR_MIN_WIDTH: u16 = 20;
 
-/// The result of planning the whole screen for one frame.
-pub(crate) struct ScreenLayout {
-    pub main: MainLayout,
-    /// Whether a sidebar is shown (enabled and not loading).
-    pub show_sidebar: bool,
-    /// The sidebar position (used for border-resize drag direction).
-    pub sidebar_position: SidebarPosition,
-    /// The effective panel rendered in the main panel area (`Lyrics` with a
-    /// sidebar renders the library).
-    pub render_panel: FocusedPanel,
-    /// The lyrics sidebar rect, if a sidebar is shown.
-    pub lyrics_sidebar: Option<Rect>,
-    /// The 1-column border between the sidebar and main content, if shown.
-    pub lyrics_border: Option<Rect>,
-    /// The settings sidebar rect, when the settings panel is focused (open).
-    pub settings: Option<Rect>,
-    /// The main panel column: after the lyrics sidebar/border and after the
-    /// settings sidebar. This is what the library (or Search/Queue/Logs/
-    /// full-panel Lyrics) renders into.
-    pub panel: Rect,
-    /// The library interaction rect: the framed inner rect when the library is
-    /// rendered with a sidebar present, else `panel`. Used for clicks/scroll.
-    pub library: Rect,
-    /// The inline-lyrics strip at the bottom of `panel`, when visible.
-    pub inline_lyrics: Option<Rect>,
-}
-
-impl ScreenLayout {
-    /// The horizontal extent of the lyrics sidebar border hit region, expanded
-    /// toward the sidebar so the 1-column border is easier to grab without
-    /// interfering with the library's scrollbar.
-    pub fn over_lyrics_border(&self, x: u16, y: u16) -> bool {
-        let Some(r) = self.lyrics_border else {
-            return false;
-        };
-        let tol = LYRICS_SIDEBAR_DRAG_TOLERANCE;
-        let is_right_sidebar = self.sidebar_position == SidebarPosition::Right;
-        // Right sidebar: border is to the left of the sidebar, so tolerance
-        // extends right (into the sidebar, away from the library scrollbar).
-        // Left sidebar: border is to the right of the sidebar, so tolerance
-        // extends left (into the sidebar, away from the library scrollbar).
-        let (x_start, x_end) = if is_right_sidebar {
-            (r.x, r.x + r.width + tol)
-        } else {
-            (r.x.saturating_sub(tol), r.x + r.width)
-        };
-        y >= r.y && y < r.y + r.height && x >= x_start && x < x_end
-    }
-}
-
-/// The width of the settings sidebar for a given main-column width and
+/// The width of the settings panel for a given main-column width and
 /// configured value. Clamps the configured width into `[20, max(20,
 /// area_width - 20)]` so the panel never collapses below 20 columns and
 /// always leaves at least 20 columns for the library preview to the right.
 /// At terminal widths below 40 the 20-column preview minimum cannot be fully
-/// met (20 settings + 19 preview = 39, and the settings sidebar itself must
-/// stay at least 20), so the preview floor is the remainder; this matches the
-/// previous render behavior. This single clamp is shared by planning and the
-/// border-drag math.
+/// met (20 settings + 19 preview = 39, and the settings panel itself must
+/// stay at least 20), so the preview floor is the remainder. This single
+/// clamp is shared by the layout and the border drag.
 pub(crate) fn settings_width(area_width: u16, configured: u16) -> u16 {
     let max = area_width.saturating_sub(SETTINGS_SIDEBAR_MIN_WIDTH);
     configured.clamp(
         SETTINGS_SIDEBAR_MIN_WIDTH,
         max.max(SETTINGS_SIDEBAR_MIN_WIDTH),
     )
-}
-
-/// Whether the inline-lyrics strip is visible, given the render state. The
-/// strip shows only when the library is the rendered panel (Library focus,
-/// Settings focus with the library preview, or Lyrics-with-sidebar).
-pub(crate) fn inline_lyrics_visible(
-    is_loading: bool,
-    inline_lyrics_mode: bool,
-    has_synced_lyrics: bool,
-    render_library: bool,
-) -> bool {
-    !is_loading && inline_lyrics_mode && has_synced_lyrics && render_library
-}
-
-/// The content-region components that are visible for the current app state,
-/// in draw order. `ui::draw` iterates this list so each component renders
-/// exactly once; the modal overlays (playback dropdown, album art, quit
-/// dialog) are drawn separately outside this list.
-pub(crate) fn visible_components(layout: &ScreenLayout) -> SmallVec<[VisibleComponent; 8]> {
-    let mut components = SmallVec::new();
-    components.push(VisibleComponent::MainPanel);
-    if layout.settings.is_some() {
-        components.push(VisibleComponent::Settings);
-    }
-    if layout.lyrics_sidebar.is_some() {
-        components.push(VisibleComponent::LyricsSidebar);
-    }
-    if layout.inline_lyrics.is_some() {
-        components.push(VisibleComponent::InlineLyrics);
-    }
-    components
-}
-
-/// A content-region component drawn from the single dispatch point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum VisibleComponent {
-    /// The main panel (library or Search/Queue/Logs/full-panel Lyrics).
-    MainPanel,
-    /// The settings sidebar.
-    Settings,
-    /// The lyrics sidebar.
-    LyricsSidebar,
-    /// The inline-lyrics strip.
-    InlineLyrics,
-}
-
-/// Plans the whole screen layout for one frame. Consumed by both `ui::draw`
-/// and the input paths in `main.rs`.
-pub(crate) fn layout_for(app: &App, size: Rect) -> ScreenLayout {
-    let main = split_main(size);
-    let is_loading = !app.logic.has_loaded_all_tracks();
-
-    let sidebar_position = app.config.layout.sidebar.position;
-    let sidebar_enabled = app.config.layout.sidebar.enabled;
-    let show_sidebar = sidebar_enabled && !is_loading;
-
-    // Start with the content area minus the lyrics sidebar (if any).
-    let content_layout = if show_sidebar {
-        split_content_with_sidebar(
-            main.content,
-            sidebar_position,
-            app.config.layout.sidebar_width,
-        )
-    } else {
-        ContentLayout {
-            main: main.content,
-            lyrics_sidebar: None,
-            lyrics_border: None,
-        }
-    };
-
-    // The settings sidebar eats into the main column on the left when the
-    // settings panel is focused. With a left lyrics sidebar the order is
-    // [lyrics][border][settings][panel]; with a right sidebar it is
-    // [settings][panel][border][lyrics].
-    let settings = if app.focused_panel == FocusedPanel::Settings {
-        let settings_w = settings_width(
-            content_layout.main.width,
-            app.config.layout.settings_sidebar_width,
-        );
-        let settings_rect = Rect::new(
-            content_layout.main.x,
-            content_layout.main.y,
-            settings_w,
-            content_layout.main.height,
-        );
-        Some(settings_rect)
-    } else {
-        None
-    };
-    let panel = if let Some(settings_rect) = settings {
-        Rect::new(
-            settings_rect.x + settings_rect.width,
-            content_layout.main.y,
-            content_layout
-                .main
-                .width
-                .saturating_sub(settings_rect.width),
-            content_layout.main.height,
-        )
-    } else {
-        content_layout.main
-    };
-
-    // The effective panel rendered in the main panel area.
-    let render_panel = if app.focused_panel == FocusedPanel::Lyrics && show_sidebar {
-        FocusedPanel::Library
-    } else {
-        app.focused_panel
-    };
-    let render_library =
-        render_panel == FocusedPanel::Library || render_panel == FocusedPanel::Settings;
-
-    // Inline lyrics cut into the bottom of `panel` (shrinking it).
-    let inline_lyrics_shown = inline_lyrics_visible(
-        is_loading,
-        app.inline_lyrics_mode,
-        app.lyrics.shared.has_synced_lyrics(),
-        render_library,
-    );
-    let (panel, inline_lyrics) = if inline_lyrics_shown {
-        let (main, lyrics) = split_inline_lyrics(panel);
-        (main, lyrics)
-    } else {
-        (panel, None)
-    };
-
-    // The library interaction rect: the framed inner rect when the library is
-    // rendered with a sidebar present, else `panel`.
-    let library = if show_sidebar && render_library {
-        Rect::new(
-            panel.x + 1,
-            panel.y + 1,
-            panel.width.saturating_sub(2),
-            panel.height.saturating_sub(2),
-        )
-    } else {
-        panel
-    };
-
-    ScreenLayout {
-        main,
-        show_sidebar,
-        sidebar_position,
-        render_panel,
-        lyrics_sidebar: content_layout.lyrics_sidebar,
-        lyrics_border: content_layout.lyrics_border,
-        settings,
-        panel,
-        library,
-        inline_lyrics,
-    }
-}
-
-// ── Now-playing horizontal layout ───────────────────────────────────────────
-
-pub const TRACK_INFO_MIN_WIDTH: u16 = 20;
-pub const TRANSPORT_WIDTH: u16 = 24;
-
-pub struct NowPlayingLayout {
-    pub album_art: Rect,
-    pub track_info: Rect,
-    pub transport: Rect,
-}
-
-pub fn split_now_playing(area: Rect) -> NowPlayingLayout {
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(art_cols() + 2),
-            Constraint::Min(TRACK_INFO_MIN_WIDTH),
-            Constraint::Length(TRANSPORT_WIDTH),
-        ])
-        .split(area);
-    NowPlayingLayout {
-        album_art: chunks[0],
-        track_info: chunks[1],
-        transport: chunks[2],
-    }
-}
-
-// ── Scrub bar + volume horizontal layout ────────────────────────────────────
-
-pub const SCRUB_BAR_MIN_WIDTH: u16 = 20;
-pub const VOLUME_SLIDER_WIDTH: u16 = 16;
-pub const VOLUME_ICON_WIDTH: u16 = 2;
-pub const VOLUME_BAR_PADDING: u16 = 7; // = ICON (2) + LABEL (5)
-
-pub struct ScrubVolumeLayout {
-    pub scrub_bar: Rect,
-    pub volume: Rect,
-}
-
-pub fn split_scrub_volume(area: Rect) -> ScrubVolumeLayout {
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Min(SCRUB_BAR_MIN_WIDTH),
-            Constraint::Length(VOLUME_SLIDER_WIDTH),
-        ])
-        .split(area);
-    ScrubVolumeLayout {
-        scrub_bar: chunks[0],
-        volume: chunks[1],
-    }
 }
 
 // ── Album art (now-playing & library) ───────────────────────────────────────
@@ -460,14 +222,6 @@ pub(crate) fn art_end_col() -> u16 {
     ART_LEFT_MARGIN + art_cols()
 }
 
-// ── Transport buttons ───────────────────────────────────────────────────────
-
-pub const TRANSPORT_BUTTON_GROUP_WIDTH: u16 = 10;
-pub const TRANSPORT_BTN_PREV: u16 = 0;
-pub const TRANSPORT_BTN_PLAY: u16 = 3;
-pub const TRANSPORT_BTN_STOP: u16 = 6;
-pub const TRANSPORT_BTN_NEXT: u16 = 9;
-
 // ── Album art overlay ───────────────────────────────────────────────────────
 
 /// Fraction of the terminal width used for the album art overlay.
@@ -481,32 +235,47 @@ pub const OVERLAY_X_BUTTON_OFFSET: u16 = 4;
 /// Terminal with Iosevka.
 const DEFAULT_HALF_BLOCK_RATIO: f64 = 10.0 / 13.0;
 
+/// The half-block ratio measured by the last [`refresh_cell_metrics`], as
+/// `f64` bits; zero until the first measurement.
+static HALF_BLOCK_RATIO_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// The terminal's window size, when it reports its pixel dimensions.
+fn reported_window_size() -> Option<WindowSize> {
+    let ws = crossterm::terminal::window_size().ok()?;
+    (ws.width != 0 && ws.height != 0 && ws.columns != 0 && ws.rows != 0).then_some(ws)
+}
+
+/// Measures the terminal's cell geometry for [`half_block_correction`]. The
+/// draw calls this once per frame, so the art geometry follows font and
+/// window changes without querying the terminal for every use.
+pub(crate) fn refresh_cell_metrics() {
+    let ratio = reported_window_size().map_or(DEFAULT_HALF_BLOCK_RATIO, |ws| {
+        let char_width = ws.width as f64 / ws.columns as f64;
+        let char_height = ws.height as f64 / ws.rows as f64;
+        // Each half-block pixel is char_width wide and char_height/2 tall.
+        2.0 * char_width / char_height
+    });
+    HALF_BLOCK_RATIO_BITS.store(ratio.to_bits(), Ordering::Relaxed);
+}
+
 /// Aspect ratio of a single half-block pixel (width / height) for the current
-/// terminal. A half-block pixel occupies one column and half a character cell
-/// row, so its dimensions are `char_width × (char_height / 2)`. This ratio is
-/// used to convert between column counts and half-block row counts so that art
-/// appears with correct proportions regardless of the terminal font.
+/// terminal, as of the last [`refresh_cell_metrics`]. A half-block pixel
+/// occupies one column and half a character cell row, so its dimensions are
+/// `char_width × (char_height / 2)`. This ratio is used to convert between
+/// column counts and half-block row counts so that art appears with correct
+/// proportions regardless of the terminal font.
 pub(crate) fn half_block_correction() -> f64 {
-    let Ok(ws) = crossterm::terminal::window_size() else {
-        return DEFAULT_HALF_BLOCK_RATIO;
-    };
-    if ws.width == 0 || ws.height == 0 || ws.columns == 0 || ws.rows == 0 {
-        return DEFAULT_HALF_BLOCK_RATIO;
+    match HALF_BLOCK_RATIO_BITS.load(Ordering::Relaxed) {
+        0 => DEFAULT_HALF_BLOCK_RATIO,
+        bits => f64::from_bits(bits),
     }
-    let char_width = ws.width as f64 / ws.columns as f64;
-    let char_height = ws.height as f64 / ws.rows as f64;
-    // Each half-block pixel is char_width wide and char_height/2 tall.
-    2.0 * char_width / char_height
 }
 
 /// Returns the pixel dimensions of a single terminal cell, derived from the
 /// terminal's reported window size. Returns `None` when the terminal does not
 /// report pixel dimensions.
 pub(crate) fn cell_pixel_size() -> Option<(u16, u16)> {
-    let ws = crossterm::terminal::window_size().ok()?;
-    if ws.width == 0 || ws.height == 0 || ws.columns == 0 || ws.rows == 0 {
-        return None;
-    }
+    let ws = reported_window_size()?;
     let cell_width = ws.width / ws.columns;
     let cell_height = ws.height / ws.rows;
     if cell_width == 0 || cell_height == 0 {
@@ -678,20 +447,6 @@ pub fn library_geometry(
 // ── Interaction constants ───────────────────────────────────────────────────
 
 pub const PAGE_SCROLL_SIZE: usize = 20;
-pub const SCROLL_WHEEL_STEPS: usize = 6;
-
-// Drag inertia scrolling parameters.
-pub const INERTIA_FRICTION: f64 = 0.973;
-pub const INERTIA_STOP_THRESHOLD: f64 = 0.1;
-/// Multiplier applied to the drag velocity when seeding inertia on release.
-pub const INERTIA_INITIAL_BOOST: f64 = 0.7;
-/// Exponential smoothing factor for drag velocity (0 = no smoothing, 1 = ignore new samples).
-pub const DRAG_VELOCITY_SMOOTHING: f64 = 0.3;
-
-// ── Log view ────────────────────────────────────────────────────────────────
-
-pub const LOG_TARGET_WIDTH: usize = 24;
-pub const LOG_TARGET_SUFFIX_LEN: usize = 21;
 
 #[cfg(test)]
 mod tests {
@@ -701,8 +456,8 @@ mod tests {
     fn split_right_carves_sidebar_from_right() {
         let content = Rect::new(0, 0, 80, 24);
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 30);
-        let sidebar = layout.lyrics_sidebar.expect("sidebar should exist");
-        let border = layout.lyrics_border.expect("border should exist");
+        let sidebar = layout.sidebar.expect("sidebar should exist");
+        let border = layout.border.expect("border should exist");
         // Sidebar is on the right: total = sidebar(30) + border(1) = 31.
         // main_width = 80 - 31 = 49. Border at x=49. Sidebar at x=50.
         assert_eq!(sidebar.x, 50);
@@ -721,8 +476,8 @@ mod tests {
     fn split_left_carves_sidebar_from_left() {
         let content = Rect::new(0, 0, 80, 24);
         let layout = split_content_with_sidebar(content, SidebarPosition::Left, 20);
-        let sidebar = layout.lyrics_sidebar.expect("sidebar should exist");
-        let border = layout.lyrics_border.expect("border should exist");
+        let sidebar = layout.sidebar.expect("sidebar should exist");
+        let border = layout.border.expect("border should exist");
         // Sidebar is on the left: x = 0, width = 20.
         assert_eq!(sidebar.x, 0);
         assert_eq!(sidebar.width, 20);
@@ -739,12 +494,39 @@ mod tests {
         let content = Rect::new(0, 0, 80, 24);
         // Request way more than half — should clamp to content.width / 2 = 40.
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 100);
-        let sidebar = layout.lyrics_sidebar.expect("sidebar should exist");
+        let sidebar = layout.sidebar.expect("sidebar should exist");
         assert_eq!(sidebar.width, 40);
         // Request below minimum — should clamp to 10.
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 3);
-        let sidebar = layout.lyrics_sidebar.expect("sidebar should exist");
-        assert_eq!(sidebar.width, LYRICS_SIDEBAR_MIN_WIDTH);
+        let sidebar = layout.sidebar.expect("sidebar should exist");
+        assert_eq!(sidebar.width, SIDEBAR_MIN_WIDTH);
+    }
+
+    /// A dragged width re-lays out with the border under the cursor, for
+    /// either side, as long as the width is within the clamp.
+    #[test]
+    fn sidebar_drag_puts_the_border_under_the_cursor() {
+        let content = Rect::new(3, 0, 80, 24);
+        for position in [SidebarPosition::Left, SidebarPosition::Right] {
+            for x in [20_u16, 30, 50, 60] {
+                let width = sidebar_width_from_drag(content, position, x);
+                let border = split_content_with_sidebar(content, position, width)
+                    .border
+                    .expect("border should exist");
+                if width > SIDEBAR_MIN_WIDTH && width < content.width / 2 {
+                    assert_eq!(border.x, x, "{position:?} dragged to {x}");
+                }
+            }
+            // Far out of range clamps to the same widths the layout uses.
+            let past_main = match position {
+                SidebarPosition::Left => 200,
+                SidebarPosition::Right => 0,
+            };
+            assert_eq!(
+                sidebar_width_from_drag(content, position, past_main),
+                content.width / 2
+            );
+        }
     }
 
     #[test]
@@ -752,379 +534,8 @@ mod tests {
         let content = Rect::new(0, 0, 10, 24);
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 30);
         // Not enough room for sidebar + border + at least 1 column of main.
-        assert!(layout.lyrics_sidebar.is_none());
-        assert!(layout.lyrics_border.is_none());
+        assert!(layout.sidebar.is_none());
+        assert!(layout.border.is_none());
         assert_eq!(layout.main, content);
-    }
-
-    // ── Unified screen layout tests ──────────────────────────────────────────
-
-    use crate::{
-        app::{App, FocusedPanel},
-        test_support::test_app,
-    };
-    use blackbird_core::{self as bc};
-
-    /// Injects synced lyrics into the app's shared lyrics state for the given
-    /// track ID so `has_synced_lyrics()` returns true.
-    fn inject_synced_lyrics(app: &mut App, track_id: &bc::blackbird_state::TrackId) {
-        // Start a track so the shared state's `track_id` matches the loaded
-        // data (on_lyrics_loaded only stores data for the expected track).
-        let _ = app.lyrics.shared.on_track_started(track_id, true);
-        let lyrics_data = bc::LyricsData {
-            track_id: track_id.clone(),
-            lyrics: Some(bc::Lyrics {
-                synced: true,
-                lines: vec![bc::LyricLine {
-                    start: Some(std::time::Duration::ZERO),
-                    text: "First line".to_string(),
-                }],
-            }),
-        };
-        app.lyrics.shared.on_lyrics_loaded(&lyrics_data);
-    }
-
-    #[test]
-    fn settings_sidebar_shrinks_library_column() {
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        // Default settings width is 40; the content area is wide enough.
-        let layout = layout_for(&app, Rect::new(0, 0, 120, 24));
-        let settings = layout.settings.expect("settings sidebar should exist");
-        assert_eq!(settings.width, 40);
-        assert_eq!(settings.x, 0);
-        assert!(layout.panel.width < layout.main.content.width);
-        // Library preview is the settings-shrunken panel (no sidebar shown).
-        let expected_panel_width = layout.main.content.width - settings.width;
-        assert_eq!(layout.panel.width, expected_panel_width);
-        assert_eq!(layout.library, layout.panel);
-        // The settings sidebar does not overlap the library render.
-        assert_eq!(settings.x + settings.width, layout.panel.x);
-        assert_eq!(settings.y, layout.panel.y);
-        assert_eq!(settings.height, layout.panel.height);
-    }
-
-    #[test]
-    fn settings_plus_lyrics_sidebar_compose() {
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        // Enable the lyrics sidebar on the left so the order is
-        // [lyrics][border][settings][panel].
-        app.config.layout.sidebar.enabled = true;
-        app.config.layout.sidebar.position = SidebarPosition::Left;
-        let layout = layout_for(&app, Rect::new(0, 0, 160, 24));
-        let settings = layout.settings.expect("settings sidebar should exist");
-        let sidebar = layout.lyrics_sidebar.expect("lyrics sidebar should exist");
-        let border = layout.lyrics_border.expect("lyrics border should exist");
-
-        // Left-positioned lyrics sidebar: sidebar + border + settings + panel.
-        let sidebar_w = sidebar.width;
-        let border_w = border.width;
-        assert_eq!(sidebar.x, 0);
-        assert_eq!(border.x, sidebar_w);
-        assert_eq!(settings.x, sidebar_w + border_w);
-        assert_eq!(layout.panel.x, settings.x + settings.width);
-        // The panel is the remaining middle column after both sidebars.
-        assert_eq!(layout.panel.x, sidebar_w + border_w + settings.width);
-        // Settings does not overlap the library render.
-        assert!(settings.x + settings.width <= layout.panel.x);
-    }
-
-    #[test]
-    fn layout_settings_widths_clamp() {
-        // The unified clamp matches the plan: [20, max(20, area - 20)].
-        assert_eq!(settings_width(100, 40), 40);
-        // A huge configured value clamps to keep 20 columns for the preview.
-        assert_eq!(settings_width(100, 1000), 80);
-        // Below the minimum clamps up to 20.
-        assert_eq!(settings_width(100, 5), 20);
-        // Narrow area: the settings sidebar can never take the whole column.
-        assert_eq!(settings_width(20, 40), 20);
-        // Width 39: max(20, 19) = 20, so 40 clamps to 20 (leaves 19 for the
-        // library — one short of the 20 minimum, unavoidable at this width).
-        assert_eq!(settings_width(39, 40), 20);
-        // Width 40: max(20, 20) = 20, so 40 clamps to 20 (leaves 20).
-        assert_eq!(settings_width(40, 40), 20);
-    }
-
-    #[test]
-    fn inline_lyrics_visibility_rules() {
-        // The strip shows only when the library is the rendered panel, inline
-        // mode is on, synced lyrics are loaded, and the app is not loading.
-        assert!(inline_lyrics_visible(false, true, true, true));
-        // Hidden while loading.
-        assert!(!inline_lyrics_visible(true, true, true, true));
-        // Hidden without inline-lyrics mode.
-        assert!(!inline_lyrics_visible(false, false, true, true));
-        // Hidden without synced lyrics.
-        assert!(!inline_lyrics_visible(false, true, false, true));
-        // Hidden when the library is not the rendered panel (Search/Queue/
-        // Logs/full-panel Lyrics).
-        assert!(!inline_lyrics_visible(false, true, true, false));
-    }
-
-    #[test]
-    fn settings_focus_shows_inline_lyrics_in_preview() {
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        app.inline_lyrics_mode = true;
-        inject_synced_lyrics(&mut app, &bc::blackbird_state::TrackId("t1".into()));
-        let layout = layout_for(&app, Rect::new(0, 0, 120, 24));
-        let inline = layout
-            .inline_lyrics
-            .expect("inline lyrics should show in settings");
-        assert_eq!(inline.height, INLINE_LYRICS_HEIGHT);
-        // The strip is as wide as the settings-shrunken panel.
-        assert_eq!(inline.x, layout.panel.x);
-        assert_eq!(inline.width, layout.panel.width);
-        // It cuts into the bottom of the panel above the help bar.
-        assert_eq!(inline.y, layout.panel.y + layout.panel.height);
-    }
-
-    /// Asserts that the dispatch list for a state contains exactly the expected
-    /// content components and no duplicates.
-    fn assert_visible_components(app: &mut App, expected: &[VisibleComponent], describe: &str) {
-        let layout = layout_for(app, Rect::new(0, 0, 160, 24));
-        let components = visible_components(&layout);
-        let mut assert_msg = format!("state: {describe}");
-        for (i, c) in components.iter().enumerate() {
-            assert_msg.push_str(&format!("\n  [{i}]: {c:?}"));
-        }
-        assert_eq!(components.as_slice(), expected, "{assert_msg}");
-        // Exactly-once per component (no duplicates).
-        assert_eq!(
-            components
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            components.len(),
-            "duplicate entries in dispatch list for state: {describe}"
-        );
-    }
-
-    /// AC.4: every visible content component is drawn exactly once from the
-    /// single dispatch point, structural across all panel/loading/inline states.
-    #[test]
-    fn visible_components_list_has_unique_entries() {
-        use crate::app::FocusedPanel;
-
-        // --- Library focus, sidebar disabled, inline off ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Library;
-        assert_visible_components(
-            &mut app,
-            &[VisibleComponent::MainPanel],
-            "Library, no sidebar, inline off",
-        );
-
-        // --- Library focus, sidebar enabled, inline off (sidebar shown) ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Library;
-        app.config.layout.sidebar.enabled = true;
-        assert_visible_components(
-            &mut app,
-            &[VisibleComponent::MainPanel, VisibleComponent::LyricsSidebar],
-            "Library + lyrics sidebar, inline off",
-        );
-
-        // --- Settings focus, sidebar disabled, inline on + synced lyrics ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        app.inline_lyrics_mode = true;
-        inject_synced_lyrics(&mut app, &bc::blackbird_state::TrackId("t1".into()));
-        assert_visible_components(
-            &mut app,
-            &[
-                VisibleComponent::MainPanel,
-                VisibleComponent::Settings,
-                VisibleComponent::InlineLyrics,
-            ],
-            "Settings + inline on + synced",
-        );
-
-        // --- Settings focus, inline on but no synced lyrics ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        app.inline_lyrics_mode = true;
-        assert_visible_components(
-            &mut app,
-            &[VisibleComponent::MainPanel, VisibleComponent::Settings],
-            "Settings + inline on, no synced lyrics",
-        );
-
-        // --- Settings focus with lyrics sidebar ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        app.config.layout.sidebar.enabled = true;
-        assert_visible_components(
-            &mut app,
-            &[
-                VisibleComponent::MainPanel,
-                VisibleComponent::Settings,
-                VisibleComponent::LyricsSidebar,
-            ],
-            "Settings + lyrics sidebar",
-        );
-
-        // --- Search focus ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Search;
-        assert_visible_components(&mut app, &[VisibleComponent::MainPanel], "Search");
-
-        // --- Queue focus ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Queue;
-        assert_visible_components(&mut app, &[VisibleComponent::MainPanel], "Queue");
-
-        // --- Logs focus ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Logs;
-        assert_visible_components(&mut app, &[VisibleComponent::MainPanel], "Logs");
-
-        // --- Lyrics full panel (no sidebar, components enabled) ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Lyrics;
-        app.config.layout.sidebar.enabled = false;
-        // Give the sidebar a component so the full panel draws components.
-        app.sidebar.order = smallvec::smallvec![crate::ui::sidebar::SidebarComponentId::Lyrics];
-        assert_visible_components(
-            &mut app,
-            &[VisibleComponent::MainPanel],
-            "Lyrics full panel",
-        );
-
-        // --- Lyrics-with-sidebar (renders the library, sidebar shown) ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Lyrics;
-        app.config.layout.sidebar.enabled = true;
-        assert_visible_components(
-            &mut app,
-            &[VisibleComponent::MainPanel, VisibleComponent::LyricsSidebar],
-            "Lyrics-with-sidebar",
-        );
-
-        // --- Loading (nothing but the main panel) ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Library;
-        app.config.layout.sidebar.enabled = true;
-        app.logic.set_has_loaded_all_tracks(false);
-        assert_visible_components(&mut app, &[VisibleComponent::MainPanel], "Loading");
-
-        // --- Library with sidebar + inline on + synced ---
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Library;
-        app.config.layout.sidebar.enabled = true;
-        app.inline_lyrics_mode = true;
-        inject_synced_lyrics(&mut app, &bc::blackbird_state::TrackId("t1".into()));
-        assert_visible_components(
-            &mut app,
-            &[
-                VisibleComponent::MainPanel,
-                VisibleComponent::LyricsSidebar,
-                VisibleComponent::InlineLyrics,
-            ],
-            "Library + sidebar + inline",
-        );
-    }
-
-    /// AC.5: the settings border drag clamp equals the render clamp. The drag
-    /// math (`main.rs`) computes the new width as
-    /// `settings_width(main_column_width, x - settings_rect.x)` with
-    /// `main_column_width = settings_rect.width + panel.width`; this asserts
-    /// that a width produced by that drag formula re-renders to the same
-    /// settings rect — the drag border tracks the rendered border.
-    #[test]
-    fn settings_drag_clamp_matches_render_clamp() {
-        use crate::app::FocusedPanel;
-
-        // Wide terminal: content + settings sidebar, no lyrics sidebar.
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        let size = Rect::new(0, 0, 120, 24);
-
-        // Drag the cursor to several positions across the settings border.
-        for target_x in [0_u16, 30, 39, 59, 1000] {
-            let layout = layout_for(&app, size);
-            let settings_rect = layout.settings.expect("settings rect");
-            let main_column_width = settings_rect.width + layout.panel.width;
-            let dragged =
-                settings_width(main_column_width, target_x.saturating_sub(settings_rect.x));
-            app.config.layout.settings_sidebar_width = dragged;
-            let re_layout = layout_for(&app, size);
-            let re_settings = re_layout.settings.expect("settings rect");
-            // The re-rendered settings width equals the dragged (clamped) width.
-            assert_eq!(re_settings.width, dragged);
-        }
-
-        // Dragging far right clamps to `area - 20` (reserve the 20-column
-        // library minimum); the re-render agrees exactly.
-        let layout = layout_for(&app, size);
-        let settings_rect = layout.settings.expect("settings rect");
-        let main_column_width = settings_rect.width + layout.panel.width;
-        let max_dragged = settings_width(main_column_width, 1000);
-        app.config.layout.settings_sidebar_width = max_dragged;
-        let re_layout = layout_for(&app, size);
-        let re_settings = re_layout.settings.expect("settings rect");
-        assert_eq!(re_settings.width, max_dragged);
-        assert_eq!(re_layout.panel.width, 20);
-    }
-
-    /// AC.5: the input paths consume the same rects the draw path renders.
-    /// `layout_for` returns the settings rect (the click target), the library
-    /// rect (preview click area), and the inline-lyrics rect (click block).
-    /// The settings click target is x-scoped: a click at the settings border
-    /// column is *outside* the settings rect (the preview is a no-op), and a
-    /// click inside the rect is inside.
-    #[test]
-    fn layout_for_used_by_input_paths() {
-        use crate::app::FocusedPanel;
-
-        // Settings focus + inline lyrics shown: the inline strip blocks clicks
-        // at the bottom of the preview.
-        let mut app = test_app();
-        app.focused_panel = FocusedPanel::Settings;
-        app.inline_lyrics_mode = true;
-        inject_synced_lyrics(&mut app, &bc::blackbird_state::TrackId("t1".into()));
-        let size = Rect::new(0, 0, 120, 24);
-        let layout = layout_for(&app, size);
-        let settings_rect = layout.settings.expect("settings rect");
-        let inline = layout.inline_lyrics.expect("inline lyrics");
-
-        // The settings rect is the x-scoped click target, exactly the rect
-        // `settings::draw` receives.
-        assert_eq!(settings_rect.y, layout.main.content.y);
-        assert_eq!(settings_rect.height, layout.main.content.height);
-
-        // The inline strip is at the bottom of the settings-shrunken panel,
-        // outside the library click rect (so it blocks clicks there).
-        assert_eq!(inline.y, layout.panel.y + layout.panel.height);
-        let on_inline_row = (settings_rect.x + 1, inline.y + 1);
-        let in_library = on_inline_row.0 >= layout.library.x
-            && on_inline_row.0 < layout.library.x + layout.library.width
-            && on_inline_row.1 >= layout.library.y
-            && on_inline_row.1 < layout.library.y + layout.library.height;
-        assert!(
-            !in_library,
-            "inline strip must not be part of the library click area"
-        );
-
-        // A click at the right edge of the settings panel (the border column)
-        // is outside `layout.settings` — the preview click is a true no-op.
-        let border_x = settings_rect.x + settings_rect.width - 1;
-        assert!(
-            border_x >= settings_rect.x && border_x < settings_rect.x + settings_rect.width,
-            "border column is inside settings (the drag band)"
-        );
-        let right_of_settings = settings_rect.x + settings_rect.width;
-        assert!(
-            right_of_settings >= settings_rect.x + settings_rect.width,
-            "the column right of settings is outside the settings rect"
-        );
-        // And that column is inside the library preview (display-only no-op).
-        assert!(
-            right_of_settings >= layout.library.x
-                && right_of_settings < layout.library.x + layout.library.width,
-            "the preview column is inside the library rect"
-        );
     }
 }

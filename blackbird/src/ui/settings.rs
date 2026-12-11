@@ -10,13 +10,22 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState},
 };
 
-use crate::keys::Action;
+use crate::{
+    app::{App, FocusedPanel},
+    input::Handled,
+    keys::Action,
+};
 
-use super::ToColor;
+use super::{ToColor, frame_layout::ListRows};
 
-/// Actions returned to the caller so `app.rs` can apply side effects.
-pub enum SettingsAction {
-    ToggleSettings,
+/// What handling an action did, for the caller to apply its side effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsOutcome {
+    /// The panel asked to close.
+    Close,
+    /// The config may have been edited (in memory); `server_changed` is set
+    /// when a server setting was committed, which needs a library reload.
+    Edited { server_changed: bool },
 }
 
 /// Which HSV component is being edited in the color picker.
@@ -125,12 +134,6 @@ pub struct SettingsState {
     /// while armed, MoveUp/Down slide it and DeleteChar removes it.
     pub component_list_armed: bool,
     rows: Vec<SettingsRow>,
-    pub scroll_offset: usize,
-    /// The inner area of the settings list from the last draw, used for mouse
-    /// hit-testing.
-    pub last_inner_area: Option<Rect>,
-    /// The last visible height of the settings list.
-    pub last_visible_height: usize,
 }
 
 impl SettingsState {
@@ -154,9 +157,6 @@ impl SettingsState {
             component_list_sel: 0,
             component_list_armed: false,
             rows,
-            scroll_offset: 0,
-            last_inner_area: None,
-            last_visible_height: 0,
         }
     }
 
@@ -177,7 +177,6 @@ impl SettingsState {
         self.hsv_component = HsvComponent::H;
         self.component_list_sel = 0;
         self.component_list_armed = false;
-        self.scroll_offset = 0;
     }
 
     /// The editing substate of the panel, used to pick the help bar bindings.
@@ -202,32 +201,32 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::StringField {
             label: "Base URL",
             section: Section::Server,
-            get: |c| c.server.base_url.clone(),
-            set: |c, v| c.server.base_url = v,
+            get: |c| c.shared.server.base_url.clone(),
+            set: |c, v| c.shared.server.base_url = v,
             default: || blackbird_shared::config::Server::default().base_url,
             password: false,
         },
         SettingsRow::StringField {
             label: "Username",
             section: Section::Server,
-            get: |c| c.server.username.clone(),
-            set: |c, v| c.server.username = v,
+            get: |c| c.shared.server.username.clone(),
+            set: |c, v| c.shared.server.username = v,
             default: || blackbird_shared::config::Server::default().username,
             password: false,
         },
         SettingsRow::StringField {
             label: "Password",
             section: Section::Server,
-            get: |c| c.server.password.clone(),
-            set: |c, v| c.server.password = v,
+            get: |c| c.shared.server.password.clone(),
+            set: |c, v| c.shared.server.password = v,
             default: || blackbird_shared::config::Server::default().password,
             password: true,
         },
         SettingsRow::BoolField {
             label: "Transcode",
             section: Section::Server,
-            get: |c| c.server.transcode,
-            set: |c, v| c.server.transcode = v,
+            get: |c| c.shared.server.transcode,
+            set: |c, v| c.shared.server.transcode = v,
             default: || blackbird_shared::config::Server::default().transcode,
         },
         // Layout section.
@@ -236,15 +235,15 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::EnumField {
             label: "Album art style",
             section: Section::Layout,
-            get: |c| c.layout.album_art_style,
-            set: |c, v| c.layout.album_art_style = v,
+            get: |c| c.shared.layout.shared.album_art_style,
+            set: |c, v| c.shared.layout.shared.album_art_style = v,
             default: || Layout::default().album_art_style,
         },
         SettingsRow::UsizeField {
             label: "Album spacing",
             section: Section::Layout,
-            get: |c| c.layout.album_spacing,
-            set: |c, v| c.layout.album_spacing = v,
+            get: |c| c.shared.layout.shared.album_spacing,
+            set: |c, v| c.shared.layout.shared.album_spacing = v,
             default: || Layout::default().album_spacing,
             min: 0,
             max: 10,
@@ -252,22 +251,22 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::BoolField {
             label: "Use terminal background",
             section: Section::Layout,
-            get: |c| c.layout.use_terminal_background,
-            set: |c, v| c.layout.use_terminal_background = v,
+            get: |c| c.shared.layout.use_terminal_background,
+            set: |c, v| c.shared.layout.use_terminal_background = v,
             default: || crate::config::Layout::default().use_terminal_background,
         },
         SettingsRow::BoolField {
             label: "Inline lyrics overlay",
             section: Section::Layout,
-            get: |c| c.layout.show_inline_lyrics,
-            set: |c, v| c.layout.show_inline_lyrics = v,
+            get: |c| c.shared.layout.show_inline_lyrics,
+            set: |c, v| c.shared.layout.show_inline_lyrics = v,
             default: || crate::config::Layout::default().show_inline_lyrics,
         },
         SettingsRow::F32Field {
             label: "Scroll multiplier",
             section: Section::Layout,
-            get: |c| c.layout.scroll_multiplier,
-            set: |c, v| c.layout.scroll_multiplier = v,
+            get: |c| c.shared.layout.shared.scroll_multiplier,
+            set: |c, v| c.shared.layout.shared.scroll_multiplier = v,
             default: || Layout::default().scroll_multiplier,
             min: 1.0,
             max: 200.0,
@@ -278,22 +277,22 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::BoolField {
             label: "Sidebar enabled",
             section: Section::Sidebar,
-            get: |c| c.layout.sidebar.enabled,
-            set: |c, v| c.layout.sidebar.enabled = v,
+            get: |c| c.shared.layout.shared.sidebar.enabled,
+            set: |c, v| c.shared.layout.shared.sidebar.enabled = v,
             default: || blackbird_client_shared::config::SidebarSettings::default().enabled,
         },
         SettingsRow::EnumFieldDyn {
             label: "Sidebar position",
             section: Section::Sidebar,
             get: |c| {
-                let pos = c.layout.sidebar.position;
+                let pos = c.shared.layout.shared.sidebar.position;
                 SidebarPosition::ALL
                     .iter()
                     .position(|p| *p == pos)
                     .unwrap_or(0)
             },
             set: |c, idx| {
-                c.layout.sidebar.position =
+                c.shared.layout.shared.sidebar.position =
                     SidebarPosition::ALL.get(idx).copied().unwrap_or_default();
             },
             default: || {
@@ -308,8 +307,8 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::ComponentList {
             label: "Sidebar components",
             section: Section::Sidebar,
-            get: |c| c.layout.sidebar.components().to_vec(),
-            set: |c, v| c.layout.sidebar.set_components(v),
+            get: |c| c.shared.layout.shared.sidebar.components().to_vec(),
+            set: |c, v| c.shared.layout.shared.sidebar.set_components(v),
             default: || {
                 blackbird_client_shared::config::SidebarSettings::default()
                     .components()
@@ -319,8 +318,8 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::UsizeField {
             label: "Similar songs count",
             section: Section::Sidebar,
-            get: |c| c.layout.sidebar.similar_songs_count,
-            set: |c, v| c.layout.sidebar.similar_songs_count = v,
+            get: |c| c.shared.layout.shared.sidebar.similar_songs_count,
+            set: |c, v| c.shared.layout.shared.sidebar.similar_songs_count = v,
             default: || {
                 blackbird_client_shared::config::SidebarSettings::default().similar_songs_count
             },
@@ -333,15 +332,15 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::BoolField {
             label: "Apply ReplayGain",
             section: Section::Playback,
-            get: |c| c.playback.apply_replaygain,
-            set: |c, v| c.playback.apply_replaygain = v,
+            get: |c| c.shared.playback.apply_replaygain,
+            set: |c, v| c.shared.playback.apply_replaygain = v,
             default: || Playback::default().apply_replaygain,
         },
         SettingsRow::F32Field {
             label: "ReplayGain preamp (dB)",
             section: Section::Playback,
-            get: |c| c.playback.replaygain_preamp_db,
-            set: |c, v| c.playback.replaygain_preamp_db = v,
+            get: |c| c.shared.playback.replaygain_preamp_db,
+            set: |c, v| c.shared.playback.replaygain_preamp_db = v,
             default: || Playback::default().replaygain_preamp_db,
             min: -12.0,
             max: 12.0,
@@ -497,25 +496,15 @@ fn select_nearest(state: &mut SettingsState, idx: usize) {
     }
 }
 
-/// Draws the settings list into the given rect. The rect comes from the
-/// unified screen layout (`ui::layout::layout_for`); settings no longer plans
-/// its own split.
-pub fn draw(
+/// Draws the settings list into `area`, returning where each row was drawn
+/// for mouse hit-testing.
+pub(crate) fn draw(
     frame: &mut Frame,
-    state: &mut SettingsState,
+    state: &SettingsState,
     config: &crate::config::Config,
     area: Rect,
-) {
-    draw_settings_list(frame, state, &config.style, config, area);
-}
-
-fn draw_settings_list(
-    frame: &mut Frame,
-    state: &mut SettingsState,
-    style: &shared_style::Style,
-    config: &crate::config::Config,
-    area: Rect,
-) {
+) -> ListRows {
+    let style = &config.shared.style;
     let block = Block::default()
         .title(" Settings ")
         .borders(Borders::ALL)
@@ -525,30 +514,51 @@ fn draw_settings_list(
     frame.render_widget(block, area);
 
     if inner.height == 0 || inner.width == 0 {
-        return;
+        return ListRows::default();
     }
 
-    let visible_height = inner.height as usize;
-    let mut items: Vec<ListItem> = Vec::with_capacity(state.rows.len());
+    let texts: Vec<Text> = state
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| render_row(row, config, style, idx == state.selected_index, state))
+        .collect();
+    let heights: Vec<u16> = texts
+        .iter()
+        .map(|text| u16::try_from(text.height()).unwrap_or(u16::MAX))
+        .collect();
+    let first = list_offset(&heights, state.selected_index, inner.height);
 
-    for (idx, row) in state.rows.iter().enumerate() {
-        let is_selected = idx == state.selected_index;
-        let text = render_row(row, config, style, is_selected, state);
-        items.push(ListItem::new(text));
+    // The selection is drawn by `render_row`, so the list is given no
+    // selection: it draws from exactly the offset computed here.
+    let mut list_state = ListState::default().with_offset(first);
+    frame.render_stateful_widget(
+        List::new(texts.into_iter().map(ListItem::new)),
+        inner,
+        &mut list_state,
+    );
+
+    ListRows {
+        area: inner,
+        first,
+        heights,
     }
+}
 
-    let list = List::new(items);
-    let mut list_state = ListState::default();
-    list_state.select(Some(state.selected_index));
-    let offset = state.selected_index.saturating_sub(visible_height / 2);
-    *list_state.offset_mut() = offset;
-
-    // Store layout info for mouse hit-testing.
-    state.last_inner_area = Some(inner);
-    state.last_visible_height = visible_height;
-    state.scroll_offset = offset;
-
-    frame.render_stateful_widget(list, inner, &mut list_state);
+/// The first row to draw so that the selected row is centred where possible
+/// and is always shown in full, even when rows above it span several lines.
+fn list_offset(heights: &[u16], selected: usize, visible_height: u16) -> usize {
+    let mut first = selected.saturating_sub(visible_height as usize / 2);
+    let height_through_selected = |first: usize| -> u32 {
+        heights[first..=selected.min(heights.len().saturating_sub(1))]
+            .iter()
+            .map(|&h| h as u32)
+            .sum()
+    };
+    while first < selected && height_through_selected(first) > visible_height as u32 {
+        first += 1;
+    }
+    first
 }
 
 fn render_row(
@@ -807,8 +817,8 @@ fn render_row(
         }
         SettingsRow::HsvField { field } => {
             let label = field.label;
-            let hsv = field.get(&config.style);
-            let is_default = field.is_default(&config.style);
+            let hsv = field.get(&config.shared.style);
+            let is_default = field.is_default(&config.shared.style);
 
             // Convert HSV to an RGB swatch for preview.
             let swatch_color = super::style_color(hsv);
@@ -861,14 +871,22 @@ fn render_row(
     }
 }
 
-/// Handle a key event in the settings panel. Returns an action if the caller
-/// needs to toggle/close the panel or quit, and a bool indicating whether
-/// the server config changed (requiring library reload).
-pub fn handle_key(
+/// Handles `action` with the settings panel focused. Settings take every
+/// action, so nothing falls through to the global bindings.
+pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
+    match handle_key(&mut app.settings, &mut app.config, action) {
+        SettingsOutcome::Close => app.set_focus(FocusedPanel::Library),
+        SettingsOutcome::Edited { server_changed } => app.apply_config_changes(server_changed),
+    }
+    Handled::Yes
+}
+
+/// Handles `action` in the settings panel, editing `config` in memory.
+pub(crate) fn handle_key(
     state: &mut SettingsState,
     config: &mut crate::config::Config,
     action: Action,
-) -> (Option<SettingsAction>, bool) {
+) -> SettingsOutcome {
     let mut server_changed = false;
 
     if state.editing {
@@ -882,12 +900,16 @@ pub fn handle_key(
                 ) && state.component_list_armed
                 {
                     state.component_list_armed = false;
-                    return (None, false);
+                    return SettingsOutcome::Edited {
+                        server_changed: false,
+                    };
                 }
                 // Cancel editing.
                 state.editing = false;
                 state.edit_buffer.clear();
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::Select => {
                 // Confirm editing.
@@ -951,50 +973,45 @@ pub fn handle_key(
                             state.editing = false;
                             state.edit_buffer.clear();
                             state.component_list_armed = false;
-                            return (None, false);
+                            return SettingsOutcome::Edited {
+                                server_changed: false,
+                            };
                         }
                         state.component_list_armed = true;
-                        return (None, false);
+                        return SettingsOutcome::Edited {
+                            server_changed: false,
+                        };
                     }
                     _ => {}
                 }
                 state.editing = false;
                 state.edit_buffer.clear();
-                return (None, server_changed);
+                return SettingsOutcome::Edited { server_changed };
             }
             Action::Char(c) => {
+                // HSV fields and the component list are edited with the
+                // arrow keys, so they ignore character input.
                 let row = &state.rows[state.selected_index];
-                if matches!(row, SettingsRow::HsvField { .. })
-                    || matches!(row, SettingsRow::ComponentList { .. })
-                {
-                    // In HSV edit mode and the component-list row, ignore
-                    // character input (the list is edited with MoveUp/Down,
-                    // Backspace to remove; adding uses 'a').
-                    if let SettingsRow::ComponentList { get, set, .. } = row
-                        && c == 'a'
-                    {
-                        state.component_list_sel = add_component(config, *get, *set);
-                        state.component_list_armed = true;
-                    }
-                } else {
+                if !matches!(
+                    row,
+                    SettingsRow::HsvField { .. } | SettingsRow::ComponentList { .. }
+                ) {
                     state.edit_buffer.push(c);
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
-            // When editing a text/number field, treat d/D as regular characters.
-            Action::ResetField => {
-                let row = &state.rows[state.selected_index];
-                if !matches!(row, SettingsRow::HsvField { .. }) {
-                    state.edit_buffer.push('d');
+            Action::AddComponent => {
+                if let SettingsRow::ComponentList { get, set, .. } =
+                    &state.rows[state.selected_index]
+                {
+                    state.component_list_sel = add_component(config, *get, *set);
+                    state.component_list_armed = true;
                 }
-                return (None, false);
-            }
-            Action::ResetSection => {
-                let row = &state.rows[state.selected_index];
-                if !matches!(row, SettingsRow::HsvField { .. }) {
-                    state.edit_buffer.push('D');
-                }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::DeleteChar => {
                 let row = &state.rows[state.selected_index];
@@ -1007,7 +1024,9 @@ pub fn handle_key(
                 } else {
                     state.edit_buffer.pop();
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::MoveLeft => {
                 let row = &state.rows[state.selected_index];
@@ -1018,7 +1037,9 @@ pub fn handle_key(
                         HsvComponent::V => HsvComponent::S,
                     };
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::MoveRight => {
                 let row = &state.rows[state.selected_index];
@@ -1029,12 +1050,14 @@ pub fn handle_key(
                         HsvComponent::V => HsvComponent::H,
                     };
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::MoveUp => {
                 let row = &state.rows[state.selected_index];
                 if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.style);
+                    let hsv = field.get_mut(&mut config.shared.style);
                     let comp_idx = match state.hsv_component {
                         HsvComponent::H => 0,
                         HsvComponent::S => 1,
@@ -1056,12 +1079,14 @@ pub fn handle_key(
                         }
                     }
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::MoveDown => {
                 let row = &state.rows[state.selected_index];
                 if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.style);
+                    let hsv = field.get_mut(&mut config.shared.style);
                     let comp_idx = match state.hsv_component {
                         HsvComponent::H => 0,
                         HsvComponent::S => 1,
@@ -1083,12 +1108,14 @@ pub fn handle_key(
                         }
                     }
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::PageUp => {
                 let row = &state.rows[state.selected_index];
                 if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.style);
+                    let hsv = field.get_mut(&mut config.shared.style);
                     let comp_idx = match state.hsv_component {
                         HsvComponent::H => 0,
                         HsvComponent::S => 1,
@@ -1096,12 +1123,14 @@ pub fn handle_key(
                     };
                     hsv[comp_idx] = (hsv[comp_idx] + 0.05).min(1.0);
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
             Action::PageDown => {
                 let row = &state.rows[state.selected_index];
                 if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.style);
+                    let hsv = field.get_mut(&mut config.shared.style);
                     let comp_idx = match state.hsv_component {
                         HsvComponent::H => 0,
                         HsvComponent::S => 1,
@@ -1109,14 +1138,20 @@ pub fn handle_key(
                     };
                     hsv[comp_idx] = (hsv[comp_idx] - 0.05).max(0.0);
                 }
-                return (None, false);
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
             }
-            _ => return (None, false),
+            _ => {
+                return SettingsOutcome::Edited {
+                    server_changed: false,
+                };
+            }
         }
     }
 
     match action {
-        Action::Back => return (Some(SettingsAction::ToggleSettings), false),
+        Action::Back => return SettingsOutcome::Close,
         Action::MoveUp => {
             move_selection(state, -1);
         }
@@ -1274,7 +1309,7 @@ pub fn handle_key(
                     set(config, default());
                 }
                 SettingsRow::HsvField { field } => {
-                    field.reset(&mut config.style);
+                    field.reset(&mut config.shared.style);
                 }
                 SettingsRow::SectionSpacer | SettingsRow::SectionHeader(_) => {}
             }
@@ -1297,21 +1332,21 @@ pub fn handle_key(
             if let Some(section) = section {
                 match section {
                     Section::Server => {
-                        config.server = blackbird_shared::config::Server::default();
+                        config.shared.server = blackbird_shared::config::Server::default();
                         server_changed = true;
                     }
                     Section::Layout => {
-                        config.layout = crate::config::Layout::default();
+                        config.shared.layout = crate::config::Layout::default();
                     }
                     Section::Playback => {
-                        config.playback = Playback::default();
+                        config.shared.playback = Playback::default();
                     }
                     Section::Sidebar => {
-                        config.layout.sidebar =
+                        config.shared.layout.shared.sidebar =
                             blackbird_client_shared::config::SidebarSettings::default();
                     }
                     Section::Colors => {
-                        config.style = shared_style::Style::default();
+                        config.shared.style = shared_style::Style::default();
                     }
                     Section::General => {
                         let extra = config.general.extra.clone();
@@ -1324,65 +1359,51 @@ pub fn handle_key(
         _ => {}
     }
 
-    (None, server_changed)
+    SettingsOutcome::Edited { server_changed }
 }
 
-/// Handles a mouse click in the settings panel area. Selects the clicked row
-/// and activates it (toggles bools, cycles enums, enters edit mode for text).
-/// The x coordinate is deliberately unused: the caller already routes clicks
-/// x-scoped to the settings rect, and row mapping only needs the row index
-/// within the last-drawn list (`last_inner_area`).
-pub fn handle_mouse_click(
+/// Handles a mouse click at row `y` of the settings list as `rows` was drawn.
+/// Selects the clicked row and activates it (toggles bools, cycles enums,
+/// enters edit mode for text). Returns whether a server setting changed.
+pub(crate) fn handle_mouse_click(
     state: &mut SettingsState,
     config: &mut crate::config::Config,
+    rows: &ListRows,
     y: u16,
 ) -> bool {
-    let Some(inner) = state.last_inner_area else {
+    let Some((clicked_index, line)) = rows.item_at(y) else {
         return false;
     };
-
-    // Only handle clicks within the settings list (left half).
-    if y < inner.y || y >= inner.y + inner.height {
-        return false;
-    }
-
-    let row_in_list = (y - inner.y) as usize;
-    let clicked_index = state.scroll_offset + row_in_list;
-
     if clicked_index >= state.rows.len() {
         return false;
     }
 
-    // While editing the multi-line component-list row, clicks that land on the
-    // row's in-row item lines (below its header) must not be mis-mapped to
-    // subsequent rows: the naive per-line mapping counts each item line as a
-    // row. Only the header line of the expanded row is a click target. Clicks
-    // on other rows still proceed normally (and cancel the edit as usual).
+    // While the component list is being edited, its row lists the
+    // components below its header; only the header line activates it.
     if state.editing
+        && clicked_index == state.selected_index
         && matches!(
             &state.rows[state.selected_index],
             SettingsRow::ComponentList { .. }
         )
-        && clicked_index == state.selected_index
+        && line != 0
     {
-        let header_line = state.selected_index.saturating_sub(state.scroll_offset);
-        if row_in_list != header_line {
-            return false;
-        }
+        return false;
     }
 
-    // If we're already editing, clicking a different row cancels the edit.
+    // Clicking a different row cancels an edit in progress.
     if state.editing && clicked_index != state.selected_index {
         state.editing = false;
         state.edit_buffer.clear();
     }
 
-    // Select the clicked row (snapping to the nearest selectable row if needed).
     select_nearest(state, clicked_index);
-
-    // Activate the clicked row (same as pressing Enter).
-    let (_, server_changed) = handle_key(state, config, Action::Select);
-    server_changed
+    matches!(
+        handle_key(state, config, Action::Select),
+        SettingsOutcome::Edited {
+            server_changed: true
+        }
+    )
 }
 
 /// Scrolls the settings selection by `delta` rows (used for mouse wheel).
@@ -1421,6 +1442,64 @@ mod tests {
     }
 
     #[test]
+    fn the_offset_keeps_a_tall_selected_row_in_full() {
+        // Centred where it fits.
+        assert_eq!(list_offset(&[1; 20], 10, 6), 7);
+        assert_eq!(list_offset(&[1; 20], 2, 6), 0);
+        // A four-line row selected below the centre pushes the offset on
+        // until the whole row is shown.
+        let mut heights = vec![1; 20];
+        heights[10] = 4;
+        assert_eq!(list_offset(&heights, 10, 6), 8);
+    }
+
+    /// While the component list is being edited, its row spans several lines;
+    /// a click on the row below it selects that row, not one further down.
+    #[test]
+    fn a_click_below_an_expanded_component_list_selects_the_row_below() {
+        let mut state = SettingsState::new();
+        let mut config = crate::config::Config::default();
+        let list_row = state
+            .rows
+            .iter()
+            .position(|r| matches!(r, SettingsRow::ComponentList { .. }))
+            .unwrap();
+        state.selected_index = list_row;
+        let _ = handle_key(&mut state, &mut config, Action::Select);
+        assert!(state.editing);
+
+        let area = Rect::new(0, 0, 40, 30);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
+        let mut rows = ListRows::default();
+        terminal
+            .draw(|frame| rows = draw(frame, &state, &config, area))
+            .unwrap();
+        let list_height = rows.heights[list_row];
+        assert!(list_height > 1, "the edited list should be expanded");
+
+        // Lines of the expanded row other than its header do nothing.
+        let header_y = rows.area.y + rows.heights[rows.first..list_row].iter().sum::<u16>();
+        assert!(!handle_mouse_click(
+            &mut state,
+            &mut config,
+            &rows,
+            header_y + 1
+        ));
+        assert_eq!(state.selected_index, list_row);
+        assert!(state.editing);
+
+        // The first line below it is the next row, which the click selects
+        // (cancelling the edit).
+        let below_y = header_y + list_height;
+        let below = (list_row + 1..state.rows.len())
+            .find(|&i| !is_non_selectable(&state.rows[i]))
+            .unwrap();
+        let _ = handle_mouse_click(&mut state, &mut config, &rows, below_y);
+        assert_eq!(state.selected_index, below);
+    }
+
+    #[test]
     fn test_settings_component_order_row() {
         let mut state = SettingsState::new();
         let mut config = crate::config::Config::default();
@@ -1437,7 +1516,7 @@ mod tests {
 
         // Default order is [Lyrics, SimilarSongs].
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
 
@@ -1451,7 +1530,7 @@ mod tests {
         let _ = handle_key(&mut state, &mut config, Action::MoveDown);
         assert_eq!(state.component_list_sel, 1);
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
 
@@ -1463,21 +1542,21 @@ mod tests {
         let _ = handle_key(&mut state, &mut config, Action::MoveUp);
         assert_eq!(state.component_list_sel, 0);
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![SidebarComponent::SimilarSongs, SidebarComponent::Lyrics]
         );
         // Armed MoveDown slides lyrics back below similar songs.
         let _ = handle_key(&mut state, &mut config, Action::MoveDown);
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
         assert_eq!(state.component_list_sel, 1);
 
-        // Add: with Lyrics and SimilarSongs present, 'a' adds Queue (the first absent).
-        let _ = handle_key(&mut state, &mut config, Action::Char('a'));
+        // Add: with Lyrics and SimilarSongs present, adding picks Queue (the first absent).
+        let _ = handle_key(&mut state, &mut config, Action::AddComponent);
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![
                 SidebarComponent::Lyrics,
                 SidebarComponent::SimilarSongs,
@@ -1496,7 +1575,7 @@ mod tests {
         assert!(!state.component_list_armed);
         assert!(!state.editing);
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![
                 SidebarComponent::Lyrics,
                 SidebarComponent::SimilarSongs,
@@ -1514,23 +1593,23 @@ mod tests {
         assert!(state.component_list_armed);
         let _ = handle_key(&mut state, &mut config, Action::DeleteChar);
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
         assert_eq!(state.component_list_sel, 1);
         assert!(!state.component_list_armed);
 
         // Add 'a' again: re-adds Queue (the first absent).
-        let _ = handle_key(&mut state, &mut config, Action::Char('a'));
+        let _ = handle_key(&mut state, &mut config, Action::AddComponent);
         assert_eq!(
-            config.layout.sidebar.components(),
+            config.shared.layout.shared.sidebar.components(),
             vec![
                 SidebarComponent::Lyrics,
                 SidebarComponent::SimilarSongs,
                 SidebarComponent::Queue
             ]
         );
-        assert_eq!(config.layout.sidebar.heights().len(), 3);
+        assert_eq!(config.shared.layout.shared.sidebar.heights().len(), 3);
         // Adding arms the new item; Esc disarms it first...
         assert!(state.component_list_armed);
         let _ = handle_key(&mut state, &mut config, Action::Back);
@@ -1553,9 +1632,9 @@ mod tests {
             .expect("Sidebar enabled row should exist");
         state.selected_index = row_idx;
 
-        assert!(config.layout.sidebar.enabled);
+        assert!(config.shared.layout.shared.sidebar.enabled);
         let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(!config.layout.sidebar.enabled);
+        assert!(!config.shared.layout.shared.sidebar.enabled);
     }
 
     #[test]
@@ -1570,7 +1649,7 @@ mod tests {
             .expect("Similar songs count row should exist");
         state.selected_index = row_idx;
 
-        assert_eq!(config.layout.sidebar.similar_songs_count, 20);
+        assert_eq!(config.shared.layout.shared.sidebar.similar_songs_count, 20);
         let _ = handle_key(&mut state, &mut config, Action::Select);
         assert!(state.editing);
         // The buffer starts as "20"; clear it then type "50".
@@ -1581,6 +1660,6 @@ mod tests {
             let _ = handle_key(&mut state, &mut config, Action::Char(c));
         }
         let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert_eq!(config.layout.sidebar.similar_songs_count, 50);
+        assert_eq!(config.shared.layout.shared.sidebar.similar_songs_count, 50);
     }
 }

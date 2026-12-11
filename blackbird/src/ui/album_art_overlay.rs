@@ -8,6 +8,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use ratatui_image::Image;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 
@@ -20,10 +21,25 @@ pub struct AlbumArtOverlay {
     pub title: String,
 }
 
-/// Draws the album art overlay centered on the screen.
-/// The overlay is 90% of the window width and shows a large quantised
-/// view of the cover art using half-block characters.
-pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
+/// The width of the close button, `[X]`.
+const CLOSE_BUTTON_WIDTH: u16 = 3;
+
+/// The close button's cell range in the top border of the overlay at `rect`.
+pub(crate) fn close_button(rect: Rect) -> Rect {
+    Rect::new(
+        (rect.x + rect.width).saturating_sub(super::layout::OVERLAY_X_BUTTON_OFFSET),
+        rect.y,
+        CLOSE_BUTTON_WIDTH,
+        1,
+    )
+    .intersection(rect)
+}
+
+/// Draws the album art overlay into `overlay_rect`, which the frame layout
+/// sizes from the art's aspect ratio (see [`super::layout::overlay_rect`]).
+/// It shows a large view of the cover art, through a graphics protocol when
+/// available and with half-block characters otherwise.
+pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
     let Some(ref overlay) = app.album_art_overlay else {
         return;
     };
@@ -31,10 +47,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
     let title_text = format!(" {} ", overlay.title);
 
     let background_color = super::effective_bg(&app.config);
-    let text_color = app.config.style.general.text().to_color();
+    let text_color = app.config.shared.style.general.text().to_color();
 
-    let aspect_ratio = app.cover_art_cache.aspect_ratio(Some(&cover_art_id));
-    let overlay_rect = super::layout::overlay_rect(size, aspect_ratio);
+    if overlay_rect.width < 2 || overlay_rect.height < super::layout::OVERLAY_BORDER_OVERHEAD {
+        return;
+    }
 
     // Art area inside border: subtract 2 for left/right border.
     let art_cols = (overlay_rect.width - 2) as usize;
@@ -60,7 +77,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
     let title_area = Rect::new(
         overlay_rect.x + 2,
         title_y,
-        overlay_rect.width - super::layout::OVERLAY_X_BUTTON_OFFSET,
+        overlay_rect
+            .width
+            .saturating_sub(super::layout::OVERLAY_X_BUTTON_OFFSET),
         1,
     );
     let title_line = Line::from(vec![Span::styled(
@@ -69,13 +88,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
     )]);
     frame.render_widget(Paragraph::new(title_line), title_area);
 
-    // X button at top-right corner of border.
-    let x_button_area = Rect::new(
-        overlay_rect.x + overlay_rect.width - super::layout::OVERLAY_X_BUTTON_OFFSET,
-        title_y,
-        3,
-        1,
-    );
+    let x_button_area = close_button(overlay_rect);
     let x_button = Line::from(vec![Span::styled(
         "[X]",
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -139,7 +152,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
     // Show loading indicator centered over the art while high-res is computing.
     if loading {
         let label = " Loading\u{2026} ";
-        let label_len = label.len() as u16;
+        let label_len = label.width() as u16;
         if label_len < overlay_rect.width - 2 {
             let label_x = overlay_rect.x + (overlay_rect.width - label_len) / 2;
             let label_y = overlay_rect.y + overlay_rect.height / 2;
@@ -154,12 +167,4 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
             frame.render_widget(label_widget, label_rect);
         }
     }
-}
-
-/// Returns true if the given coordinates hit the X button of the overlay.
-pub fn is_x_button_click(size: Rect, aspect_ratio: f64, x: u16, y: u16) -> bool {
-    let rect = super::layout::overlay_rect(size, aspect_ratio);
-    let x_start = rect.x + rect.width - super::layout::OVERLAY_X_BUTTON_OFFSET;
-    let x_end = x_start + 3;
-    y == rect.y && x >= x_start && x < x_end
 }

@@ -1,37 +1,138 @@
+//! The now-playing bar: album art, track and album info, and the transport
+//! controls with the playback mode.
+
 use blackbird_client_shared::{cover_art_cache::Resolution, style::HeartState};
-use blackbird_core::{self as bc, PlaybackMode, PlaybackState};
+use blackbird_core::{PlaybackMode, PlaybackState};
 use ratatui::{
     Frame,
-    layout::{Alignment, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
 use ratatui_image::Image;
+use unicode_width::UnicodeWidthStr;
 
-use crate::{
-    app::{App, FocusedPanel},
-    ui::album_art_overlay::AlbumArtOverlay,
-};
+use crate::app::App;
 
-use super::{ToColor, heart_to_tui, string_to_color};
+use super::{ToColor, frame_layout::Target, heart_to_tui, string_to_color};
 
-pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+const TRACK_INFO_MIN_WIDTH: u16 = 20;
+const TRANSPORT_WIDTH: u16 = 24;
+
+/// A transport control button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportButton {
+    Previous,
+    PlayPause,
+    Stop,
+    Next,
+}
+
+/// The transport buttons, left to right.
+const TRANSPORT_BUTTONS: [TransportButton; 4] = [
+    TransportButton::Previous,
+    TransportButton::PlayPause,
+    TransportButton::Stop,
+    TransportButton::Next,
+];
+
+/// The space between transport buttons.
+const TRANSPORT_GAP: &str = "  ";
+
+impl TransportButton {
+    /// The glyph drawn for the button. The play button shows the action it
+    /// performs: pause while playing, play otherwise. All glyphs come from
+    /// blocks every monospace font covers (Latin-1, box drawing, geometric
+    /// shapes), so no font fallback occurs.
+    fn glyph(self, is_playing: bool) -> &'static str {
+        match self {
+            TransportButton::Previous => "\u{00AB}",
+            TransportButton::PlayPause if is_playing => "\u{2551}",
+            TransportButton::PlayPause => "\u{25B6}",
+            TransportButton::Stop => "\u{25A0}",
+            TransportButton::Next => "\u{00BB}",
+        }
+    }
+}
+
+/// The geometry of the now-playing bar while a track is playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NowPlayingLayout {
+    pub album_art: Rect,
+    pub track_info: Rect,
+    pub transport: Rect,
+    /// The cells of the transport buttons, which are right-aligned on the
+    /// first row of `transport`.
+    pub buttons: [(Rect, TransportButton); 4],
+    /// The playback mode label row, which opens the mode dropdown.
+    pub mode_label: Rect,
+}
+
+impl NowPlayingLayout {
+    /// Lays out the bar in `area`. The play button's glyph depends on
+    /// `is_playing`, so the button cells do too.
+    pub fn new(area: Rect, is_playing: bool) -> Self {
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(super::layout::art_cols() + 2),
+                Constraint::Min(TRACK_INFO_MIN_WIDTH),
+                Constraint::Length(TRANSPORT_WIDTH),
+            ])
+            .split(area);
+        let transport = chunks[2];
+
+        let widths = TRANSPORT_BUTTONS.map(|b| b.glyph(is_playing).width() as u16);
+        let gaps = TRANSPORT_GAP.width() as u16 * (TRANSPORT_BUTTONS.len() as u16 - 1);
+        let total = widths.iter().sum::<u16>() + gaps;
+        // A right-aligned line starts `total` columns before the right edge,
+        // or at the left edge when it doesn't fit.
+        let mut x = transport.right().saturating_sub(total).max(transport.x);
+        let buttons = std::array::from_fn(|i| {
+            if i > 0 {
+                x += TRANSPORT_GAP.width() as u16;
+            }
+            let rect = Rect::new(x, transport.y, widths[i], 1).intersection(transport);
+            x += widths[i];
+            (rect, TRANSPORT_BUTTONS[i])
+        });
+        let mode_label = Rect {
+            y: transport.y + 1,
+            height: 1,
+            ..transport
+        }
+        .intersection(transport);
+
+        Self {
+            album_art: chunks[0],
+            track_info: chunks[1],
+            transport,
+            buttons,
+            mode_label,
+        }
+    }
+}
+
+/// Draws the now-playing bar. `layout` is `None` when nothing is playing,
+/// which shows the idle bar instead.
+pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPlayingLayout>) {
     // Extract style colors upfront to avoid borrow conflicts.
-    let text_color = app.config.style.general.text().to_color();
-    let album_color = app.config.style.library.album().to_color();
-    let track_name_playing_color = app.config.style.library.track_name_playing().to_color();
-    let track_duration_color = app.config.style.library.track_duration().to_color();
+    let text_color = app.config.shared.style.general.text().to_color();
+    let album_color = app.config.shared.style.library.album().to_color();
+    let track_name_playing_color = app
+        .config
+        .shared
+        .style
+        .library
+        .track_name_playing()
+        .to_color();
+    let track_duration_color = app.config.shared.style.library.track_duration().to_color();
 
-    let details = app.logic.get_track_display_details();
-
-    let Some(tdd) = details else {
+    let (Some(tdd), Some(np)) = (app.logic.get_track_display_details(), layout) else {
         draw_idle(frame, app, area);
         return;
     };
-
-    // Layout: [album art] [track info] [controls]
-    let np = super::layout::split_now_playing(area);
 
     // -- Album art as 4 coloured quadrants --
     draw_album_art(frame, app, np.album_art, tdd.cover_art_id.as_ref());
@@ -43,12 +144,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         .album(&tdd.album_id)
         .is_some_and(|a| a.starred);
 
-    // Determine heart hover state based on mouse position.
-    let info_area = np.track_info;
-    let mouse_pos = app.mouse_position;
-    let track_heart_hovered = mouse_pos.is_some_and(|(mx, my)| mx == info_area.x && my == area.y);
-    let album_heart_hovered =
-        mouse_pos.is_some_and(|(mx, my)| mx == info_area.x && my == area.y + 1);
+    let hovered = app.hovered_target();
+    let track_heart_hovered = hovered == Some(Target::TrackHeart);
+    let album_heart_hovered = hovered == Some(Target::AlbumHeart);
 
     let (track_heart, track_heart_style) = heart_to_tui(
         HeartState::from_interaction(tdd.starred, track_heart_hovered),
@@ -94,7 +192,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(play_count) = tdd.play_count {
         track_spans.push(Span::styled(
             format!(" {play_count}"),
-            Style::default().fg(app.config.style.library.track_number().to_color()),
+            Style::default().fg(app.config.shared.style.library.track_number().to_color()),
         ));
     }
 
@@ -115,12 +213,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let info = Paragraph::new(info_lines);
     frame.render_widget(info, np.track_info);
 
-    // -- Transport controls --
-    draw_transport(frame, app, np.transport);
+    draw_transport(frame, app, np);
 }
 
 fn draw_idle(frame: &mut Frame, app: &App, area: Rect) {
-    let style = &app.config.style;
+    let style = &app.config.shared.style;
     let track_count = app.logic.library().track_count();
     let has_loaded = app.logic.has_loaded_all_tracks();
 
@@ -184,153 +281,38 @@ fn draw_album_art(
     }
 }
 
-fn draw_transport(frame: &mut Frame, app: &App, area: Rect) {
-    let style = &app.config.style;
+fn draw_transport(frame: &mut Frame, app: &App, np: &NowPlayingLayout) {
+    let style = &app.config.shared.style;
     let is_playing = app.logic.get_playback_state() == PlaybackState::Playing;
     let mode = app.logic.get_playback_mode();
+    let text = Style::default().fg(style.general.text().to_color());
+    let play = Style::default()
+        .fg(if is_playing {
+            style.library.track_name_playing().to_color()
+        } else {
+            style.library.track_name_hovered().to_color()
+        })
+        .add_modifier(Modifier::BOLD);
 
-    // The button shows the action it performs: pause while playing, play
-    // otherwise. All glyphs come from blocks every monospace font covers
-    // (Latin-1, box drawing, geometric shapes), so no font fallback occurs.
-    let play_icon = if is_playing { "\u{2551}" } else { "\u{25B6}" };
-    let play_color = if is_playing {
-        style.library.track_name_playing().to_color()
-    } else {
-        style.library.track_name_hovered().to_color()
-    };
-
-    // Transport row:  «  ▶/║  ■  »
-    let transport = Line::from(vec![
-        Span::styled(
-            "\u{00AB}",
-            Style::default().fg(style.general.text().to_color()),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            play_icon,
-            Style::default().fg(play_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            "\u{25A0}",
-            Style::default().fg(style.general.text().to_color()),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            "\u{00BB}",
-            Style::default().fg(style.general.text().to_color()),
-        ),
-    ]);
-
-    // Mode line
-    let mode_line = Line::from(vec![Span::styled(
+    let mut spans = Vec::with_capacity(TRANSPORT_BUTTONS.len() * 2);
+    for (i, button) in TRANSPORT_BUTTONS.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(TRANSPORT_GAP));
+        }
+        let style = if *button == TransportButton::PlayPause {
+            play
+        } else {
+            text
+        };
+        spans.push(Span::styled(button.glyph(is_playing), style));
+    }
+    let mode_line = Line::from(Span::styled(
         format!("[{mode}]"),
         Style::default().fg(style.library.track_duration().to_color()),
-    )]);
+    ));
 
-    let lines = vec![transport, mode_line];
-
-    let widget = Paragraph::new(lines).alignment(Alignment::Right);
-    frame.render_widget(widget, area);
-}
-
-/// Handle click in the now-playing area (track info, album info, transport, playback mode).
-pub fn handle_mouse_click(app: &mut App, area: Rect, x: u16, y: u16) {
-    // Recompute the now-playing horizontal layout.
-    let np = super::layout::split_now_playing(area);
-
-    let art_area = np.album_art;
-    let info_area = np.track_info;
-    let transport_area = np.transport;
-
-    let row = y.saturating_sub(area.y);
-
-    // Click on album art → open overlay
-    if x >= art_area.x
-        && x < art_area.x + art_area.width
-        && let Some(details) = app.logic.get_track_display_details()
-        && let Some(cover_art_id) = details.cover_art_id
-    {
-        app.album_art_overlay = Some(AlbumArtOverlay {
-            cover_art_id,
-            title: format!("{} \u{2013} {}", details.album_artist, details.album_name),
-        });
-        return;
-    }
-
-    // Click on track info area
-    if x >= info_area.x && x < info_area.x + info_area.width {
-        if x == info_area.x {
-            // Click on heart column → toggle star
-            if row == 0 {
-                if let Some(track_id) = app.logic.get_playing_track_id() {
-                    let starred = app
-                        .logic
-                        .library()
-                        .track(&track_id)
-                        .is_some_and(|t| t.starred);
-                    app.logic.set_track_starred(&track_id, !starred);
-                    app.library.mark_dirty();
-                }
-            } else if row == 1
-                && let Some(details) = app.logic.get_track_display_details()
-            {
-                let starred = app
-                    .logic
-                    .library()
-                    .album(&details.album_id)
-                    .is_some_and(|a| a.starred);
-                app.logic.set_album_starred(&details.album_id, !starred);
-                app.library.mark_dirty();
-            }
-        } else {
-            // Click on text → navigate to playing track/album
-            if row == 0 {
-                if let Some(track_id) = app.logic.get_playing_track_id() {
-                    app.library.scroll_to_track = Some(track_id);
-                    app.focused_panel = FocusedPanel::Library;
-                }
-            } else if row == 1
-                && let Some(details) = app.logic.get_track_display_details()
-            {
-                app.library.scroll_to_album(&app.logic, &details.album_id);
-                app.focused_panel = FocusedPanel::Library;
-            }
-        }
-        return;
-    }
-
-    // Click on transport area
-    if x >= transport_area.x && x < transport_area.x + transport_area.width {
-        if row == 0 {
-            // Transport buttons row: «  ▶/║  ■  » right-aligned in 24 chars
-            let rel_x = x.saturating_sub(transport_area.x);
-            let btn_start = transport_area
-                .width
-                .saturating_sub(super::layout::TRANSPORT_BUTTON_GROUP_WIDTH);
-            if rel_x >= btn_start {
-                let btn_x = rel_x - btn_start;
-                match btn_x {
-                    super::layout::TRANSPORT_BTN_PREV => {
-                        app.logic.handle(bc::LogicRequestMessage::Previous)
-                    }
-                    super::layout::TRANSPORT_BTN_PLAY => {
-                        app.logic.handle(bc::LogicRequestMessage::ToggleCurrent)
-                    }
-                    super::layout::TRANSPORT_BTN_STOP => {
-                        app.logic.handle(bc::LogicRequestMessage::StopCurrent)
-                    }
-                    super::layout::TRANSPORT_BTN_NEXT => {
-                        app.logic.handle(bc::LogicRequestMessage::Next)
-                    }
-                    _ => {}
-                }
-            }
-        } else if row == 1 {
-            // Mode text row: "[mode]" right-aligned → open playback mode dropdown.
-            app.playback_mode_dropdown = !app.playback_mode_dropdown;
-        }
-    }
+    let widget = Paragraph::new(vec![Line::from(spans), mode_line]).alignment(Alignment::Right);
+    frame.render_widget(widget, np.transport);
 }
 
 /// The marker prefix for the current mode in the dropdown (" > ").
@@ -339,17 +321,14 @@ const DROPDOWN_MARKER_CURRENT: &str = " > ";
 const DROPDOWN_MARKER_OTHER: &str = "   ";
 
 /// Computes the dropdown rect for the playback mode selector, anchored below
-/// the mode text in the transport area and right-aligned to the terminal.
-pub fn playback_mode_dropdown_rect(size: Rect) -> Rect {
-    let main = super::layout::split_main(size);
-    let np = super::layout::split_now_playing(main.now_playing);
-
-    let marker_width = DROPDOWN_MARKER_CURRENT.len() as u16;
+/// the now-playing bar and right-aligned to the transport area.
+pub fn playback_mode_dropdown_rect(transport: Rect, now_playing: Rect) -> Rect {
+    let marker_width = DROPDOWN_MARKER_CURRENT.width() as u16;
 
     // Width: marker + widest mode label + 1 trailing space + border (2).
     let max_label_width = PlaybackMode::ALL
         .iter()
-        .map(|m| m.as_str().len())
+        .map(|m| m.as_str().width())
         .max()
         .unwrap_or(0) as u16;
     let width = marker_width + max_label_width + 1 + 2;
@@ -358,17 +337,16 @@ pub fn playback_mode_dropdown_rect(size: Rect) -> Rect {
     let height = PlaybackMode::ALL.len() as u16 + 2;
 
     // Anchor: right-aligned to transport area, just below the now-playing row.
-    let right_edge = np.transport.x + np.transport.width;
-    let x = right_edge.saturating_sub(width);
-    let y = main.now_playing.y + main.now_playing.height;
+    let x = transport.right().saturating_sub(width);
+    let y = now_playing.bottom();
 
     Rect::new(x, y, width, height)
 }
 
 /// Draws the playback mode dropdown overlay.
-pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, size: Rect) {
-    let style = &app.config.style;
-    let rect = playback_mode_dropdown_rect(size);
+pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
+    let style = &app.config.shared.style;
+    let hovered_target = app.hovered_target();
     let current_mode = app.logic.get_playback_mode();
 
     frame.render_widget(Clear, rect);
@@ -396,9 +374,7 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, size: Rect) {
         // Determine row color: current mode is highlighted, hovered rows
         // turn white (text color), others use the subdued duration color.
         let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
-        let hovered = app.mouse_position.is_some_and(|(mx, my)| {
-            mx >= row_rect.x && mx < row_rect.x + row_rect.width && my == row_rect.y
-        });
+        let hovered = hovered_target == Some(Target::DropdownItem(i));
 
         let fg = if is_current {
             style.library.track_name_playing().to_color()
@@ -418,59 +394,35 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, size: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::{buffer::Buffer, widgets::Widget};
+
     use super::*;
-    use crate::test_support::test_app;
-    use blackbird_core::blackbird_state::TrackId;
 
-    /// Computes the transport area the same way the draw path does, then
-    /// clicks the cell at `group_offset` within the right-aligned button
-    /// group (`TRANSPORT_BTN_PREV`/`PLAY`/`STOP`/`NEXT`).
-    fn click_transport(app: &mut App, size: Rect, group_offset: u16) {
-        let main = crate::ui::layout::split_main(size);
-        let np = crate::ui::layout::split_now_playing(main.now_playing);
-        let x = np.transport.x + np.transport.width
-            - crate::ui::layout::TRANSPORT_BUTTON_GROUP_WIDTH
-            + group_offset;
-        let y = main.now_playing.y;
-        super::handle_mouse_click(app, main.now_playing, x, y);
-    }
-
-    /// Builds a queue. The test server never responds, so the initial fetch
-    /// can't fail and reject or cancel a transport action's playback request.
-    fn queue_with(app: &mut App, tracks: &[&str], index: usize) {
-        app.logic
-            .set_queue_order(tracks.iter().map(|t| TrackId((*t).into())).collect(), index);
-    }
-
-    /// The track the queue is on, which a transport button moves to.
-    fn queue_current(app: &App) -> Option<TrackId> {
-        app.logic.queue_window(0).current().cloned()
-    }
-
+    /// The button rects are where the drawn line puts each glyph.
     #[test]
-    fn next_button_advances_to_following_track() {
-        let mut app = test_app();
-        queue_with(&mut app, &["t1", "t2"], 0);
-        let size = Rect::new(0, 0, 120, 24);
-        click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_NEXT);
-        assert_eq!(queue_current(&app), Some(TrackId("t2".into())));
-    }
-
-    #[test]
-    fn previous_button_goes_back_a_track() {
-        let mut app = test_app();
-        queue_with(&mut app, &["t1", "t2"], 1);
-        let size = Rect::new(0, 0, 120, 24);
-        click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_PREV);
-        assert_eq!(queue_current(&app), Some(TrackId("t1".into())));
-    }
-
-    #[test]
-    fn play_and_stop_buttons_dispatch_without_panicking() {
-        let mut app = test_app();
-        queue_with(&mut app, &["t1", "t2"], 0);
-        let size = Rect::new(0, 0, 120, 24);
-        click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_PLAY);
-        click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_STOP);
+    fn transport_buttons_match_the_drawn_glyphs() {
+        for is_playing in [false, true] {
+            let area = Rect::new(0, 0, 80, 2);
+            let np = NowPlayingLayout::new(area, is_playing);
+            let mut buf = Buffer::empty(area);
+            let mut spans = Vec::new();
+            for (i, button) in TRANSPORT_BUTTONS.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(TRANSPORT_GAP));
+                }
+                spans.push(Span::raw(button.glyph(is_playing)));
+            }
+            Paragraph::new(Line::from(spans))
+                .alignment(Alignment::Right)
+                .render(np.transport, &mut buf);
+            for (rect, button) in np.buttons {
+                assert_eq!(rect.width, 1);
+                assert_eq!(
+                    buf[(rect.x, rect.y)].symbol(),
+                    button.glyph(is_playing),
+                    "{button:?} while playing={is_playing}"
+                );
+            }
+        }
     }
 }

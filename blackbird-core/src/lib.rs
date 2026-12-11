@@ -11,7 +11,7 @@ use std::{
     sync::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, Sender},
+        mpsc::{self, Receiver, Sender},
     },
     time::Duration,
 };
@@ -325,16 +325,30 @@ pub struct LogicArgs {
     /// The directory to keep the library cache in, or `None` to always fetch
     /// the library from the server before showing it.
     pub library_cache_dir: Option<PathBuf>,
-    pub cover_art_loaded_tx: Sender<CoverArt>,
-    pub lyrics_loaded_tx: Sender<LyricsData>,
-    pub similar_songs_loaded_tx: Sender<SimilarSongsData>,
-    pub library_populated_tx: Sender<()>,
-    pub track_updated_tx: Sender<()>,
-    /// Where failures are reported as they happen.
-    pub error_tx: Sender<AppStateError>,
+}
+
+/// The receiving ends of the channels a [`Logic`] delivers to, returned by
+/// [`Logic::new`]. Dropping one makes the logic's sends on that channel fail
+/// quietly, as they do once a client stops listening.
+pub struct LogicReceivers {
+    /// Cover art as it is fetched.
+    pub cover_art_loaded_rx: Receiver<CoverArt>,
+    /// Lyrics as they are fetched.
+    pub lyrics_loaded_rx: Receiver<LyricsData>,
+    /// Similar songs as they are fetched.
+    pub similar_songs_loaded_rx: Receiver<SimilarSongsData>,
+    /// A notification each time the library has been (re)populated.
+    pub library_populated_rx: Receiver<()>,
+    /// A notification each time track details changed (e.g. a play count).
+    pub track_updated_rx: Receiver<()>,
+    /// Failures, as they happen.
+    pub error_rx: Receiver<AppStateError>,
 }
 
 impl Logic {
+    /// Starts the logic, returning it with the receivers for what it
+    /// delivers (cover art, lyrics, similar songs, notifications, and
+    /// errors), which the client drains.
     pub fn new(
         LogicArgs {
             server,
@@ -343,14 +357,23 @@ impl Logic {
             playback_mode,
             last_playback,
             library_cache_dir,
-            cover_art_loaded_tx,
-            lyrics_loaded_tx,
-            similar_songs_loaded_tx,
-            library_populated_tx,
-            track_updated_tx,
-            error_tx,
         }: LogicArgs,
-    ) -> Self {
+    ) -> (Self, LogicReceivers) {
+        let (cover_art_loaded_tx, cover_art_loaded_rx) = mpsc::channel();
+        let (lyrics_loaded_tx, lyrics_loaded_rx) = mpsc::channel();
+        let (similar_songs_loaded_tx, similar_songs_loaded_rx) = mpsc::channel();
+        let (library_populated_tx, library_populated_rx) = mpsc::channel();
+        let (track_updated_tx, track_updated_rx) = mpsc::channel();
+        let (error_tx, error_rx) = mpsc::channel();
+        let receivers = LogicReceivers {
+            cover_art_loaded_rx,
+            lyrics_loaded_rx,
+            similar_songs_loaded_rx,
+            library_populated_rx,
+            track_updated_rx,
+            error_rx,
+        };
+
         let mut state = AppState::new(audio, sort_order, playback_mode);
         // Scroll the UI to the last played track.
         if let Some((track_id, _)) = &last_playback {
@@ -398,7 +421,7 @@ impl Logic {
             session,
         };
         logic.initial_fetch(last_playback);
-        logic
+        (logic, receivers)
     }
 
     /// Processes pending events from the playback thread and logic request
@@ -1272,7 +1295,6 @@ mod tests {
     use blackbird_test_support::MockServer;
 
     use super::*;
-    use crate::test_support::LogicReceivers;
 
     /// What a quiet logic needs kept alive: the server it talks to, and the
     /// receivers of what it delivers.
@@ -1294,8 +1316,7 @@ mod tests {
     /// for the duration of the test.
     fn quiet_logic() -> (Logic, Quiet) {
         let server = MockServer::never_responding();
-        let (args, receivers) = LogicArgs::for_test(server.base_url());
-        let logic = Logic::new(args);
+        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         logic.library_generation.fetch_add(1, Ordering::SeqCst);
         // Anything the initial fetch did before it went stale is undone; it
         // can't write again once the generation has moved on.
@@ -1487,8 +1508,7 @@ mod tests {
     #[test]
     fn a_failed_lyrics_fetch_can_be_retried() {
         let server = MockServer::spawn();
-        let (args, receivers) = LogicArgs::for_test(server.base_url());
-        let logic = Logic::new(args);
+        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         let track_id = TrackId("t".into());
 
         // `getLyricsBySongId` isn't stubbed, so both fetches fail.
@@ -1562,8 +1582,7 @@ mod tests {
     ) {
         let server = MockServer::spawn();
         server.respond(endpoint, fields);
-        let (args, receivers) = LogicArgs::for_test(server.base_url());
-        let logic = Logic::new(args);
+        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         logic.write_state().open_subsonic_extensions = extensions;
         (logic, receivers.similar_songs_loaded_rx, server)
     }
@@ -1616,8 +1635,7 @@ mod tests {
     fn a_failed_similar_songs_fetch_delivers_nothing_and_reports_the_error() {
         // Nothing is stubbed, so the fetch fails.
         let server = MockServer::spawn();
-        let (args, receivers) = LogicArgs::for_test(server.base_url());
-        let logic = Logic::new(args);
+        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         logic.request_similar_songs(&TrackId("seed".into()), 5);
 
         let delivered = receivers
