@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use app::{App, FocusedPanel};
 use blackbird_core as bc;
-use blackbird_shared::config::ConfigFile as _;
 use config::Config;
 use cover_art::CoverArtCache;
 use keys::Action;
@@ -52,7 +51,8 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = Config::load();
+    let config: Config =
+        blackbird_shared::config::load().map_err(|e| anyhow::anyhow!("failed to {e}"))?;
 
     let (cover_art_loaded_tx, cover_art_loaded_rx) = std::sync::mpsc::channel::<bc::CoverArt>();
     let (lyrics_loaded_tx, lyrics_loaded_rx) = std::sync::mpsc::channel::<bc::LyricsData>();
@@ -72,7 +72,7 @@ fn main() -> anyhow::Result<()> {
         sort_order: config.last_playback.sort_order,
         playback_mode: config.last_playback.playback_mode,
         last_playback: config.last_playback.as_track_and_position(),
-        library_cache_dir: Some(blackbird_shared::paths::cache_dir().join("library")),
+        library_cache_dir: Some(blackbird_shared::paths::library_cache_dir()),
         cover_art_loaded_tx,
         lyrics_loaded_tx,
         similar_songs_loaded_tx,

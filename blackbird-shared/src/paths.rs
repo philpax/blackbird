@@ -33,6 +33,17 @@ pub fn cache_dir() -> PathBuf {
     app_strategy().cache_dir()
 }
 
+/// Returns the directory for the cached copy of the server's library, inside
+/// [`cache_dir`].
+pub fn library_cache_dir() -> PathBuf {
+    cache_dir().join("library")
+}
+
+/// Returns the directory for cached album art, inside [`cache_dir`].
+pub fn album_art_cache_dir() -> PathBuf {
+    cache_dir().join("album-art-cache")
+}
+
 /// Returns the platform-specific data directory for the application (used for logs).
 ///
 /// - Linux: `$XDG_DATA_HOME/blackbird` (typically `~/.local/share/blackbird`)

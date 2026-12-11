@@ -26,7 +26,6 @@ use crate::thread_pool::ThreadPool;
 /// issued, debouncing fetch storms while scrolling quickly.
 const TIME_BEFORE_LOAD_ATTEMPT: Duration = Duration::from_millis(100);
 const LOW_RES_CACHE_SIZE: u32 = 16;
-const CACHE_DIR_NAME: &str = "album-art-cache";
 
 /// How long a higher-resolution slot can go undemanded before being dropped.
 const RESOLUTION_STALE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -254,7 +253,7 @@ impl<T: ClientData> CoverArtCache<T> {
         max_cache_size: usize,
         cache_entry_timeout: Duration,
     ) -> Self {
-        let cache_dir = blackbird_shared::paths::cache_dir().join(CACHE_DIR_NAME);
+        let cache_dir = blackbird_shared::paths::album_art_cache_dir();
         Self::with_cache_dir(
             cover_art_loaded_rx,
             max_cache_size,

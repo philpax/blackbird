@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use blackbird_core::{self as bc, PlaybackToLogicMessage, util};
-use blackbird_shared::config::ConfigFile as _;
 use ratatui::layout::{Position, Rect};
 
 use crate::{
@@ -125,6 +124,9 @@ pub struct App {
 
     // Config auto-reload
     last_config_check: Instant,
+    /// The last error from reloading the config, kept so that a malformed
+    /// file is reported once rather than on every check.
+    last_config_reload_error: Option<String>,
 
     // Per-view state (owned by their respective modules)
     pub library: LibraryState,
@@ -167,6 +169,7 @@ impl App {
             track_updated_rx,
 
             last_config_check: Instant::now(),
+            last_config_reload_error: None,
 
             focused_panel: FocusedPanel::Library,
             volume_editing: false,
@@ -435,13 +438,27 @@ impl App {
             && self.last_config_check.elapsed() >= Duration::from_secs(1)
         {
             self.last_config_check = Instant::now();
-            let new_config = Config::load();
-            if new_config != self.config {
-                self.config = new_config;
-                self.config.save();
-                // The runtime sidebar order and inline-mode flag are synced at
-                // the top of the next tick.
-                changed = true;
+            // A malformed file (e.g. one that is mid-edit) is reported and
+            // left alone: the in-memory config stays in use, and isn't saved
+            // over the user's edits.
+            match blackbird_shared::config::load::<Config>() {
+                Ok(new_config) => {
+                    self.last_config_reload_error = None;
+                    if new_config != self.config {
+                        self.config = new_config;
+                        self.config.save();
+                        // The runtime sidebar order and inline-mode flag are
+                        // synced at the top of the next tick.
+                        changed = true;
+                    }
+                }
+                Err(e) => {
+                    let message = e.to_string();
+                    if self.last_config_reload_error.as_ref() != Some(&message) {
+                        tracing::error!("failed to {message}");
+                        self.last_config_reload_error = Some(message);
+                    }
+                }
             }
         }
 

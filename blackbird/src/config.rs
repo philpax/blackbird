@@ -102,7 +102,15 @@ fn default_settings_sidebar_width() -> u16 {
     40
 }
 
-impl blackbird_shared::config::ConfigFile for Config {}
+impl Config {
+    /// Saves the config to the shared config file. A failure is logged
+    /// rather than returned, as it must not interrupt the session.
+    pub fn save(&self) {
+        if let Err(e) = blackbird_shared::config::save(self) {
+            tracing::error!("failed to {e}");
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

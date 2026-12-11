@@ -3,31 +3,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use blackbird_shared::config::ConfigFile;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::common::{Albums, Ndjson as _, Tracks};
 
 mod common;
 mod spotify;
 
-/// Partial view of the shared blackbird config — only the fields this tool
+/// Partial view of the shared blackbird config: only the fields this tool
 /// needs. Unknown sections written by the clients are ignored on load.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     server: blackbird_shared::config::Server,
 }
-
-impl ConfigFile for Config {}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let subscriber = tracing_subscriber::FmtSubscriber::new();
     tracing::subscriber::set_global_default(subscriber).unwrap();
 
-    tracing::info!("Loading configuration from {}...", Config::path().display());
-    let config = Config::load();
+    tracing::info!(
+        "Loading configuration from {}...",
+        blackbird_shared::config::path().display()
+    );
+    let config: Config =
+        blackbird_shared::config::load().map_err(|e| anyhow::anyhow!("failed to {e}"))?;
 
     let spotify_data_path = std::env::args().nth(1).map(PathBuf::from);
     let output_dir = Path::new("spotcheck-output");

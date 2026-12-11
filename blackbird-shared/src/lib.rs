@@ -1,4 +1,5 @@
-//! Types and helpers shared between blackbird clients and supporting tools.
+//! The config file and platform directories shared by blackbird's clients
+//! and tools.
 
 pub mod config;
 pub mod paths;
