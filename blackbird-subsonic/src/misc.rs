@@ -1,5 +1,25 @@
 use crate::{Client, ClientResult};
 
+/// An item that can be starred or unstarred.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StarTarget {
+    /// A track (or other file), by ID.
+    Track(String),
+    /// An album, by ID3 album ID.
+    Album(String),
+    /// An artist, by ID3 artist ID.
+    Artist(String),
+}
+impl StarTarget {
+    fn into_parameter(self) -> (&'static str, String) {
+        match self {
+            StarTarget::Track(id) => ("id", id),
+            StarTarget::Album(id) => ("albumId", id),
+            StarTarget::Artist(id) => ("artistId", id),
+        }
+    }
+}
+
 /// Miscellaneous endpoints.
 impl Client {
     /// Ping the server and verify the connection.
@@ -22,60 +42,46 @@ impl Client {
         Self::check_for_subsonic_error_in_bytes(self.request_raw("getCoverArt", &parameters).await?)
     }
 
-    /// Star items.
-    pub async fn star(
-        &self,
-        track_ids: impl IntoIterator<Item = String>,
-        album_ids: impl IntoIterator<Item = String>,
-        artist_ids: impl IntoIterator<Item = String>,
-    ) -> ClientResult<()> {
-        let mut parameters = vec![];
-        for track_id in track_ids.into_iter() {
-            parameters.push(("id", track_id));
-        }
-        for album_id in album_ids.into_iter() {
-            parameters.push(("albumId", album_id));
-        }
-        for artist_id in artist_ids.into_iter() {
-            parameters.push(("artistId", artist_id));
-        }
-
-        self.request::<()>("star", &parameters).await
+    /// Star the given items. Starring nothing does not contact the server.
+    pub async fn star(&self, targets: impl IntoIterator<Item = StarTarget>) -> ClientResult<()> {
+        self.set_starred("star", targets).await
     }
 
-    /// Unstar items.
-    pub async fn unstar(
-        &self,
-        track_ids: impl IntoIterator<Item = String>,
-        album_ids: impl IntoIterator<Item = String>,
-        artist_ids: impl IntoIterator<Item = String>,
-    ) -> ClientResult<()> {
-        let mut parameters = vec![];
-        for track_id in track_ids.into_iter() {
-            parameters.push(("id", track_id));
-        }
-        for album_id in album_ids.into_iter() {
-            parameters.push(("albumId", album_id));
-        }
-        for artist_id in artist_ids.into_iter() {
-            parameters.push(("artistId", artist_id));
-        }
-
-        self.request::<()>("unstar", &parameters).await
+    /// Unstar the given items. Unstarring nothing does not contact the server.
+    pub async fn unstar(&self, targets: impl IntoIterator<Item = StarTarget>) -> ClientResult<()> {
+        self.set_starred("unstar", targets).await
     }
 
-    /// Scrobble a track to register local playback.
+    async fn set_starred(
+        &self,
+        endpoint: &str,
+        targets: impl IntoIterator<Item = StarTarget>,
+    ) -> ClientResult<()> {
+        let parameters: Vec<(&str, String)> = targets
+            .into_iter()
+            .map(StarTarget::into_parameter)
+            .collect();
+        if parameters.is_empty() {
+            return Ok(());
+        }
+        self.request::<()>(endpoint, &parameters).await
+    }
+
+    /// Register the local playback of a track.
     ///
-    /// This endpoint:
-    /// - Scrobbles to last.fm if user credentials are configured
-    /// - Updates play count and last played timestamp
-    /// - Updates the "Now playing" page
+    /// Depending on the server's configuration, a submission updates the
+    /// track's play count and last-played time and forwards the scrobble to
+    /// external services such as Last.fm. A "now playing" notification only
+    /// updates what the server reports as currently playing.
     ///
     /// # Arguments
     ///
-    /// * `id` - The track ID to scrobble
-    /// * `time` - Optional timestamp (in milliseconds since 1 Jan 1970) when the track was played
-    /// * `submission` - If true (default), registers a scrobble. If false, only updates "now playing"
+    /// * `id` - The ID of the track that was played.
+    /// * `time` - When the track was played, in milliseconds since the Unix
+    ///   epoch. `None` lets the server use the time of the request.
+    /// * `submission` - `Some(true)` registers a scrobble, and `Some(false)`
+    ///   only sends a "now playing" notification. `None` leaves the choice to
+    ///   the server, which defaults to a submission.
     pub async fn scrobble(
         &self,
         id: impl Into<String>,

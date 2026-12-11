@@ -2,10 +2,8 @@
 //! envelope fields (Navidrome adds `type`, `serverVersion`, `openSubsonic`).
 
 mod common;
-mod mock_server;
 
-use common::block_on;
-use mock_server::MockServer;
+use common::{block_on, mock_server::MockServer};
 
 /// `ping` must succeed even when the `subsonic-response` envelope carries
 /// extra top-level fields (Navidrome-style), because `ping` uses the unit type
@@ -23,6 +21,7 @@ fn ping_with_extra_server_fields_succeeds() {
         result.is_ok(),
         "ping failed against an envelope with extra fields: {result:?}"
     );
+    assert_eq!(server.hit_endpoints(), vec!["ping"]);
 }
 
 /// A plain ping (no extra fields) must also succeed.
@@ -33,4 +32,5 @@ fn ping_with_plain_envelope_succeeds() {
 
     let result = block_on(server.client().ping());
     assert!(result.is_ok(), "ping failed: {result:?}");
+    assert_eq!(server.hit_endpoints(), vec!["ping"]);
 }

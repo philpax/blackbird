@@ -75,7 +75,6 @@ impl MockServer {
     }
 
     /// Returns the endpoints that were hit, in order.
-    #[allow(dead_code)]
     pub fn hit_endpoints(&self) -> Vec<String> {
         self.requests
             .lock()

@@ -1,5 +1,9 @@
 #[derive(Debug)]
 /// An error that can occur when interacting with the client.
+///
+/// The [`Display`](std::fmt::Display) output is a lowercase fragment that
+/// reads correctly after "failed to", e.g. "failed to parse the server
+/// response: ...".
 pub enum ClientError {
     /// An error that occurred when making a request.
     ReqwestError(reqwest::Error),
@@ -16,19 +20,27 @@ pub enum ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientError::ReqwestError(e) => write!(f, "Reqwest error: {e}"),
-            ClientError::DeserializationError(e) => write!(f, "Deserialization error: {e}"),
+            ClientError::ReqwestError(e) => write!(f, "perform the HTTP request: {e}"),
+            ClientError::DeserializationError(e) => write!(f, "parse the server response: {e}"),
             ClientError::SubsonicError { code, message } => {
-                write!(f, "Subsonic error: {code}")?;
+                write!(f, "complete the request: the server returned error {code}")?;
                 if let Some(message) = message {
-                    write!(f, ": {message}")?;
+                    write!(f, " ({message})")?;
                 }
                 Ok(())
             }
         }
     }
 }
-impl std::error::Error for ClientError {}
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ClientError::ReqwestError(e) => Some(e),
+            ClientError::DeserializationError(e) => Some(e),
+            ClientError::SubsonicError { .. } => None,
+        }
+    }
+}
 impl From<reqwest::Error> for ClientError {
     fn from(e: reqwest::Error) -> Self {
         ClientError::ReqwestError(e)

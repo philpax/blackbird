@@ -4,23 +4,23 @@ use crate::{Child, Client, ClientResult};
 
 /// Similar-songs functionality.
 impl Client {
-    /// Get a list of songs similar to the given song.
+    /// Get a random selection of songs by the given artist and similar
+    /// artists, organised by ID3 tags (`getSimilarSongs2`, Subsonic 1.11).
     ///
-    /// This is an OpenSubsonic extension endpoint backed by the `getSimilarSongs2`
-    /// call. The server decides how similarity is computed (metadata-based, or
-    /// AudioMuse-AI-style analysis when that plugin is installed).
+    /// The server decides how similarity is computed, typically from external
+    /// metadata services or a similarity plugin.
     ///
     /// # Arguments
     ///
-    /// * `id` - The song ID to find similar songs for
+    /// * `id` - The ID3 artist ID to find similar songs for. Some servers
+    ///   also accept song and album IDs.
     /// * `count` - The maximum number of songs to return. `None` applies the
-    ///   server default; `Some(0)` is sent verbatim and most servers interpret
-    ///   0 as "no limit" (the settings UI clamps this to a minimum of 1).
+    ///   server default (50 per the specification). `Some(0)` is sent
+    ///   verbatim, and servers differ in how they interpret it.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails or the response is not valid.
-    #[cfg(feature = "opensubsonic")]
     pub async fn get_similar_songs2(
         &self,
         id: impl Into<String>,
@@ -59,7 +59,7 @@ impl Client {
     ///
     /// # Arguments
     ///
-    /// * `id` - The song ID to find similar songs for
+    /// * `id` - The song ID to find similar songs for.
     /// * `count` - The maximum number of tracks to return. `None` applies the
     ///   server default.
     ///

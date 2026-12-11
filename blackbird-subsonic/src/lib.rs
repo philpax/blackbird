@@ -1,4 +1,9 @@
-//! A barebones client for the Subsonic API.
+//! A client for the Subsonic API.
+//!
+//! The `opensubsonic` feature (enabled by default) adds the endpoints that are
+//! specific to [OpenSubsonic](https://opensubsonic.netlify.app/) servers:
+//! structured lyrics, extension discovery, sonic similarity, and `search3`
+//! (which OpenSubsonic requires to return everything for an empty query).
 #![deny(missing_docs)]
 
 mod client;
@@ -13,11 +18,15 @@ pub use artist::*;
 mod song;
 pub use song::*;
 
-mod search;
-#[allow(unused_imports)]
-pub use search::*;
-
 mod misc;
+pub use misc::*;
+
+mod similar;
+
+#[cfg(feature = "opensubsonic")]
+mod search;
+#[cfg(feature = "opensubsonic")]
+pub use search::*;
 
 #[cfg(feature = "opensubsonic")]
 mod lyrics;
@@ -28,11 +37,5 @@ pub use lyrics::*;
 mod extensions;
 #[cfg(feature = "opensubsonic")]
 pub use extensions::*;
-
-#[cfg(feature = "opensubsonic")]
-mod similar;
-#[cfg(feature = "opensubsonic")]
-#[allow(unused_imports)]
-pub use similar::*;
 
 mod request;

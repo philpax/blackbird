@@ -135,7 +135,13 @@ impl Client {
         )
     }
 
-    /// Stream (?) a transcoded file from the server.
+    /// Download a media file for playback, optionally transcoded.
+    ///
+    /// Unlike [`Self::download`], the server may transcode the file: `format`
+    /// requests a target format (e.g. `mp3`, or `raw` for no transcoding), and
+    /// `max_bitrate_kbps` caps the bitrate, with `0` meaning no limit. `None`
+    /// leaves either choice to the server. The whole response is read into
+    /// memory before it is returned.
     pub async fn stream(
         &self,
         id: impl Into<String>,

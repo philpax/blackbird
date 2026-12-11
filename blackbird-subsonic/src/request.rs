@@ -1,5 +1,5 @@
 use rand::seq::IndexedRandom as _;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{Client, ClientError, ClientResult};
 
@@ -49,7 +49,9 @@ impl Client {
     /// # Errors
     ///
     /// Returns an error if the response contains a Subsonic error.
-    pub fn check_for_subsonic_error_in_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, ClientError> {
+    pub(crate) fn check_for_subsonic_error_in_bytes(
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, ClientError> {
         match Self::parse_response::<()>(&bytes) {
             Err(err @ ClientError::SubsonicError { .. }) => Err(err),
             _ => Ok(bytes),
@@ -100,17 +102,16 @@ impl Client {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Response<T> {
-    pub subsonic_response: SubsonicResponse<T>,
+    subsonic_response: SubsonicResponse<T>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SubsonicResponse<T> {
+struct SubsonicResponse<T> {
     status: ResponseStatus,
-    version: String,
     error: Option<ResponseError>,
 
     // Response body
@@ -118,7 +119,7 @@ pub struct SubsonicResponse<T> {
     body: T,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 /// The status of a response.
 enum ResponseStatus {
@@ -128,7 +129,7 @@ enum ResponseStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 /// An error that occurred when making a request.
 struct ResponseError {
     /// The error code.

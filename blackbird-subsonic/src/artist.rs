@@ -12,8 +12,10 @@ pub struct ArtistID3 {
     pub cover_art: Option<String>,
     /// The artist image url.
     pub artist_image_url: Option<String>,
-    /// The album count of the artist.
-    pub album_count: u32,
+    /// The album count of the artist. Optional in the OpenSubsonic
+    /// specification, so servers may omit it.
+    #[serde(default)]
+    pub album_count: Option<u32>,
     /// The date the artist was starred. [ISO 8601]
     pub starred: Option<String>,
     /// The artist MusicBrainzID.
