@@ -109,7 +109,8 @@ impl Controls {
                     })
                 }
                 PlaybackToLogicMessage::TrackEnded
-                | PlaybackToLogicMessage::FailedToPlayTrack(..) => {
+                | PlaybackToLogicMessage::FailedToPlayTrack(..)
+                | PlaybackToLogicMessage::PlaybackUnavailable(..) => {
                     // PlaybackStateChanged will take care of this
                     Ok(())
                 }

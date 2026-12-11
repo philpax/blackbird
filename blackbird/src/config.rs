@@ -1,3 +1,6 @@
+use std::path::Path;
+
+use blackbird_core as bc;
 use serde::{Deserialize, Serialize};
 
 /// Config is read from `config.toml`.
@@ -103,11 +106,32 @@ fn default_settings_sidebar_width() -> u16 {
 }
 
 impl Config {
-    /// Saves the config to the shared config file. A failure is logged
-    /// rather than returned, as it must not interrupt the session.
-    pub fn save(&self) {
-        if let Err(e) = blackbird_shared::config::save(self) {
+    /// Saves the config to `path`. A failure is logged rather than returned,
+    /// as it must not interrupt the session.
+    pub fn save_to(&self, path: &Path) {
+        if let Err(e) = blackbird_shared::config::save_to(path, self) {
             tracing::error!("failed to {e}");
+        }
+    }
+
+    /// The settings for connecting to the configured server.
+    pub fn server_settings(&self) -> bc::ServerSettings {
+        bc::ServerSettings {
+            base_url: self.server.base_url.clone(),
+            username: self.server.username.clone(),
+            password: self.server.password.clone(),
+            transcode: self.server.transcode,
+        }
+    }
+
+    /// The configured audio settings.
+    pub fn audio_settings(&self) -> bc::AudioSettings {
+        bc::AudioSettings {
+            volume: self.general.volume,
+            replaygain: bc::ReplayGainSettings {
+                enabled: self.playback.apply_replaygain,
+                preamp_db: self.playback.replaygain_preamp_db,
+            },
         }
     }
 }

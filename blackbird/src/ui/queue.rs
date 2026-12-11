@@ -39,19 +39,11 @@ impl QueueState {
 /// Number of tracks to show before and after the current track in the queue window.
 pub(crate) const QUEUE_RADIUS: usize = 50;
 
-/// Resolve a visible index in the current queue window to its track id.
-///
-/// The window is `[before... | current | after...]` as returned by
-/// [`bc::Logic::get_queue_window`]. Returns `None` if `index` is out of range
-/// or the queue is empty.
+/// Resolve a visible index in the current queue window (see
+/// [`bc::Logic::queue_window`]) to its track id. Returns `None` if `index` is
+/// out of range or the queue is empty.
 pub fn queue_window_track_at(logic: &bc::Logic, index: usize) -> Option<TrackId> {
-    let (before, current, after) = logic.get_queue_window(QUEUE_RADIUS);
-    let total = before.len() + usize::from(current.is_some()) + after.len();
-    if index >= total {
-        return None;
-    }
-    let all: Vec<TrackId> = before.into_iter().chain(current).chain(after).collect();
-    all.into_iter().nth(index)
+    logic.queue_window(QUEUE_RADIUS).get(index).cloned()
 }
 
 /// Navigate within the existing queue to the track at `index`, preserving the
@@ -79,32 +71,22 @@ pub fn draw(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let (before, current, after) = logic.get_queue_window(QUEUE_RADIUS);
+    let window = logic.queue_window(QUEUE_RADIUS);
 
-    if current.is_none() {
+    let Some(current_list_index) = window.current_index() else {
         let msg = ratatui::widgets::Paragraph::new("No tracks in the queue.")
             .style(Style::default().fg(style.library.track_duration().to_color()));
         frame.render_widget(msg, inner);
         return;
-    }
+    };
 
     let state = logic.get_state();
     let st = state.read().unwrap();
 
-    // Build list: [before... | current | after...]
-    let total_items = before.len() + 1 + after.len();
-    let current_list_index = before.len();
     let selected_index = queue_state.selected_index;
+    let mut items: Vec<ListItem> = Vec::with_capacity(window.len());
 
-    let all_tracks: Vec<&TrackId> = before
-        .iter()
-        .chain(current.iter())
-        .chain(after.iter())
-        .collect();
-
-    let mut items: Vec<ListItem> = Vec::with_capacity(total_items);
-
-    for (idx, track_id) in all_tracks.iter().enumerate() {
+    for (idx, track_id) in window.tracks().iter().enumerate() {
         let is_current = idx == current_list_index;
         let is_selected = selected_index == Some(idx);
 
@@ -196,13 +178,10 @@ pub fn handle_mouse_click(
         return;
     }
 
-    let (before, current, after) = logic.get_queue_window(QUEUE_RADIUS);
-    if current.is_none() {
+    let window = logic.queue_window(QUEUE_RADIUS);
+    let Some(current_list_index) = window.current_index() else {
         return;
-    }
-    let total_items = before.len() + 1 + after.len();
-
-    let current_list_index = before.len();
+    };
     let visible_height = inner_height as usize;
     let focus_line = queue_state.selected_index.unwrap_or(current_list_index);
     let scroll_offset = focus_line.saturating_sub(visible_height / 2);
@@ -210,25 +189,19 @@ pub fn handle_mouse_click(
     let row_in_list = (y - inner_y) as usize;
     let clicked_index = scroll_offset + row_in_list;
 
-    if clicked_index < total_items {
+    if clicked_index < window.len() {
         play_queue_index(logic, clicked_index);
         queue_state.selected_index = None;
     }
 }
 
 fn move_selection(queue_state: &mut QueueState, logic: &bc::Logic, delta: i32) {
-    let (before, current, after) = logic.get_queue_window(QUEUE_RADIUS);
-    if current.is_none() {
+    let window = logic.queue_window(QUEUE_RADIUS);
+    let Some(current_list_index) = window.current_index() else {
         return;
-    }
-    let total_items = before.len() + 1 + after.len();
-    if total_items == 0 {
-        return;
-    }
-
-    let current_list_index = before.len();
+    };
     let current_sel = queue_state.selected_index.unwrap_or(current_list_index);
-    let new_index = (current_sel as i32 + delta).clamp(0, total_items as i32 - 1) as usize;
+    let new_index = (current_sel as i32 + delta).clamp(0, window.len() as i32 - 1) as usize;
     queue_state.selected_index = Some(new_index);
 }
 

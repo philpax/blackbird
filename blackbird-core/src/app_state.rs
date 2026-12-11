@@ -3,9 +3,10 @@ use std::time::Duration;
 use blackbird_state::{AlbumId, CoverArtId, TrackId};
 use serde::{Deserialize, Serialize};
 
-use crate::bs::OpenSubsonicExtension;
-
-use crate::{Library, PlaybackState, TrackDisplayDetails, queue::QueueState};
+use crate::{
+    Library, PlaybackState, TrackDisplayDetails, audio::AudioSettings, bs::OpenSubsonicExtension,
+    queue::QueueState,
+};
 
 /// The sort order for displaying albums in the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -89,6 +90,15 @@ impl PlaybackMode {
         )
     }
 
+    /// Returns whether the queue for this mode depends on which tracks and
+    /// albums are starred, so that it must be rebuilt when that changes.
+    pub fn depends_on_starred(&self) -> bool {
+        matches!(
+            self,
+            PlaybackMode::LikedShuffle | PlaybackMode::LikedGroupShuffle
+        )
+    }
+
     /// Returns whether the queue has a meaningful group structure that
     /// supports skipping between groups (albums). This includes sequential
     /// mode (which follows the library's album ordering) and all group modes.
@@ -133,13 +143,9 @@ pub struct AppState {
     pub playback_mode: PlaybackMode,
     pub sort_order: SortOrder,
     pub queue: QueueState,
-    pub volume: f32,
-    /// Whether to apply ReplayGain adjustments to tracks loaded for playback.
-    pub apply_replaygain: bool,
-    /// Preamp added on top of the ReplayGain-computed gain, in dB.
-    pub replaygain_preamp_db: f32,
+    pub audio: AudioSettings,
 
-    pub scrobble_state: ScrobbleState,
+    pub(crate) scrobble_state: ScrobbleState,
 
     pub error: Option<AppStateError>,
 
@@ -155,29 +161,49 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
+        Self::new(
+            AudioSettings::default(),
+            SortOrder::default(),
+            PlaybackMode::default(),
+        )
+    }
+}
+
+impl AppState {
+    /// The state before anything has been loaded from a server, with the
+    /// given settings. Used both at startup and when the server changes, so
+    /// that nothing from the previous server survives a switch.
+    pub(crate) fn new(
+        audio: AudioSettings,
+        sort_order: SortOrder,
+        playback_mode: PlaybackMode,
+    ) -> Self {
         Self {
             library: Library::default(),
             current_track_and_position: None,
             started_loading_track: None,
             last_requested_track_for_ui_scroll: None,
             playback_state: PlaybackState::Stopped,
-            playback_mode: PlaybackMode::default(),
-            sort_order: SortOrder::default(),
+            playback_mode,
+            sort_order,
             queue: QueueState::new(),
-            volume: 0.0,
-            apply_replaygain: false,
-            replaygain_preamp_db: 0.0,
+            audio,
             scrobble_state: ScrobbleState::default(),
             error: None,
             open_subsonic_extensions: Vec::new(),
             server_unreachable: None,
         }
     }
+
+    /// The same settings, with everything loaded from the server dropped.
+    pub(crate) fn for_new_server(&self) -> Self {
+        Self::new(self.audio, self.sort_order, self.playback_mode)
+    }
 }
 
 /// Tracks scrobbling state for the currently playing track.
 #[derive(Debug, Default, Clone)]
-pub struct ScrobbleState {
+pub(crate) struct ScrobbleState {
     /// The track we're tracking scrobble state for
     pub track_id: Option<TrackId>,
     /// Whether we've already scrobbled this track in the current listening session
@@ -186,6 +212,16 @@ pub struct ScrobbleState {
     pub accumulated_listening_time: Duration,
     /// The last position we observed (to detect seeks backward)
     pub last_position: Duration,
+}
+
+impl ScrobbleState {
+    /// The start of a new listening session of `track_id`.
+    pub fn for_track(track_id: TrackId) -> Self {
+        Self {
+            track_id: Some(track_id),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +273,11 @@ pub enum AppStateError {
     OpenSubsonicExtensionsFetchFailed {
         error: String,
     },
+    /// Audio can't be played on this machine, either because no audio
+    /// device could be opened or because audio support wasn't compiled in.
+    AudioUnavailable {
+        error: String,
+    },
 }
 impl AppStateError {
     /// Whether this error is a similar-songs or OpenSubsonic-extensions fetch
@@ -267,6 +308,7 @@ impl AppStateError {
             AppStateError::OpenSubsonicExtensionsFetchFailed { .. } => {
                 "Failed to fetch OpenSubsonic extensions"
             }
+            AppStateError::AudioUnavailable { .. } => "Failed to play audio",
         }
     }
 
@@ -322,6 +364,9 @@ impl AppStateError {
             }
             AppStateError::OpenSubsonicExtensionsFetchFailed { error } => {
                 format!("Failed to fetch OpenSubsonic extensions: {error}")
+            }
+            AppStateError::AudioUnavailable { error } => {
+                format!("Audio playback is unavailable: {error}")
             }
         }
     }

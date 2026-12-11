@@ -11,10 +11,9 @@ pub struct TokioThread {
     shutdown_requested: Arc<AtomicBool>,
     _tokio_thread_handle: std::thread::JoinHandle<()>,
 }
-#[derive(Clone)]
-pub struct TokioHandle(tokio::sync::mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>);
+struct TokioHandle(tokio::sync::mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>);
 impl TokioHandle {
-    fn spawn(&self, task: impl Future<Output = ()> + Send + Sync + 'static) {
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.0.blocking_send(Box::pin(task)).unwrap();
     }
 }
@@ -60,12 +59,7 @@ impl TokioThread {
         }
     }
 
-    #[allow(unused)]
-    pub fn handle(&self) -> TokioHandle {
-        self.tokio.clone()
-    }
-
-    pub fn spawn(&self, task: impl Future<Output = ()> + Send + Sync + 'static) {
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.tokio.spawn(task);
     }
 

@@ -474,8 +474,8 @@ mod tests {
     fn queue_with(app: &mut App, tracks: &[&str], index: usize) {
         let state = app.logic.get_state();
         let mut st = state.write().unwrap();
-        st.queue.ordered_tracks = tracks.iter().map(|t| TrackId((*t).into())).collect();
-        st.queue.current_index = index;
+        st.queue
+            .set_order(tracks.iter().map(|t| TrackId((*t).into())).collect(), index);
     }
 
     #[test]
@@ -486,11 +486,8 @@ mod tests {
         click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_NEXT);
         let state = app.logic.get_state();
         let st = state.read().unwrap();
-        assert_eq!(st.queue.current_index, 1);
-        assert_eq!(
-            st.queue.current_target.as_ref(),
-            Some(&TrackId("t2".into()))
-        );
+        assert_eq!(st.queue.current_index(), 1);
+        assert_eq!(st.queue.current_target(), Some(&TrackId("t2".into())));
     }
 
     #[test]
@@ -501,11 +498,8 @@ mod tests {
         click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_PREV);
         let state = app.logic.get_state();
         let st = state.read().unwrap();
-        assert_eq!(st.queue.current_index, 0);
-        assert_eq!(
-            st.queue.current_target.as_ref(),
-            Some(&TrackId("t1".into()))
-        );
+        assert_eq!(st.queue.current_index(), 0);
+        assert_eq!(st.queue.current_target(), Some(&TrackId("t1".into())));
     }
 
     #[test]

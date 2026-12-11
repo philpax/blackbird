@@ -24,16 +24,17 @@ use std::{
 use blackbird_state::{FetchAllOutput, RawLibrary, TrackId};
 
 use crate::{
-    AppState, AppStateError, Library, bs,
+    AppState, AppStateError, Library,
+    audio::AudioSettings,
+    bs, deliver,
     library_cache::{self, LibraryCache},
-    playback_thread::{PlaybackThread, PlaybackThreadSendHandle, PlaybackToLogicMessage},
-    queue,
+    playback_thread::{PlaybackThread, PlaybackThreadSendHandle, PlaybackToLogicTx, TrackLoadMode},
+    queue::{self, LoadIntent, RequestId, TrackLoader},
 };
 
-/// Creates a playback thread from the initial volume, whether to apply
-/// ReplayGain, the ReplayGain preamp, and the channel for playback events.
-pub(crate) type NewPlaybackThread =
-    fn(f32, bool, f32, tokio::sync::broadcast::Sender<PlaybackToLogicMessage>) -> PlaybackThread;
+/// Creates a playback thread from the initial audio settings and the channel
+/// for playback events.
+pub(crate) type NewPlaybackThread = fn(AudioSettings, PlaybackToLogicTx) -> PlaybackThread;
 
 /// The generation of the server settings that a task belongs to.
 #[derive(Clone)]
@@ -68,7 +69,7 @@ pub(crate) struct InitialFetch {
     pub generation: Generation,
     pub transcode: bool,
     pub library_populated_tx: std::sync::mpsc::Sender<()>,
-    pub playback_event_tx: tokio::sync::broadcast::Sender<PlaybackToLogicMessage>,
+    pub playback_event_tx: PlaybackToLogicTx,
     pub new_playback_thread: NewPlaybackThread,
     /// Where the playback thread is deposited for `Logic::update` to pick up.
     pub playback_thread_slot: Arc<Mutex<Option<PlaybackThread>>>,
@@ -82,7 +83,7 @@ pub(crate) struct InitialFetch {
 struct ClaimedRestore {
     track_id: TrackId,
     position: Duration,
-    request_id: u64,
+    request_id: RequestId,
 }
 
 impl InitialFetch {
@@ -104,18 +105,21 @@ impl InitialFetch {
         let Some(playback_tx) = self.start_playback_thread() else {
             return;
         };
-        if let Some(restore) = restore {
-            tokio::spawn(restore_last_track(
-                self.client.clone(),
-                self.state.clone(),
-                self.generation.clone(),
-                playback_tx,
-                restore,
-                self.transcode,
-            ));
-        }
+        let loader = TrackLoader {
+            client: self.client.clone(),
+            transcode: self.transcode,
+            state: self.state.clone(),
+            playback_tx,
+            generation: self.generation.clone(),
+        };
+        let restore = async {
+            if let Some(restore) = restore {
+                restore_last_track(loader, restore).await;
+            }
+        };
 
-        let ((), result) = tokio::join!(
+        let ((), (), result) = tokio::join!(
+            restore,
             self.fetch_extensions(),
             self.refresh_library(cached_encoded)
         );
@@ -125,14 +129,16 @@ impl InitialFetch {
     }
 
     fn claim_restore(&self, track_id: TrackId, position: Duration) -> ClaimedRestore {
-        let mut st = self.state.write().unwrap();
-        st.queue.current_target = Some(track_id.clone());
-        st.queue.request_counter = st.queue.request_counter.wrapping_add(1);
-        st.queue.current_target_request_id = Some(st.queue.request_counter);
+        let request_id = self
+            .state
+            .write()
+            .unwrap()
+            .queue
+            .claim_target(track_id.clone());
         ClaimedRestore {
             track_id,
             position,
-            request_id: st.queue.request_counter,
+            request_id,
         }
     }
 
@@ -238,7 +244,7 @@ impl InitialFetch {
                 .map(|t| t.track_id.clone());
             // A track that is being restored hasn't started playing yet, but
             // its details (fetched by the restore) should be kept too.
-            let anchor = st.queue.current_target.clone().or(playing);
+            let anchor = st.queue.current_target().cloned().or(playing);
             library.carry_over_from(&st.library, st.sort_order, anchor.as_ref());
             let previous = std::mem::replace(&mut st.library, library);
 
@@ -249,23 +255,15 @@ impl InitialFetch {
         drop(previous);
 
         self.library_replaced.store(true, Ordering::SeqCst);
-        let _ = self.library_populated_tx.send(());
+        deliver(&self.library_populated_tx, (), "a library update");
         true
     }
 
     /// Starts the playback thread (opening the audio device) and deposits it
     /// for the main thread to pick up. Returns `None` if this run is stale.
     fn start_playback_thread(&self) -> Option<PlaybackThreadSendHandle> {
-        let (volume, apply_replaygain, replaygain_preamp_db) = {
-            let st = self.state.read().unwrap();
-            (st.volume, st.apply_replaygain, st.replaygain_preamp_db)
-        };
-        let pt = (self.new_playback_thread)(
-            volume,
-            apply_replaygain,
-            replaygain_preamp_db,
-            self.playback_event_tx.clone(),
-        );
+        let audio = self.state.read().unwrap().audio;
+        let pt = (self.new_playback_thread)(audio, self.playback_event_tx.clone());
         let playback_tx = pt.send_handle();
 
         // Checked while holding the slot, which a reload empties after bumping
@@ -290,10 +288,7 @@ impl InitialFetch {
             // requests, and cancel any made before the connection failed.
             st.server_unreachable = Some(error.to_string());
             if st.started_loading_track.take().is_some()
-                && let (Some(track_id), Some(request_id)) = (
-                    st.queue.current_target.clone(),
-                    st.queue.current_target_request_id,
-                )
+                && let Some((track_id, request_id)) = st.queue.claimed_target()
             {
                 queue::release_target(&mut st, &track_id, request_id);
             }
@@ -318,7 +313,7 @@ impl InitialFetch {
             // Nothing else sets `changed` during loading (no playback, no
             // library events), so without this signal the error wouldn't
             // appear until the user interacted.
-            let _ = self.library_populated_tx.send(());
+            deliver(&self.library_populated_tx, (), "a library update");
         }
     }
 }
@@ -362,37 +357,26 @@ fn log_orphans(fetched: &FetchAllOutput, source: &str) {
 /// fetched directly so that the now-playing display and ReplayGain work before
 /// the library has loaded; this also confirms that the track still exists on
 /// the server.
-async fn restore_last_track(
-    client: Arc<bs::Client>,
-    state: Arc<RwLock<AppState>>,
-    generation: Generation,
-    playback_tx: PlaybackThreadSendHandle,
-    restore: ClaimedRestore,
-    transcode: bool,
-) {
+async fn restore_last_track(loader: TrackLoader, restore: ClaimedRestore) {
     let ClaimedRestore {
         track_id,
         position,
         request_id,
     } = restore;
 
-    let song = client.get_song(track_id.0.as_str()).await;
+    let song = loader.client.get_song(track_id.0.as_str()).await;
     {
-        let mut st = state.write().unwrap();
-        if !generation.is_current() {
+        let mut st = loader.state.write().unwrap();
+        if !loader.generation.is_current() {
             return;
         }
         match song {
             Ok(child) => {
                 st.library.track_map.insert(track_id.clone(), child.into());
-                // Registered so that the audio prefetch doesn't request the
-                // track again while it downloads.
-                st.queue
-                    .pending_audio_requests
-                    .insert(track_id.clone(), request_id);
+                st.queue.begin_load(track_id.clone(), request_id);
             }
             Err(e) => {
-                tracing::warn!("Not restoring last track {}: {e}", track_id);
+                tracing::warn!("Not restoring last track {track_id}: {e}");
                 queue::release_target(&mut st, &track_id, request_id);
                 return;
             }
@@ -400,28 +384,16 @@ async fn restore_last_track(
     }
 
     tracing::info!(
-        "Restoring last track {} at {:.1}s",
-        track_id,
+        "Restoring last track {track_id} at {:.1}s",
         position.as_secs_f64()
     );
-    let response = client
-        .stream(
-            track_id.0.as_str(),
-            transcode.then(|| "mp3".to_string()),
-            None,
+    loader
+        .load(
+            track_id,
+            request_id,
+            LoadIntent::Playback(TrackLoadMode::Paused(position)),
         )
         .await;
-    if !generation.is_current() {
-        return;
-    }
-    queue::handle_load_response(
-        response,
-        state,
-        playback_tx,
-        track_id,
-        request_id,
-        queue::TrackLoadBehavior::Paused(position),
-    );
 }
 
 /// Runs CPU- or disk-bound work off the async worker threads.
@@ -652,23 +624,14 @@ mod tests {
         let state = h.state.clone();
         let run = h.run;
         // `getSong` isn't stubbed, so the restore finds the track missing.
-        block_on(async {
-            run.run(Some((TrackId("gone".into()), Duration::from_secs(5))))
-                .await;
-            // The restore runs as its own task; give it a chance to finish.
-            for _ in 0..100 {
-                if state.read().unwrap().queue.current_target.is_none() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        });
+        // The run finishes only once the restore has.
+        block_on(run.run(Some((TrackId("gone".into()), Duration::from_secs(5)))));
 
         let st = state.read().unwrap();
-        assert_eq!(st.queue.current_target, None);
+        assert_eq!(st.queue.current_target(), None);
         let queue: Vec<&str> = st
             .queue
-            .ordered_tracks
+            .ordered_tracks()
             .iter()
             .map(|id| id.0.as_str())
             .collect();
@@ -705,7 +668,7 @@ mod tests {
         assert!(st.library.track_map.contains_key(&TrackId("t2".into())));
         // ...and the queue is still anchored on it.
         assert_eq!(
-            st.queue.ordered_tracks.get(st.queue.current_index),
+            st.queue.ordered_tracks().get(st.queue.current_index()),
             Some(&TrackId("t2".into()))
         );
     }
@@ -755,15 +718,14 @@ mod tests {
             // connection failed.
             let mut st = h.state.write().unwrap();
             st.started_loading_track = Some(std::time::Instant::now());
-            st.queue.current_target = Some(TrackId("t1".into()));
-            st.queue.current_target_request_id = Some(99);
+            st.queue.claim_target(TrackId("t1".into()));
         }
         block_on(h.run.run(None));
 
         let st = h.state.read().unwrap();
         assert!(st.server_unreachable.is_some());
         assert!(st.started_loading_track.is_none());
-        assert!(st.queue.current_target.is_none());
+        assert!(st.queue.current_target().is_none());
         assert!(matches!(
             st.error,
             Some(AppStateError::LibraryRefreshFailed { .. })

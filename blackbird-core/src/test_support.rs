@@ -6,7 +6,10 @@ use std::sync::mpsc::{Receiver, channel};
 
 pub use blackbird_state::test_support::*;
 
-use crate::{CoverArt, LogicArgs, LyricsData, PlaybackMode, SimilarSongsData, SortOrder};
+use crate::{
+    AudioSettings, CoverArt, LogicArgs, LyricsData, PlaybackMode, ServerSettings, SimilarSongsData,
+    SortOrder,
+};
 
 /// The receiving ends of the channels a [`Logic`](crate::Logic) built from
 /// [`LogicArgs::for_test`] delivers to.
@@ -31,13 +34,13 @@ impl LogicArgs {
         let (library_populated_tx, library_populated_rx) = channel();
         let (track_updated_tx, track_updated_rx) = channel();
         let args = LogicArgs {
-            base_url: base_url.to_string(),
-            username: "user".to_string(),
-            password: "password".to_string(),
-            transcode: false,
-            volume: 0.0,
-            apply_replaygain: false,
-            replaygain_preamp_db: 0.0,
+            server: ServerSettings {
+                base_url: base_url.to_string(),
+                username: "user".to_string(),
+                password: "password".to_string(),
+                transcode: false,
+            },
+            audio: AudioSettings::default(),
             sort_order: SortOrder::default(),
             playback_mode: PlaybackMode::default(),
             last_playback: None,

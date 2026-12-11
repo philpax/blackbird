@@ -444,8 +444,7 @@ impl QueueSidebarState {
 
     /// Handle a key; plays the selected track on `Select`.
     pub fn handle_key(&mut self, logic: &bc::Logic, action: Action) {
-        let (before, current, after) = logic.get_queue_window(crate::ui::queue::QUEUE_RADIUS);
-        let total_items = before.len() + usize::from(current.is_some()) + after.len();
+        let total_items = logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
         // Nothing to navigate if the queue is empty.
         if total_items == 0 {
             match action {
@@ -750,18 +749,17 @@ pub fn draw_queue_sidebar(frame: &mut Frame, app: &mut App, area: Rect, focused:
     let queue = &mut app.queue_sidebar;
 
     // Fetch the queue window.
-    let (before, current, after) = app.logic.get_queue_window(crate::ui::queue::QUEUE_RADIUS);
+    let window = app.logic.queue_window(crate::ui::queue::QUEUE_RADIUS);
 
-    if current.is_none() {
+    let Some(current_list_index) = window.current_index() else {
         let msg = Paragraph::new("No tracks in the queue.")
             .style(Style::default().fg(style.library.track_duration().to_color()));
         frame.render_widget(msg, inner);
         return;
-    }
+    };
 
     // Render-time viewport maintenance.
-    let current_list_index = before.len();
-    let total_items = before.len() + 1 + after.len();
+    let total_items = window.len();
     queue.viewport.visible_height = inner.height as usize;
     queue.viewport.clamp(total_items);
 
@@ -783,13 +781,8 @@ pub fn draw_queue_sidebar(frame: &mut Frame, app: &mut App, area: Rect, focused:
     let state_arc = app.logic.get_state();
     let app_state = state_arc.read().unwrap();
 
-    let all_tracks: Vec<&TrackId> = before
-        .iter()
-        .chain(current.iter())
-        .chain(after.iter())
-        .collect();
-
-    let items: Vec<ListItem> = all_tracks
+    let items: Vec<ListItem> = window
+        .tracks()
         .iter()
         .enumerate()
         .map(|(i, track_id)| {
@@ -937,9 +930,7 @@ pub fn handle_scroll(app: &mut App, direction: i32, steps: usize) {
         }
         SidebarComponentId::SimilarSongs => app.similar_songs.handle_scroll(direction, steps),
         SidebarComponentId::Queue => {
-            let (before, current, after) =
-                app.logic.get_queue_window(crate::ui::queue::QUEUE_RADIUS);
-            let total_items = before.len() + usize::from(current.is_some()) + after.len();
+            let total_items = app.logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
             app.queue_sidebar
                 .handle_scroll(direction, steps, total_items);
         }
@@ -965,9 +956,7 @@ pub fn handle_mouse_drag(app: &mut App, sidebar_area: Rect, x: u16, y: u16) {
                     app.similar_songs.handle_mouse_drag(rect, x, y);
                 }
                 SidebarComponentId::Queue => {
-                    let (before, current, after) =
-                        app.logic.get_queue_window(crate::ui::queue::QUEUE_RADIUS);
-                    let total_items = before.len() + usize::from(current.is_some()) + after.len();
+                    let total_items = app.logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
                     app.queue_sidebar.handle_mouse_drag(rect, x, y, total_items);
                 }
                 _ => {}
@@ -999,9 +988,7 @@ pub fn handle_boundary_drag(app: &mut App, sidebar_area: Rect, boundary: usize, 
             app.similar_songs.handle_mouse_drag(rect, x, y);
         }
         SidebarComponentId::Queue => {
-            let (before, current, after) =
-                app.logic.get_queue_window(crate::ui::queue::QUEUE_RADIUS);
-            let total_items = before.len() + usize::from(current.is_some()) + after.len();
+            let total_items = app.logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
             app.queue_sidebar.handle_mouse_drag(rect, x, y, total_items);
         }
         _ => {}
@@ -1094,9 +1081,7 @@ pub fn handle_mouse_click(app: &mut App, sidebar_area: Rect, x: u16, y: u16) {
             app.similar_songs.handle_mouse_click(rect, x, y);
         }
         SidebarComponentId::Queue => {
-            let (before, current, after) =
-                app.logic.get_queue_window(crate::ui::queue::QUEUE_RADIUS);
-            let total_items = before.len() + usize::from(current.is_some()) + after.len();
+            let total_items = app.logic.queue_window(crate::ui::queue::QUEUE_RADIUS).len();
             app.queue_sidebar
                 .handle_mouse_click(rect, x, y, total_items);
         }

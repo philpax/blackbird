@@ -186,7 +186,9 @@ impl Library {
     }
 
     /// Replaces the library with a freshly fetched one; see
-    /// [`Self::carry_over_from`].
+    /// [`Self::carry_over_from`]. Production code builds the new library
+    /// outside the state lock instead (see `InitialFetch::apply`).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn replace(
         &mut self,
         fetched: FetchAllOutput,

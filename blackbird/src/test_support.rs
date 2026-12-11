@@ -15,9 +15,9 @@ pub(crate) struct TestApp {
     /// the logic's requests (starting with its initial fetch) stay in flight
     /// rather than failing and reporting errors partway through a test.
     _server: MockServer,
-    /// The cover art cache's disk directory, so that tests don't touch the
-    /// user's real cache.
-    _cover_art_dir: TestDir,
+    /// Holds the cover art cache and the config file, so that tests don't
+    /// touch the user's real cache or config.
+    _dir: TestDir,
 }
 
 impl Deref for TestApp {
@@ -39,7 +39,7 @@ impl DerefMut for TestApp {
 /// The library is marked loaded, so that the loading screen isn't drawn.
 pub(crate) fn test_app() -> TestApp {
     let server = MockServer::never_responding();
-    let cover_art_dir = TestDir::new();
+    let dir = TestDir::new();
 
     let (args, receivers) = bc::LogicArgs::for_test(server.base_url());
     let LogicReceivers {
@@ -53,9 +53,10 @@ pub(crate) fn test_app() -> TestApp {
     let playback_to_logic_rx = logic.subscribe_to_playback_events();
     let mut app = App::new(
         Config::default(),
+        dir.join("config.toml"),
         logic,
         playback_to_logic_rx,
-        CoverArtCache::new(cover_art_loaded_rx, cover_art_dir.to_path_buf()),
+        CoverArtCache::new(cover_art_loaded_rx, dir.join("album-art-cache")),
         lyrics_loaded_rx,
         similar_songs_loaded_rx,
         library_populated_rx,
@@ -73,6 +74,6 @@ pub(crate) fn test_app() -> TestApp {
     TestApp {
         app,
         _server: server,
-        _cover_art_dir: cover_art_dir,
+        _dir: dir,
     }
 }

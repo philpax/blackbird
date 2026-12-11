@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use blackbird_core::{self as bc, PlaybackToLogicMessage, util};
 use ratatui::layout::{Position, Rect};
@@ -75,6 +78,9 @@ pub struct App {
     // Core infrastructure (shared across views)
     pub logic: bc::Logic,
     pub config: Config,
+    /// The file the config was loaded from, which it is saved to and
+    /// reloaded from.
+    config_path: PathBuf,
     pub cover_art_cache: CoverArtCache,
     pub playback_to_logic_rx: bc::PlaybackToLogicRx,
     pub lyrics_loaded_rx: std::sync::mpsc::Receiver<bc::LyricsData>,
@@ -146,6 +152,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Config,
+        config_path: PathBuf,
         logic: bc::Logic,
         playback_to_logic_rx: bc::PlaybackToLogicRx,
         cover_art_cache: CoverArtCache,
@@ -161,6 +168,7 @@ impl App {
         Self {
             logic,
             config,
+            config_path,
             cover_art_cache,
             playback_to_logic_rx,
             lyrics_loaded_rx,
@@ -441,12 +449,12 @@ impl App {
             // A malformed file (e.g. one that is mid-edit) is reported and
             // left alone: the in-memory config stays in use, and isn't saved
             // over the user's edits.
-            match blackbird_shared::config::load::<Config>() {
+            match blackbird_shared::config::load_from::<Config>(&self.config_path) {
                 Ok(new_config) => {
                     self.last_config_reload_error = None;
                     if new_config != self.config {
                         self.config = new_config;
-                        self.config.save();
+                        self.save_config();
                         // The runtime sidebar order and inline-mode flag are
                         // synced at the top of the next tick.
                         changed = true;
@@ -492,9 +500,10 @@ impl App {
             .order
             .contains(&crate::ui::sidebar::SidebarComponentId::Queue)
         {
-            let (before, current, after) =
-                self.logic.get_queue_window(crate::ui::queue::QUEUE_RADIUS);
-            let total_items = before.len() + usize::from(current.is_some()) + after.len();
+            let total_items = self
+                .logic
+                .queue_window(crate::ui::queue::QUEUE_RADIUS)
+                .len();
             changed |= self.queue_sidebar.tick_inertia(total_items);
             inertia_active |= self.queue_sidebar.viewport.inertia_active();
         }
@@ -558,7 +567,17 @@ impl App {
         if !self.config.layout.base.sidebar.enabled && self.focused_panel == FocusedPanel::Lyrics {
             self.focused_panel = FocusedPanel::Library;
         }
-        self.config.save();
+        self.save_config();
+    }
+
+    /// The file the config is saved to and reloaded from.
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    /// Saves the config to the file it was loaded from.
+    pub fn save_config(&self) {
+        self.config.save_to(&self.config_path);
     }
 
     /// Focus the lyrics panel and request lyrics if not already loaded.
@@ -649,7 +668,7 @@ impl App {
         }
         config.last_playback.playback_mode = self.logic.get_playback_mode();
         config.last_playback.sort_order = self.logic.get_sort_order();
-        config.save();
+        config.save_to(&self.config_path);
     }
 
     pub fn adjust_volume(&mut self, delta: f32) {
@@ -696,7 +715,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -765,10 +784,7 @@ mod tests {
         app.begin_render();
         assert_eq!(app.animations.interval(), Some(SMOOTH_FRAME_INTERVAL));
 
-        // A tick with nothing animating drops it. Reset the config-reload
-        // timer first: `tick` would otherwise be free to reload and re-save
-        // the developer's real config file from a unit test.
-        app.last_config_check = Instant::now();
+        // A tick with nothing animating drops it.
         app.tick();
         assert_eq!(app.animations.interval(), None);
     }

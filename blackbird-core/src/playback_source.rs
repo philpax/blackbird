@@ -21,12 +21,16 @@ use std::sync::{
 use std::time::Duration;
 
 use blackbird_state::TrackId;
+use rodio::decoder::DecoderError;
 use rodio::source::SeekError;
 use rodio::{ChannelCount, SampleRate, Source};
 
-use crate::app_state::TrackAndPosition;
-use crate::playback_thread::{
-    PlaybackState, PlaybackToLogicMessage, ReplayGainTrackInfo, TrackLoadMode, TrackPlayback,
+use crate::{
+    app_state::TrackAndPosition,
+    audio::{AudioSettings, ReplayGainTrackInfo, db_to_linear, volume_to_amplitude},
+    playback_thread::{
+        PlaybackState, PlaybackToLogicMessage, PlaybackToLogicTx, TrackLoadMode, TrackPlayback,
+    },
 };
 
 /// Number of silence samples to emit per "span" when no source is active.
@@ -75,9 +79,9 @@ struct State {
     /// Set by [`PlaybackController::seek`] and applied on the next sample
     /// poll. Coalesces multiple seeks issued between polls.
     seek_request: Option<Duration>,
-    /// Linear volume; squared from the user-facing 0..1 scale at the
-    /// caller. Applied per sample.
-    volume: f32,
+    /// The amplitude multiplier derived from the user-facing volume.
+    /// Applied per sample.
+    amplitude: f32,
     /// Channel count and sample rate to report when no source is loaded,
     /// so `UniformSourceIterator` has plausible metadata for its silence
     /// span. Updated whenever a real source becomes current.
@@ -86,7 +90,7 @@ struct State {
     /// Logic-layer broadcast tap for `TrackStarted` / `TrackEnded` /
     /// `PlaybackStateChanged`. The audio thread sends here on transitions;
     /// the playback thread sends here on direct state changes.
-    event_tx: tokio::sync::broadcast::Sender<PlaybackToLogicMessage>,
+    event_tx: PlaybackToLogicTx,
 }
 
 /// Handle for the playback thread to drive [`PlaybackSource`]. Cheap to
@@ -110,22 +114,21 @@ impl PlaybackController {
     pub fn new(
         target_channels: ChannelCount,
         target_sample_rate: SampleRate,
-        volume: f32,
-        apply_replaygain: bool,
-        replaygain_preamp_db: f32,
-        event_tx: tokio::sync::broadcast::Sender<PlaybackToLogicMessage>,
+        audio: AudioSettings,
+        event_tx: PlaybackToLogicTx,
     ) -> (Self, PlaybackSource) {
         let state = Arc::new(Mutex::new(State {
             current: None,
             next: None,
             paused: false,
             seek_request: None,
-            volume,
+            amplitude: volume_to_amplitude(audio.volume),
             silence_channels: target_channels,
             silence_sample_rate: target_sample_rate,
             event_tx,
         }));
-        let replaygain = ReplayGainControl::new(apply_replaygain, replaygain_preamp_db);
+        let replaygain =
+            ReplayGainControl::new(audio.replaygain.enabled, audio.replaygain.preamp_db);
         (
             Self {
                 state: state.clone(),
@@ -139,7 +142,11 @@ impl PlaybackController {
     /// saved position. Drops any prior gapless next slot. Broadcasts
     /// `TrackStarted` and `PlaybackStateChanged` so the logic layer
     /// updates its UI.
-    pub fn load_track(&self, track: TrackPlayback, mode: TrackLoadMode) -> Result<(), DecodeError> {
+    pub fn load_track(
+        &self,
+        track: TrackPlayback,
+        mode: TrackLoadMode,
+    ) -> Result<(), DecoderError> {
         let loaded = decode_track(track, &self.replaygain)?;
         let (track_id, position, broadcast) = {
             let mut state = self.state.lock().unwrap();
@@ -171,7 +178,7 @@ impl PlaybackController {
 
     /// Stages `track` as the gapless next track. Replaces any previously
     /// staged next. Has no effect on the currently playing track.
-    pub fn append_next(&self, track: TrackPlayback) -> Result<(), DecodeError> {
+    pub fn append_next(&self, track: TrackPlayback) -> Result<(), DecoderError> {
         let loaded = decode_track(track, &self.replaygain)?;
         let mut state = self.state.lock().unwrap();
         state.next = Some(loaded);
@@ -250,11 +257,10 @@ impl PlaybackController {
         state.seek_request = Some(position);
     }
 
-    /// Sets the linear volume multiplier. Caller is responsible for any
-    /// curve mapping (e.g. squaring the user-facing 0..1 control).
+    /// Sets the volume on the user-facing 0..=1 scale.
     pub fn set_volume(&self, volume: f32) {
         let mut state = self.state.lock().unwrap();
-        state.volume = volume;
+        state.amplitude = volume_to_amplitude(volume);
     }
 
     /// Enables or disables ReplayGain for both the currently playing
@@ -305,21 +311,22 @@ impl Iterator for PlaybackSource {
         // observed on the very next poll rather than after a debounce.
         if let Some(pos) = state.seek_request.take()
             && let Some(t) = state.current.as_mut()
+            && let Err(e) = t.inner.try_seek(pos)
         {
-            let _ = t.inner.try_seek(pos);
+            tracing::debug!("Failed to seek {} to {pos:?}: {e}", t.track_id);
         }
 
         if state.paused {
             return Some(0.0);
         }
 
-        let volume = state.volume;
+        let amplitude = state.amplitude;
         loop {
             let Some(track) = state.current.as_mut() else {
                 return Some(0.0);
             };
             if let Some(sample) = track.inner.next() {
-                return Some(sample * volume);
+                return Some(sample * amplitude);
             }
             // Current source exhausted; advance to the staged next slot,
             // or transition to stopped silence if nothing is queued.
@@ -405,39 +412,10 @@ fn silence_span(channels: ChannelCount) -> usize {
     aligned.max(n)
 }
 
-// ---------------------------------------------------------------------------
-// Decoder + ReplayGain wiring
-// ---------------------------------------------------------------------------
-
-/// Decode error returned by [`PlaybackController::load_track`] /
-/// [`append_next`]. Carries the failing `TrackId` so the caller can
-/// report which track failed.
-#[derive(Debug)]
-pub struct DecodeError {
-    pub track_id: TrackId,
-    pub error: rodio::decoder::DecoderError,
-}
-
-impl std::fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "failed to decode track {}: {}",
-            self.track_id, self.error
-        )
-    }
-}
-
-impl std::error::Error for DecodeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
 fn decode_track(
     track: TrackPlayback,
     control: &ReplayGainControl,
-) -> Result<LoadedTrack, DecodeError> {
+) -> Result<LoadedTrack, DecoderError> {
     let TrackPlayback {
         track_id,
         data,
@@ -446,11 +424,7 @@ fn decode_track(
     let decoder = rodio::decoder::DecoderBuilder::new()
         .with_byte_len(data.len() as u64)
         .with_data(std::io::Cursor::new(data))
-        .build();
-    let decoder = match decoder {
-        Ok(d) => d,
-        Err(error) => return Err(DecodeError { track_id, error }),
-    };
+        .build()?;
     // Box the decoder behind the ReplayGain wrapper (when present) so
     // both branches end up with the same `Box<dyn Source>` type.
     let boxed: BoxedSource = match replaygain {
@@ -492,10 +466,6 @@ impl ReplayGainControl {
         self.preamp_linear_bits
             .store(db_to_linear(preamp_db).to_bits(), Ordering::Relaxed);
     }
-}
-
-fn db_to_linear(db: f32) -> f32 {
-    10f32.powf(db / 20.0)
 }
 
 /// A rodio [`Source`] wrapper that applies `info.factor * preamp` to each
@@ -569,7 +539,7 @@ mod tests {
     use rodio::buffer::SamplesBuffer;
     use rodio::math::nz;
 
-    fn ev_channel() -> tokio::sync::broadcast::Sender<PlaybackToLogicMessage> {
+    fn ev_channel() -> PlaybackToLogicTx {
         let (tx, _rx) = tokio::sync::broadcast::channel(64);
         tx
     }
@@ -587,7 +557,7 @@ mod tests {
     #[test]
     fn silence_when_no_source() {
         let (_ctrl, mut src) =
-            PlaybackController::new(nz!(2), nz!(48000), 1.0, false, 0.0, ev_channel());
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), ev_channel());
         for _ in 0..10 {
             assert_eq!(src.next(), Some(0.0));
         }
@@ -596,7 +566,7 @@ mod tests {
     #[test]
     fn pulls_from_current_then_advances_to_next() {
         let (ctrl, mut src) =
-            PlaybackController::new(nz!(1), nz!(48000), 1.0, false, 0.0, ev_channel());
+            PlaybackController::new(nz!(1), nz!(48000), AudioSettings::default(), ev_channel());
         // Inject directly — bypassing decode_track since we just want to
         // exercise the slot-transition logic.
         {
@@ -616,7 +586,7 @@ mod tests {
     #[test]
     fn pause_emits_silence_without_advancing_inner() {
         let (ctrl, mut src) =
-            PlaybackController::new(nz!(1), nz!(48000), 1.0, false, 0.0, ev_channel());
+            PlaybackController::new(nz!(1), nz!(48000), AudioSettings::default(), ev_channel());
         {
             let mut state = ctrl.state.lock().unwrap();
             state.current = Some(loaded("a", vec![1.0, 2.0, 3.0], 48000));
@@ -633,7 +603,7 @@ mod tests {
     #[test]
     fn metadata_reflects_new_source_after_transition() {
         let (ctrl, mut src) =
-            PlaybackController::new(nz!(2), nz!(48000), 1.0, false, 0.0, ev_channel());
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), ev_channel());
         {
             let mut state = ctrl.state.lock().unwrap();
             state.current = Some(loaded("a", vec![1.0], 44100));
@@ -650,7 +620,7 @@ mod tests {
     #[test]
     fn clear_next_drops_staged_track() {
         let (ctrl, mut src) =
-            PlaybackController::new(nz!(1), nz!(48000), 1.0, false, 0.0, ev_channel());
+            PlaybackController::new(nz!(1), nz!(48000), AudioSettings::default(), ev_channel());
         {
             let mut state = ctrl.state.lock().unwrap();
             state.current = Some(loaded("a", vec![1.0], 48000));
@@ -665,13 +635,14 @@ mod tests {
     #[test]
     fn volume_scales_samples() {
         let (ctrl, mut src) =
-            PlaybackController::new(nz!(1), nz!(48000), 1.0, false, 0.0, ev_channel());
+            PlaybackController::new(nz!(1), nz!(48000), AudioSettings::default(), ev_channel());
         {
             let mut state = ctrl.state.lock().unwrap();
             state.current = Some(loaded("a", vec![1.0, 2.0], 48000));
         }
+        // The volume follows a squared curve.
         ctrl.set_volume(0.5);
+        assert_eq!(src.next(), Some(0.25));
         assert_eq!(src.next(), Some(0.5));
-        assert_eq!(src.next(), Some(1.0));
     }
 }

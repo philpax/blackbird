@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 use blackbird_client_shared::{config::AlbumArtStyle, cover_art_cache::Resolution, library_scroll};
 use blackbird_core::{
@@ -1050,13 +1050,13 @@ fn draw_connection_error(
     frame: &mut Frame,
     style: &blackbird_client_shared::style::Style,
     error: &str,
+    config_path: &Path,
     area: Rect,
 ) {
     let accent = style.library.track_name_playing().to_color();
     let dim = style.library.track_duration().to_color();
     let text_color = style.general.text().to_color();
 
-    let config_path = blackbird_shared::config::path();
     let config_path_str = config_path.display().to_string();
 
     let lines = vec![
@@ -1126,7 +1126,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if !has_loaded {
         // Check if the initial fetch failed (server unreachable, auth error, etc.).
         if let Some(bc::AppStateError::InitialFetchFailed { ref error }) = app.logic.get_error() {
-            draw_connection_error(frame, &app.config.style, error, inner);
+            draw_connection_error(frame, &app.config.style, error, app.config_path(), inner);
             return;
         }
 

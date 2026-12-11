@@ -6,7 +6,7 @@ pub use blackbird_subsonic as bs;
 use smol_str::SmolStr;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -17,21 +17,28 @@ use std::{
 mod render;
 pub use render::VisibleGroupSet;
 
+mod audio;
+pub use audio::{AudioSettings, ReplayGainSettings};
+
 #[cfg(feature = "audio")]
 mod playback_source;
 mod playback_thread;
-use playback_thread::{LogicToPlaybackMessage, PlaybackThread, TrackLoadMode, TrackPlayback};
+use playback_thread::{LogicToPlaybackMessage, PlaybackThread, PlaybackThreadSendHandle};
 pub use playback_thread::{PlaybackState, PlaybackToLogicMessage, PlaybackToLogicRx};
 
 mod tokio_thread;
 use tokio_thread::TokioThread;
 
+mod in_flight;
+use in_flight::InFlight;
+
 pub(crate) mod queue;
+use queue::GroupDirection;
+pub use queue::{QueueState, QueueWindow};
 
 mod app_state;
-pub use app_state::{
-    AppState, AppStateError, PlaybackMode, ScrobbleState, SortOrder, TrackAndPosition,
-};
+use app_state::ScrobbleState;
+pub use app_state::{AppState, AppStateError, PlaybackMode, SortOrder, TrackAndPosition};
 
 mod library;
 pub use library::Library;
@@ -70,7 +77,7 @@ pub struct Logic {
     /// what depends on the queue on the main thread.
     library_replaced: Arc<AtomicBool>,
     /// Bumped whenever the server settings change, so that a stale
-    /// `initial_fetch` run stops touching the state.
+    /// `initial_fetch` run (or track load) stops touching the state.
     library_generation: Arc<AtomicU64>,
     /// Where the library cache is kept, if caching is enabled.
     library_cache_dir: Option<PathBuf>,
@@ -84,14 +91,60 @@ pub struct Logic {
     library_populated_tx: std::sync::mpsc::Sender<()>,
     track_updated_tx: std::sync::mpsc::Sender<()>,
 
-    /// Guards against duplicate in-flight lyrics requests for the same track.
-    last_requested_lyrics_track: std::sync::Mutex<Option<TrackId>>,
-    /// Guards against duplicate in-flight similar-songs requests for the same track.
-    last_requested_similar_track: std::sync::Mutex<Option<TrackId>>,
-
     state: Arc<RwLock<AppState>>,
+    session: Session,
+}
+
+/// The name blackbird identifies itself to the server with.
+const CLIENT_NAME: &str = "blackbird";
+
+/// How to reach a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSettings {
+    pub base_url: String,
+    pub username: String,
+    pub password: String,
+    /// Whether to have the server transcode tracks before streaming them.
+    pub transcode: bool,
+}
+
+/// Everything that belongs to the connection to one server. Replaced as a
+/// whole when the server settings change, so that nothing carries over.
+struct Session {
     client: Arc<bs::Client>,
     transcode: bool,
+    library_cache: Option<LibraryCache>,
+    lyrics_requests: InFlight<TrackId>,
+    similar_requests: InFlight<TrackId>,
+}
+
+impl Session {
+    fn new(server: ServerSettings, library_cache_dir: Option<&Path>) -> Self {
+        let library_cache =
+            library_cache_dir.map(|dir| LibraryCache::new(dir, &server.base_url, &server.username));
+        let client = Arc::new(bs::Client::new(
+            server.base_url,
+            server.username,
+            server.password,
+            CLIENT_NAME.to_string(),
+        ));
+        Self {
+            client,
+            transcode: server.transcode,
+            library_cache,
+            lyrics_requests: InFlight::default(),
+            similar_requests: InFlight::default(),
+        }
+    }
+}
+
+/// Delivers `value` to a client over `tx`. The client may stop listening
+/// while tasks are still running (e.g. during shutdown), in which case
+/// nothing needs the value any more.
+pub(crate) fn deliver<T>(tx: &std::sync::mpsc::Sender<T>, value: T, what: &str) {
+    if tx.send(value).is_err() {
+        tracing::debug!("Dropping {what}: the client stopped listening");
+    }
 }
 #[derive(Debug, Clone)]
 pub enum LogicRequestMessage {
@@ -109,8 +162,12 @@ pub enum LogicRequestMessage {
 #[derive(Clone)]
 pub struct LogicRequestHandle(std::sync::mpsc::Sender<LogicRequestMessage>);
 impl LogicRequestHandle {
+    /// Sends a request to the `Logic`. Requests sent after it has been
+    /// dropped (e.g. by media controls during shutdown) are discarded.
     pub fn send(&self, message: LogicRequestMessage) {
-        self.0.send(message).unwrap();
+        if self.0.send(message).is_err() {
+            tracing::debug!("Dropping a request for a logic that has shut down");
+        }
     }
 }
 
@@ -123,8 +180,8 @@ pub struct CoverArt {
 }
 
 /// How many albums either side of the next track's album have their cover
-/// art kept warm, approximating a page of albums in either client.
-pub const NEXT_TRACK_SURROUNDING_GROUPS: usize = 3;
+/// art kept warm, approximating a page of albums.
+pub(crate) const NEXT_TRACK_SURROUNDING_GROUPS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct LyricsData {
@@ -226,13 +283,8 @@ impl std::fmt::Display for TrackDisplayDetails {
 }
 
 pub struct LogicArgs {
-    pub base_url: String,
-    pub username: String,
-    pub password: String,
-    pub transcode: bool,
-    pub volume: f32,
-    pub apply_replaygain: bool,
-    pub replaygain_preamp_db: f32,
+    pub server: ServerSettings,
+    pub audio: AudioSettings,
     pub sort_order: SortOrder,
     pub playback_mode: PlaybackMode,
     pub last_playback: Option<(TrackId, Duration)>,
@@ -249,13 +301,8 @@ pub struct LogicArgs {
 impl Logic {
     pub fn new(
         LogicArgs {
-            base_url,
-            username,
-            password,
-            transcode,
-            volume,
-            apply_replaygain,
-            replaygain_preamp_db,
+            server,
+            audio,
             sort_order,
             playback_mode,
             last_playback,
@@ -267,23 +314,13 @@ impl Logic {
             track_updated_tx,
         }: LogicArgs,
     ) -> Self {
-        let state = Arc::new(RwLock::new(AppState {
-            volume,
-            apply_replaygain,
-            replaygain_preamp_db,
-            sort_order,
-            playback_mode,
-            ..AppState::default()
-        }));
-        let library_cache = library_cache_dir
-            .as_deref()
-            .map(|dir| LibraryCache::new(dir, &base_url, &username));
-        let client = Arc::new(bs::Client::new(
-            base_url,
-            username,
-            password,
-            "blackbird".to_string(),
-        ));
+        let mut state = AppState::new(audio, sort_order, playback_mode);
+        // Scroll the UI to the last played track.
+        if let Some((track_id, _)) = &last_playback {
+            state.last_requested_track_for_ui_scroll = Some(track_id.clone());
+        }
+        let state = Arc::new(RwLock::new(state));
+        let session = Session::new(server, library_cache_dir.as_deref());
 
         let tokio_thread = TokioThread::new();
 
@@ -295,11 +332,6 @@ impl Logic {
 
         let (logic_request_tx, logic_request_rx) =
             std::sync::mpsc::channel::<LogicRequestMessage>();
-
-        // Set the scroll target to the last played track so the UI scrolls to it.
-        if let Some((ref track_id, _)) = last_playback {
-            state.write().unwrap().last_requested_track_for_ui_scroll = Some(track_id.clone());
-        }
 
         let logic = Logic {
             tokio_thread,
@@ -321,14 +353,10 @@ impl Logic {
             library_populated_tx,
             track_updated_tx,
 
-            last_requested_lyrics_track: std::sync::Mutex::new(None),
-            last_requested_similar_track: std::sync::Mutex::new(None),
-
             state,
-            client,
-            transcode,
+            session,
         };
-        logic.initial_fetch(library_cache, last_playback);
+        logic.initial_fetch(last_playback);
         logic
     }
 
@@ -348,13 +376,7 @@ impl Logic {
         }
 
         if self.library_replaced.swap(false, Ordering::SeqCst) {
-            // The next track may differ in the new queue, so drop any
-            // gapless-queued track, as when the playback mode changes.
-            self.write_state().queue.next_track_appended = None;
-            self.send_to_playback(LogicToPlaybackMessage::ClearQueuedNextTracks);
-            if self.read_state().queue.current_target.is_some() {
-                self.ensure_cache_window();
-            }
+            self.refresh_after_library_replaced();
             changed = true;
         }
 
@@ -366,44 +388,18 @@ impl Logic {
                         "TrackStarted: {}",
                         TrackDisplayDetails::string_report_without_time(
                             &track_and_position.track_id,
-                            &self.state.read().unwrap(),
+                            &self.read_state(),
                         )
                     );
-                    self.ensure_cache_window();
-
-                    let mut st = self.write_state();
-                    st.current_track_and_position = Some(track_and_position.clone());
-                    st.started_loading_track = None;
-
-                    // Sync current_target with the actual current track.
-                    // This is important for detecting pending track changes in gapless logic.
-                    st.queue.current_target = Some(track_and_position.track_id.clone());
-
-                    // Advance current_index if this was a gapless transition (the
-                    // playback thread moved to the next track without going through
-                    // schedule_next_track, so the index is stale).
-                    let ordered = &st.queue.ordered_tracks;
-                    if !ordered.is_empty() {
-                        let next_index = (st.queue.current_index + 1) % ordered.len();
-                        if ordered[next_index] == track_and_position.track_id {
-                            st.queue.current_index = next_index;
-                        }
+                    {
+                        let mut st = self.write_state();
+                        st.started_loading_track = None;
+                        st.queue.track_started(&track_and_position.track_id);
+                        st.scrobble_state =
+                            ScrobbleState::for_track(track_and_position.track_id.clone());
+                        st.current_track_and_position = Some(track_and_position);
                     }
-
-                    // Reset next track append tracking for gapless playback.
-                    st.queue.next_track_appended = None;
-
-                    // Reset scrobble state for new track
-                    st.scrobble_state = ScrobbleState {
-                        track_id: Some(track_and_position.track_id.clone()),
-                        has_scrobbled: false,
-                        accumulated_listening_time: Duration::ZERO,
-                        last_position: Duration::ZERO,
-                    };
-                    tracing::debug!(
-                        "Scrobble state reset for track: {}",
-                        track_and_position.track_id
-                    );
+                    self.ensure_cache_window();
                 }
                 PlaybackToLogicMessage::PositionChanged(track_and_duration) => {
                     self.write_state().current_track_and_position =
@@ -419,12 +415,17 @@ impl Logic {
                         "Failed to play track `{}`: {error}",
                         TrackDisplayDetails::string_report_without_time(
                             &track_id,
-                            &self.state.read().unwrap()
+                            &self.read_state()
                         )
                     );
                     self.write_state().error =
                         Some(AppStateError::DecodeTrackFailed { track_id, error });
                     self.schedule_next_track();
+                }
+                PlaybackToLogicMessage::PlaybackUnavailable(error) => {
+                    let mut st = self.write_state();
+                    st.started_loading_track = None;
+                    st.error = Some(AppStateError::AudioUnavailable { error });
                 }
                 PlaybackToLogicMessage::PlaybackStateChanged(s) => {
                     self.write_state().playback_state = s;
@@ -432,13 +433,7 @@ impl Logic {
             }
         }
 
-        // Handle deferred auto-skip after load error.
-        let should_skip = self.read_state().queue.pending_skip_after_error;
-        if should_skip {
-            self.schedule_next_track();
-            self.write_state().queue.pending_skip_after_error = false;
-            changed = true;
-        }
+        changed |= self.skip_after_load_error();
 
         while let Ok(event) = self.logic_request_rx.try_recv() {
             changed = true;
@@ -479,36 +474,7 @@ impl Logic {
             }
         }
 
-        // Gapless playback: Try to append next track if available
-        // Only do this if there's no pending track change (i.e., current_target matches current track)
-        if let Some(current_id) = self.get_playing_track_id() {
-            let pending_track_change = {
-                let st = self.read_state();
-                st.queue.current_target.as_ref() != Some(&current_id)
-            };
-
-            // Don't append if we're in the middle of changing tracks
-            if !pending_track_change && let Some(next_id) = self.compute_next_track_id() {
-                let (already_appended, audio_data, replaygain) = {
-                    let st = self.read_state();
-                    (
-                        st.queue.next_track_appended.as_ref() == Some(&next_id),
-                        st.queue.audio_cache.get(&next_id).cloned(),
-                        queue::replaygain_for_track(&st, &next_id),
-                    )
-                };
-
-                if !already_appended && let Some(data) = audio_data {
-                    tracing::debug!("Appending next track for gapless playback: {}", next_id);
-                    self.send_to_playback(LogicToPlaybackMessage::AppendNextTrack(TrackPlayback {
-                        track_id: next_id.clone(),
-                        data,
-                        replaygain,
-                    }));
-                    self.write_state().queue.next_track_appended = Some(next_id);
-                }
-            }
-        }
+        self.append_gapless_next();
 
         changed
     }
@@ -540,7 +506,7 @@ impl Logic {
         if self.get_playback_state() != PlaybackState::Stopped {
             return false;
         }
-        let Some(target) = self.read_state().queue.current_target.clone() else {
+        let Some(target) = self.read_state().queue.current_target().cloned() else {
             return false;
         };
         self.schedule_play_track(&target);
@@ -579,10 +545,7 @@ impl Logic {
         tap.position = position;
         let track_id = tap.track_id.clone();
         if position == Duration::ZERO {
-            st.scrobble_state = ScrobbleState {
-                track_id: Some(track_id),
-                ..Default::default()
-            };
+            st.scrobble_state = ScrobbleState::for_track(track_id);
         }
     }
 
@@ -604,11 +567,11 @@ impl Logic {
     }
 
     pub fn next_group(&self) {
-        self.schedule_next_group();
+        self.schedule_group(GroupDirection::Next);
     }
 
     pub fn previous_group(&self) {
-        self.schedule_previous_group();
+        self.schedule_group(GroupDirection::Previous);
     }
 }
 impl Logic {
@@ -621,25 +584,27 @@ impl Logic {
 }
 impl Logic {
     pub fn request_cover_art(&self, cover_art_id: &CoverArtId, size: Option<usize>) {
-        let client = self.client.clone();
+        let client = self.session.client.clone();
         let state = self.state.clone();
         let cover_art_id = cover_art_id.clone();
         let cover_art_loaded_tx = self.cover_art_loaded_tx.clone();
         self.tokio_thread.spawn(async move {
             match client.get_cover_art(cover_art_id.0.as_str(), size).await {
                 Ok(cover_art) => {
-                    cover_art_loaded_tx
-                        .send(CoverArt {
-                            cover_art_id: cover_art_id.clone(),
+                    deliver(
+                        &cover_art_loaded_tx,
+                        CoverArt {
+                            cover_art_id,
                             cover_art,
                             requested_size: size,
-                        })
-                        .unwrap();
+                        },
+                        "cover art",
+                    );
                 }
                 Err(e) => {
                     let mut state = state.write().unwrap();
                     state.error = Some(AppStateError::CoverArtFetchFailed {
-                        cover_art_id: cover_art_id.clone(),
+                        cover_art_id,
                         error: e.to_string(),
                     });
                 }
@@ -648,181 +613,79 @@ impl Logic {
     }
 
     pub fn set_track_starred(&self, track_id: &TrackId, starred: bool) {
-        let client = self.client.clone();
+        self.set_starred(StarItem::Track(track_id.clone()), starred);
+    }
+
+    pub fn set_album_starred(&self, album_id: &AlbumId, starred: bool) {
+        self.set_starred(StarItem::Album(album_id.clone()), starred);
+    }
+
+    /// Stars or unstars `item` on the server. The library is updated
+    /// immediately to avoid latency, assuming that the server will confirm
+    /// the change, and rolled back if it doesn't.
+    fn set_starred(&self, item: StarItem, starred: bool) {
+        let client = self.session.client.clone();
         let state = self.state.clone();
-        let track_id = track_id.clone();
         let track_updated_tx = self.track_updated_tx.clone();
+        let playback_tx = self.playback_thread.as_ref().map(|pt| pt.send_handle());
 
         self.tokio_thread.spawn(async move {
-            // Immediately update the track in the UI to avoid latency, and assume
-            // the server will confirm the operation.
-            let old_starred = {
-                let mut st = state.write().unwrap();
-                let old = st.library.set_track_starred(&track_id, starred);
-                // Recompute the queue if the current mode depends on liked status.
-                if matches!(
-                    st.playback_mode,
-                    PlaybackMode::LikedShuffle | PlaybackMode::LikedGroupShuffle
-                ) {
-                    queue::recompute_queue_on_state(&mut st, None);
-                }
-                old
-            };
-
+            let previous = item.apply(&state, starred, playback_tx.as_ref());
             // Notify clients that the optimistic update landed. Without this, a
             // render that ran between this spawn and the state write above
             // rebuilt the library cache from stale data and marked it clean,
             // leaving the heart stuck on the old value until an unrelated event
             // dirtied it again.
-            let _ = track_updated_tx.send(());
+            deliver(&track_updated_tx, (), "a track update");
 
-            let operation = if starred {
-                client
-                    .star([bs::StarTarget::Track(track_id.0.to_string())])
-                    .await
+            let result = if starred {
+                client.star([item.target()]).await
             } else {
-                client
-                    .unstar([bs::StarTarget::Track(track_id.0.to_string())])
-                    .await
+                client.unstar([item.target()]).await
             };
-
-            let Err(e) = operation else {
+            let Err(e) = result else {
                 return;
             };
 
-            let track_id = track_id.clone();
-            let error = e.to_string();
-
-            if let Some(old_starred) = old_starred {
-                state
-                    .write()
-                    .unwrap()
-                    .library
-                    .set_track_starred(&track_id, old_starred);
+            if let Some(previous) = previous {
+                item.apply(&state, previous, playback_tx.as_ref());
             }
-
-            state.write().unwrap().error = Some(if starred {
-                AppStateError::StarTrackFailed { track_id, error }
-            } else {
-                AppStateError::UnstarTrackFailed { track_id, error }
-            });
-
+            state.write().unwrap().error = Some(item.failure(starred, e.to_string()));
             // The optimistic update was just rolled back; notify clients so they
             // show the reverted state.
-            let _ = track_updated_tx.send(());
+            deliver(&track_updated_tx, (), "a track update");
         });
     }
 
-    pub fn set_album_starred(&self, album_id: &AlbumId, starred: bool) {
-        let client = self.client.clone();
-        let state = self.state.clone();
-        let album_id = album_id.clone();
-        let track_updated_tx = self.track_updated_tx.clone();
-
-        self.tokio_thread.spawn(async move {
-            // Immediately update the album in the UI to avoid latency, and assume
-            // the server will confirm the operation.
-            let old_starred = {
-                let mut st = state.write().unwrap();
-                let old = st.library.set_album_starred(&album_id, starred);
-                // Recompute the queue if the current mode depends on liked status.
-                if matches!(
-                    st.playback_mode,
-                    PlaybackMode::LikedShuffle | PlaybackMode::LikedGroupShuffle
-                ) {
-                    queue::recompute_queue_on_state(&mut st, None);
-                }
-                old
-            };
-
-            // Notify clients that the optimistic update landed; see
-            // `set_track_starred` for why this is necessary.
-            let _ = track_updated_tx.send(());
-
-            let operation = if starred {
-                client
-                    .star([bs::StarTarget::Album(album_id.0.to_string())])
-                    .await
-            } else {
-                client
-                    .unstar([bs::StarTarget::Album(album_id.0.to_string())])
-                    .await
-            };
-
-            let Err(e) = operation else {
-                return;
-            };
-
-            let album_id = album_id.clone();
-            let error = e.to_string();
-
-            if let Some(old_starred) = old_starred {
-                state
-                    .write()
-                    .unwrap()
-                    .library
-                    .set_album_starred(&album_id, old_starred);
-            }
-
-            state.write().unwrap().error = Some(if starred {
-                AppStateError::StarAlbumFailed { album_id, error }
-            } else {
-                AppStateError::UnstarAlbumFailed { album_id, error }
-            });
-
-            // The optimistic update was just rolled back; notify clients so they
-            // show the reverted state.
-            let _ = track_updated_tx.send(());
-        });
-    }
-
+    /// Fetches the lyrics of `track_id`, delivering them on
+    /// `lyrics_loaded_tx`. `None` is delivered if the track has no lyrics or
+    /// the fetch fails. A request for a track whose lyrics are already being
+    /// fetched is skipped.
     pub fn request_lyrics(&self, track_id: &TrackId) {
-        // Skip if we already have an in-flight request for this track.
-        {
-            let mut last = self.last_requested_lyrics_track.lock().unwrap();
-            if last.as_ref() == Some(track_id) {
-                return;
-            }
-            *last = Some(track_id.clone());
-        }
-
-        let client = self.client.clone();
+        let Some(in_flight) = self.session.lyrics_requests.begin(track_id.clone()) else {
+            return;
+        };
+        let client = self.session.client.clone();
         let track_id = track_id.clone();
         let lyrics_loaded_tx = self.lyrics_loaded_tx.clone();
 
         self.tokio_thread.spawn(async move {
-            match client.get_lyrics_by_song_id(track_id.0.as_str()).await {
+            let lyrics = match client.get_lyrics_by_song_id(track_id.0.as_str()).await {
+                // Prefer the first synced lyrics, falling back to the first lyrics.
                 Ok(mut lyrics_list) => {
-                    // Get the first synced lyrics if available, otherwise first lyrics
-                    let lyrics = {
-                        let synced_idx =
-                            lyrics_list.structured_lyrics.iter().position(|l| l.synced);
-
-                        if let Some(idx) = synced_idx {
-                            Some(lyrics_list.structured_lyrics.swap_remove(idx))
-                        } else {
-                            lyrics_list.structured_lyrics.into_iter().next()
-                        }
-                    };
-
-                    lyrics_loaded_tx
-                        .send(LyricsData {
-                            track_id: track_id.clone(),
-                            lyrics,
-                        })
-                        .unwrap();
+                    let lyrics = &mut lyrics_list.structured_lyrics;
+                    match lyrics.iter().position(|l| l.synced) {
+                        Some(idx) => Some(lyrics.swap_remove(idx)),
+                        None => lyrics.drain(..).next(),
+                    }
                 }
                 Err(e) => {
-                    tracing::debug!("Failed to fetch lyrics for track {}: {}", track_id, e);
-                    // Send None to indicate no lyrics available
-                    lyrics_loaded_tx
-                        .send(LyricsData {
-                            track_id: track_id.clone(),
-                            lyrics: None,
-                        })
-                        .unwrap();
+                    tracing::debug!("Failed to fetch lyrics for track {track_id}: {e}");
+                    None
                 }
-            }
+            };
+            drop(in_flight);
+            deliver(&lyrics_loaded_tx, LyricsData { track_id, lyrics }, "lyrics");
         });
     }
 
@@ -836,31 +699,22 @@ impl Logic {
     /// On failure an empty list is delivered (so the UI clears any stale
     /// results) and `AppStateError::SimilarSongsFetchFailed` is set.
     ///
-    /// `last_requested_similar_track` stays set after completion (mirroring
-    /// `last_requested_lyrics_track`), so a second request for the same track
-    /// is skipped until a different track is requested.
+    /// A request for a track whose similar songs are already being fetched
+    /// is skipped.
     pub fn request_similar_songs(&self, track_id: &TrackId, count: usize) {
         // A hand-edited config must not bypass the settings UI's 1..=100 clamp.
         let count = count.clamp(1, 100);
-        // Skip if we already have an in-flight request for this track.
-        {
-            let mut last = self.last_requested_similar_track.lock().unwrap();
-            if last.as_ref() == Some(track_id) {
-                return;
-            }
-            *last = Some(track_id.clone());
-        }
+        let Some(in_flight) = self.session.similar_requests.begin(track_id.clone()) else {
+            return;
+        };
 
-        let client = self.client.clone();
+        let client = self.session.client.clone();
         let state = self.state.clone();
         let track_id = track_id.clone();
         let similar_songs_loaded_tx = self.similar_songs_loaded_tx.clone();
 
         self.tokio_thread.spawn(async move {
-            let endpoint = {
-                let loaded = state.read().unwrap().open_subsonic_extensions.clone();
-                similar_endpoint_for(&loaded)
-            };
+            let endpoint = similar_endpoint_for(&state.read().unwrap().open_subsonic_extensions);
             let result = match endpoint {
                 SimilarEndpoint::SonicSimilarTracks => {
                     client
@@ -874,41 +728,95 @@ impl Logic {
                 }
             };
 
-            match result {
-                Ok(similar) => {
-                    similar_songs_loaded_tx
-                        .send(SimilarSongsData {
-                            track_id: track_id.clone(),
-                            similar,
-                        })
-                        .unwrap();
-                }
+            let similar = match result {
+                Ok(similar) => similar,
                 Err(e) => {
-                    tracing::warn!(
-                        "Failed to fetch similar songs for track {}: {}",
-                        track_id,
-                        e
-                    );
-                    // Deliver an empty list so the UI clears stale results.
-                    similar_songs_loaded_tx
-                        .send(SimilarSongsData {
-                            track_id: track_id.clone(),
-                            similar: vec![],
-                        })
-                        .unwrap();
+                    tracing::warn!("Failed to fetch similar songs for track {track_id}: {e}");
                     state.write().unwrap().error = Some(AppStateError::SimilarSongsFetchFailed {
                         track_id: track_id.clone(),
                         error: e.to_string(),
                     });
+                    // Deliver an empty list so the UI clears stale results.
+                    vec![]
                 }
-            }
+            };
+            drop(in_flight);
+            deliver(
+                &similar_songs_loaded_tx,
+                SimilarSongsData { track_id, similar },
+                "similar songs",
+            );
         });
+    }
+}
+
+/// Something that can be starred.
+enum StarItem {
+    Track(TrackId),
+    Album(AlbumId),
+}
+
+impl StarItem {
+    /// Sets whether the item is starred in the library, returning whether it
+    /// was starred before, or `None` if it isn't in the library. A queue that
+    /// depends on starred items is rebuilt.
+    fn apply(
+        &self,
+        state: &RwLock<AppState>,
+        starred: bool,
+        playback_tx: Option<&PlaybackThreadSendHandle>,
+    ) -> Option<bool> {
+        let (previous, clear_next) = {
+            let mut st = state.write().unwrap();
+            let previous = match self {
+                StarItem::Track(track_id) => st.library.set_track_starred(track_id, starred),
+                StarItem::Album(album_id) => st.library.set_album_starred(album_id, starred),
+            };
+            let clear_next = st.playback_mode.depends_on_starred().then(|| {
+                queue::recompute_queue_on_state(&mut st, None);
+                st.queue.invalidate_next()
+            });
+            (previous, clear_next)
+        };
+        if let (Some(playback_tx), Some(clear_next)) = (playback_tx, clear_next) {
+            playback_tx.send(clear_next);
+        }
+        previous
+    }
+
+    fn target(&self) -> bs::StarTarget {
+        match self {
+            StarItem::Track(track_id) => bs::StarTarget::Track(track_id.0.to_string()),
+            StarItem::Album(album_id) => bs::StarTarget::Album(album_id.0.to_string()),
+        }
+    }
+
+    /// The error for a failure to set whether the item is starred.
+    fn failure(&self, starred: bool, error: String) -> AppStateError {
+        match (self, starred) {
+            (StarItem::Track(track_id), true) => AppStateError::StarTrackFailed {
+                track_id: track_id.clone(),
+                error,
+            },
+            (StarItem::Track(track_id), false) => AppStateError::UnstarTrackFailed {
+                track_id: track_id.clone(),
+                error,
+            },
+            (StarItem::Album(album_id), true) => AppStateError::StarAlbumFailed {
+                album_id: album_id.clone(),
+                error,
+            },
+            (StarItem::Album(album_id), false) => AppStateError::UnstarAlbumFailed {
+                album_id: album_id.clone(),
+                error,
+            },
+        }
     }
 }
 
 /// Which server endpoint similar songs are fetched from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SimilarEndpoint {
+pub(crate) enum SimilarEndpoint {
     /// The OpenSubsonic `getSonicSimilarTracks` extension endpoint, preferred
     /// when the server advertises `sonicSimilarity`.
     SonicSimilarTracks,
@@ -919,7 +827,7 @@ pub enum SimilarEndpoint {
 /// Selects the similar-songs endpoint based on the server's advertised
 /// OpenSubsonic extensions: `getSonicSimilarTracks` when `sonicSimilarity` is
 /// advertised, `getSimilarSongs2` otherwise.
-pub fn similar_endpoint_for(extensions: &[bs::OpenSubsonicExtension]) -> SimilarEndpoint {
+pub(crate) fn similar_endpoint_for(extensions: &[bs::OpenSubsonicExtension]) -> SimilarEndpoint {
     if extensions.iter().any(|e| e.name == "sonicSimilarity") {
         SimilarEndpoint::SonicSimilarTracks
     } else {
@@ -927,13 +835,6 @@ pub fn similar_endpoint_for(extensions: &[bs::OpenSubsonicExtension]) -> Similar
     }
 }
 
-/// Fetches the server's OpenSubsonic extensions and stores them in
-/// `AppState.open_subsonic_extensions`.
-///
-/// Non-fatal: an error (or empty list) leaves the previous set (or empty) in
-/// place and surfaces `AppStateError::OpenSubsonicExtensionsFetchFailed`
-/// without propagating. This deliberately does not use `?` so a server that
-/// errors on `getOpenSubsonicExtensions` cannot fail a surrounding load.
 impl Logic {
     pub fn get_playing_track_and_position(&self) -> Option<TrackAndPosition> {
         self.read_state().current_track_and_position.clone()
@@ -995,39 +896,6 @@ impl Logic {
         self.state.clone()
     }
 
-    pub fn set_playback_mode(&self, mode: PlaybackMode) {
-        tracing::debug!("Playback mode set to {mode:?}");
-        let current_track_id = {
-            let mut st = self.write_state();
-            let mode_changed = st.playback_mode != mode;
-            st.playback_mode = mode;
-
-            // Reset gapless playback state since the next track may be different in the new mode
-            st.queue.next_track_appended = None;
-
-            // Entering a shuffle mode rotates the corresponding seed, so each
-            // shuffle session starts from a fresh permutation rather than the
-            // one left behind by the previous visit.
-            if mode_changed {
-                st.queue.bump_shuffle_seed_for_mode(mode);
-            }
-
-            st.current_track_and_position
-                .as_ref()
-                .map(|t| t.track_id.clone())
-        };
-
-        // Tell the playback thread to skip any gapless-queued tracks when the
-        // current track finishes, so the new mode's next track is used instead.
-        self.send_to_playback(LogicToPlaybackMessage::ClearQueuedNextTracks);
-
-        self.recompute_queue(current_track_id.as_ref());
-
-        if current_track_id.is_some() {
-            self.ensure_cache_window();
-        }
-    }
-
     pub fn get_playback_state(&self) -> PlaybackState {
         self.read_state().playback_state
     }
@@ -1054,17 +922,17 @@ impl Logic {
     }
 
     pub fn get_volume(&self) -> f32 {
-        self.read_state().volume
+        self.read_state().audio.volume
     }
 
     pub fn set_volume(&self, volume: f32) {
-        self.write_state().volume = volume;
+        self.write_state().audio.volume = volume;
         self.send_to_playback(LogicToPlaybackMessage::SetVolume(volume));
     }
 
     /// Returns whether ReplayGain is currently being applied.
     pub fn get_apply_replaygain(&self) -> bool {
-        self.read_state().apply_replaygain
+        self.read_state().audio.replaygain.enabled
     }
 
     /// Enables or disables ReplayGain application. Takes effect immediately
@@ -1073,8 +941,8 @@ impl Logic {
     pub fn set_apply_replaygain(&self, enabled: bool) {
         let changed = {
             let mut st = self.write_state();
-            let changed = st.apply_replaygain != enabled;
-            st.apply_replaygain = enabled;
+            let changed = st.audio.replaygain.enabled != enabled;
+            st.audio.replaygain.enabled = enabled;
             changed
         };
         if changed {
@@ -1084,7 +952,7 @@ impl Logic {
 
     /// Returns the current ReplayGain preamp, in dB.
     pub fn get_replaygain_preamp_db(&self) -> f32 {
-        self.read_state().replaygain_preamp_db
+        self.read_state().audio.replaygain.preamp_db
     }
 
     /// Sets the ReplayGain preamp in dB. Takes effect immediately for every
@@ -1092,8 +960,8 @@ impl Logic {
     pub fn set_replaygain_preamp_db(&self, preamp_db: f32) {
         let changed = {
             let mut st = self.write_state();
-            let changed = st.replaygain_preamp_db != preamp_db;
-            st.replaygain_preamp_db = preamp_db;
+            let changed = st.audio.replaygain.preamp_db != preamp_db;
+            st.audio.replaygain.preamp_db = preamp_db;
             changed
         };
         if changed {
@@ -1108,24 +976,22 @@ impl Logic {
     /// See also [`get_next_track_surrounding_cover_art_ids`](Self::get_next_track_surrounding_cover_art_ids).
     pub fn get_next_track_cover_art_id(&self) -> Option<CoverArtId> {
         let st = self.read_state();
-        let next_track_id = self.compute_next_track_id()?;
-        let next_group_idx = st.library.group_index_of(&next_track_id)?;
+        let next_group_idx = st.library.group_index_of(st.queue.next_track()?)?;
         st.library.groups[next_group_idx].cover_art_id.clone()
     }
 
-    /// Get cover art IDs for the albums within
-    /// [`NEXT_TRACK_SURROUNDING_GROUPS`] either side of the next track's
-    /// album, excluding that album itself (which
+    /// Get cover art IDs for the albums within a few albums either side of
+    /// the next track's album, excluding that album itself (which
     /// [`get_next_track_cover_art_id`](Self::get_next_track_cover_art_id)
     /// covers). Returns an empty vector if there is no next track or if the
     /// library is not populated.
     pub fn get_next_track_surrounding_cover_art_ids(&self) -> Vec<CoverArtId> {
         let st = self.read_state();
-
-        let Some(next_track_id) = self.compute_next_track_id() else {
-            return vec![];
-        };
-        let Some(next_group_idx) = st.library.group_index_of(&next_track_id) else {
+        let Some(next_group_idx) = st
+            .queue
+            .next_track()
+            .and_then(|next| st.library.group_index_of(next))
+        else {
             return vec![];
         };
 
@@ -1159,51 +1025,6 @@ pub enum PlayPick {
 }
 
 impl Logic {
-    /// Play `track_id`, optionally re-anchoring the queue on it.
-    ///
-    /// `pick` selects how the request relates to the current queue:
-    ///
-    /// - [`PlayPick::Anchor`] — a fresh pick from outside the queue (library,
-    ///   search, similar songs). The queue is recomputed around this track and,
-    ///   for shuffle modes, the seed is rotated so the surrounding order is
-    ///   reshuffled rather than continuing the previous permutation.
-    ///
-    /// - [`PlayPick::Navigate`] — navigation within the existing queue (queue
-    ///   sidebar component / full queue panel). Preserves `ordered_tracks` and
-    ///   only moves `current_index` to the track's current position, so
-    ///   next/previous still reach the tracks around it. Picking another track
-    ///   in shuffle mode this way does not strand the previously-playing track.
-    ///   Falls back to [`PlayPick::Anchor`] if the track is not in the current
-    ///   ordering (e.g. the queue changed between press and release).
-    pub fn request_play_track(&self, track_id: &TrackId, pick: PlayPick) {
-        if pick == PlayPick::Navigate {
-            let pos = self
-                .read_state()
-                .queue
-                .ordered_tracks
-                .iter()
-                .position(|t| t == track_id);
-            if let Some(pos) = pos {
-                self.write_state().queue.current_index = pos;
-                self.schedule_play_track(track_id);
-                return;
-            }
-            // Not in the current ordering; fall through to a fresh anchor.
-        }
-
-        // Anchor: keep current playing until the new track is ready, then
-        // re-anchor the queue on it.
-        self.schedule_play_track(track_id);
-
-        // A purposeful fresh pick rotates the shuffle seed for the current
-        // mode, so the rest of the queue around the new anchor is reshuffled
-        // rather than continuing the previous permutation.
-        let mode = self.read_state().playback_mode;
-        self.write_state().queue.bump_shuffle_seed_for_mode(mode);
-
-        self.recompute_queue(Some(track_id));
-    }
-
     /// Updates the scrobble state based on current playback position.
     /// Scrobbles the track when criteria are met:
     /// - Minimum 10 seconds of listening time
@@ -1307,7 +1128,7 @@ impl Logic {
 
             // Make async API call.
             self.tokio_thread.spawn({
-                let client = self.client.clone();
+                let client = self.session.client.clone();
                 let state = self.state.clone();
                 let track_id = track_and_position.track_id.clone();
                 let track_updated_tx = self.track_updated_tx.clone();
@@ -1326,14 +1147,9 @@ impl Logic {
                     match client.get_song(track_id.0.as_str()).await {
                         Ok(child) => {
                             let updated_track: Track = child.into();
-                            if let Ok(mut state) = state.write() {
-                                state.library.update_track(updated_track);
-                                tracing::debug!(
-                                    "Updated track {} from API after scrobble",
-                                    track_id
-                                );
-                            }
-                            let _ = track_updated_tx.send(());
+                            state.write().unwrap().library.update_track(updated_track);
+                            tracing::debug!("Updated track {track_id} from API after scrobble");
+                            deliver(&track_updated_tx, (), "a track update");
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -1349,66 +1165,36 @@ impl Logic {
     }
 }
 impl Logic {
-    /// Reloads the library with new server credentials. Stops playback,
-    /// replaces the client, clears the library and queue, and re-fetches.
-    pub fn reload_library(
-        &mut self,
-        base_url: String,
-        username: String,
-        password: String,
-        transcode: bool,
-    ) {
+    /// Reloads the library from a different server. Stops playback, drops
+    /// everything that belonged to the previous server, and re-fetches.
+    pub fn reload_library(&mut self, server: ServerSettings) {
         // Shut down the playback thread (closes the audio device).
         self.playback_thread = None;
 
-        // Stop any run of the initial fetch for the old server from touching
-        // the state from here on.
+        // Stop any run of the initial fetch, and any track load, for the old
+        // server from touching the state from here on.
         self.library_generation.fetch_add(1, Ordering::SeqCst);
         // A playback thread for the old server may have been deposited but not
         // yet picked up.
         self.playback_thread_slot.lock().unwrap().take();
 
-        let library_cache = self
-            .library_cache_dir
-            .as_deref()
-            .map(|dir| LibraryCache::new(dir, &base_url, &username));
-
-        // Create a new client with the new credentials.
-        self.client = Arc::new(bs::Client::new(
-            base_url,
-            username,
-            password,
-            "blackbird".to_string(),
-        ));
-        self.transcode = transcode;
-
-        // Clear the library, queue, and any previous connection error.
+        self.session = Session::new(server, self.library_cache_dir.as_deref());
         {
             let mut st = self.write_state();
-            st.library = Default::default();
-            st.queue = Default::default();
-            st.current_track_and_position = None;
-            st.started_loading_track = None;
-            st.scrobble_state = Default::default();
-            st.error = None;
-            st.server_unreachable = None;
+            *st = st.for_new_server();
         }
 
         // Re-fetch the library without restoring a track.
-        self.initial_fetch(library_cache, None);
+        self.initial_fetch(None);
     }
 
-    fn initial_fetch(
-        &self,
-        cache: Option<LibraryCache>,
-        restore_track: Option<(TrackId, Duration)>,
-    ) {
+    fn initial_fetch(&self, restore_track: Option<(TrackId, Duration)>) {
         let run = InitialFetch {
-            client: self.client.clone(),
+            client: self.session.client.clone(),
             state: self.state.clone(),
-            cache,
+            cache: self.session.library_cache.clone(),
             generation: Generation::current(&self.library_generation),
-            transcode: self.transcode,
+            transcode: self.session.transcode,
             library_populated_tx: self.library_populated_tx.clone(),
             playback_event_tx: self.playback_event_tx.clone(),
             new_playback_thread: PlaybackThread::new,
@@ -1459,26 +1245,19 @@ mod tests {
     fn play_requested_before_the_playback_thread_is_loaded_once_it_arrives() {
         let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
-        {
+        let request_id = {
             let mut st = logic.write_state();
             st.started_loading_track = Some(std::time::Instant::now());
-            st.queue.current_target = Some(track_id.clone());
-            st.queue.current_target_request_id = Some(5);
-        }
-        let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
-        *logic.playback_thread_slot.lock().unwrap() =
-            Some(PlaybackThread::for_test(0.0, false, 0.0, playback_event_tx));
+            st.queue.claim_target(track_id.clone())
+        };
+        deposit_playback_thread(&logic);
 
         logic.update();
 
         assert!(logic.playback_thread.is_some());
         assert_eq!(
-            logic
-                .read_state()
-                .queue
-                .pending_audio_requests
-                .get(&track_id),
-            Some(&5)
+            logic.read_state().queue.pending_request(&track_id),
+            Some(request_id)
         );
     }
 
@@ -1495,109 +1274,173 @@ mod tests {
             Some(AppStateError::PlaybackUnavailable { .. })
         ));
         assert!(st.started_loading_track.is_none());
-        assert!(st.queue.current_target.is_none());
+        assert!(st.queue.current_target().is_none());
+    }
+
+    /// Deposits a stand-in playback thread, as the initial fetch would once
+    /// it connected.
+    fn deposit_playback_thread(logic: &Logic) {
+        let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
+        *logic.playback_thread_slot.lock().unwrap() = Some(PlaybackThread::for_test(
+            AudioSettings::default(),
+            playback_event_tx,
+        ));
+    }
+
+    /// Sets up a logic with a playback thread whose current track is `track_id`,
+    /// in `playback_state`, and returns the request id that claimed it.
+    fn logic_playing(
+        track_id: &TrackId,
+        playback_state: PlaybackState,
+    ) -> (Logic, MockServer, queue::RequestId) {
+        let (mut logic, server) = quiet_logic();
+        let request_id = {
+            let mut st = logic.write_state();
+            st.playback_state = playback_state;
+            st.current_track_and_position = Some(TrackAndPosition {
+                track_id: track_id.clone(),
+                position: Duration::from_secs(12),
+            });
+            st.queue.claim_target(track_id.clone())
+        };
+        deposit_playback_thread(&logic);
+        logic.update();
+        (logic, server, request_id)
     }
 
     #[test]
     fn toggle_after_stop_reschedules_the_current_target() {
-        let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
-        {
-            let mut st = logic.write_state();
-            st.server_unreachable = None;
-            st.playback_state = PlaybackState::Stopped;
-            st.current_track_and_position = Some(TrackAndPosition {
-                track_id: track_id.clone(),
-                position: Duration::ZERO,
-            });
-            st.queue.current_target = Some(track_id.clone());
-            st.queue.request_counter = 5;
-            st.queue.current_target_request_id = Some(5);
-        }
-        let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
-        *logic.playback_thread_slot.lock().unwrap() =
-            Some(PlaybackThread::for_test(0.0, false, 0.0, playback_event_tx));
-        logic.update();
+        let (logic, _server, stopped) = logic_playing(&track_id, PlaybackState::Stopped);
 
         logic.toggle_current();
 
         let st = logic.read_state();
         // A fresh load of the stopped track was scheduled rather than
         // toggling the (empty) playback pipeline.
-        assert_eq!(st.queue.current_target.as_ref(), Some(&track_id));
-        assert_eq!(st.queue.current_target_request_id, Some(6));
+        assert_eq!(st.queue.current_target(), Some(&track_id));
+        let request_id = st.queue.target_request_id().unwrap();
+        assert_ne!(request_id, stopped);
         assert!(st.started_loading_track.is_some());
-        assert_eq!(st.queue.pending_audio_requests.get(&track_id), Some(&6));
+        assert_eq!(st.queue.pending_request(&track_id), Some(request_id));
     }
 
     #[test]
     fn play_after_stop_reschedules_the_current_target() {
-        let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
-        {
-            let mut st = logic.write_state();
-            st.server_unreachable = None;
-            st.playback_state = PlaybackState::Stopped;
-            st.current_track_and_position = Some(TrackAndPosition {
-                track_id: track_id.clone(),
-                position: Duration::ZERO,
-            });
-            st.queue.current_target = Some(track_id.clone());
-            st.queue.request_counter = 3;
-            st.queue.current_target_request_id = Some(3);
-        }
-        let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
-        *logic.playback_thread_slot.lock().unwrap() =
-            Some(PlaybackThread::for_test(0.0, false, 0.0, playback_event_tx));
-        logic.update();
+        let (logic, _server, stopped) = logic_playing(&track_id, PlaybackState::Stopped);
 
         logic.play_current();
 
         let st = logic.read_state();
-        assert_eq!(st.queue.current_target_request_id, Some(4));
-        assert_eq!(st.queue.pending_audio_requests.get(&track_id), Some(&4));
+        let request_id = st.queue.target_request_id().unwrap();
+        assert_ne!(request_id, stopped);
+        assert_eq!(st.queue.pending_request(&track_id), Some(request_id));
     }
 
     #[test]
     fn toggle_while_paused_does_not_reschedule() {
-        let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
-        {
-            let mut st = logic.write_state();
-            st.server_unreachable = None;
-            st.playback_state = PlaybackState::Paused;
-            st.current_track_and_position = Some(TrackAndPosition {
-                track_id: track_id.clone(),
-                position: Duration::from_secs(12),
-            });
-            st.queue.current_target = Some(track_id.clone());
-            st.queue.current_target_request_id = Some(7);
-        }
-        let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
-        *logic.playback_thread_slot.lock().unwrap() =
-            Some(PlaybackThread::for_test(0.0, false, 0.0, playback_event_tx));
-        logic.update();
+        let (logic, _server, paused) = logic_playing(&track_id, PlaybackState::Paused);
 
         logic.toggle_current();
 
         // Paused keeps the loaded track, so toggle still goes to the
         // playback thread and nothing new is scheduled.
         let st = logic.read_state();
-        assert_eq!(st.queue.current_target_request_id, Some(7));
+        assert_eq!(st.queue.target_request_id(), Some(paused));
         assert!(st.started_loading_track.is_none());
-        assert!(st.queue.pending_audio_requests.is_empty());
+        assert!(!st.queue.has_pending_requests());
     }
 
     #[test]
     fn library_replacement_drops_the_gapless_next_track() {
         let (mut logic, _server) = quiet_logic();
-        logic.write_state().queue.next_track_appended = Some(TrackId("next".into()));
+        logic
+            .write_state()
+            .queue
+            .set_next_track_appended(TrackId("next".into()));
         logic.library_replaced.store(true, Ordering::SeqCst);
 
         logic.update();
 
-        assert!(logic.read_state().queue.next_track_appended.is_none());
+        assert!(logic.read_state().queue.next_track_appended().is_none());
         assert!(!logic.library_replaced.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn unavailable_playback_is_reported_and_stops_the_loading_indicator() {
+        let (mut logic, _server) = quiet_logic();
+        logic.write_state().started_loading_track = Some(std::time::Instant::now());
+        logic
+            .playback_event_tx
+            .send(PlaybackToLogicMessage::PlaybackUnavailable(
+                "no audio device".into(),
+            ))
+            .unwrap();
+
+        logic.update();
+
+        let st = logic.read_state();
+        assert!(st.started_loading_track.is_none());
+        assert!(matches!(
+            &st.error,
+            Some(AppStateError::AudioUnavailable { error }) if error == "no audio device"
+        ));
+    }
+
+    #[test]
+    fn reloading_drops_everything_from_the_previous_server() {
+        let (mut logic, _server) = quiet_logic();
+        let new_server = MockServer::never_responding();
+        {
+            let mut st = logic.write_state();
+            st.open_subsonic_extensions = vec![extension("sonicSimilarity")];
+            st.server_unreachable = Some("offline".into());
+            st.error = Some(AppStateError::InitialFetchFailed {
+                error: "offline".into(),
+            });
+            st.playback_mode = PlaybackMode::Shuffle;
+        }
+
+        logic.reload_library(ServerSettings {
+            base_url: new_server.base_url().to_string(),
+            username: "other".into(),
+            password: "password".into(),
+            transcode: true,
+        });
+
+        let st = logic.read_state();
+        assert!(st.open_subsonic_extensions.is_empty());
+        assert!(st.server_unreachable.is_none());
+        assert!(st.error.is_none());
+        // Settings survive the switch.
+        assert_eq!(st.playback_mode, PlaybackMode::Shuffle);
+        assert!(logic.session.transcode);
+    }
+
+    #[test]
+    fn a_failed_lyrics_fetch_can_be_retried() {
+        let server = MockServer::spawn();
+        let (args, receivers) = LogicArgs::for_test(server.base_url());
+        let logic = Logic::new(args);
+        let track_id = TrackId("t".into());
+
+        // `getLyricsBySongId` isn't stubbed, so both fetches fail.
+        for _ in 0..2 {
+            logic.request_lyrics(&track_id);
+            let delivered = receivers
+                .lyrics_loaded_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the lyrics delivery should arrive");
+            assert!(delivered.lyrics.is_none());
+        }
+        let fetches = server
+            .hit_endpoints()
+            .iter()
+            .filter(|e| *e == "getLyricsBySongId")
+            .count();
+        assert_eq!(fetches, 2);
     }
 
     fn extension(name: &str) -> bs::OpenSubsonicExtension {

@@ -53,8 +53,9 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config: Config =
-        blackbird_shared::config::load().map_err(|e| anyhow::anyhow!("failed to {e}"))?;
+    let config_path = blackbird_shared::config::path();
+    let config: Config = blackbird_shared::config::load_from(&config_path)
+        .map_err(|e| anyhow::anyhow!("failed to {e}"))?;
 
     let (cover_art_loaded_tx, cover_art_loaded_rx) = std::sync::mpsc::channel::<bc::CoverArt>();
     let (lyrics_loaded_tx, lyrics_loaded_rx) = std::sync::mpsc::channel::<bc::LyricsData>();
@@ -64,13 +65,8 @@ fn main() -> anyhow::Result<()> {
     let (track_updated_tx, track_updated_rx) = std::sync::mpsc::channel::<()>();
 
     let logic = bc::Logic::new(bc::LogicArgs {
-        base_url: config.server.base_url.clone(),
-        username: config.server.username.clone(),
-        password: config.server.password.clone(),
-        transcode: config.server.transcode,
-        volume: config.general.volume,
-        apply_replaygain: config.playback.apply_replaygain,
-        replaygain_preamp_db: config.playback.replaygain_preamp_db,
+        server: config.server_settings(),
+        audio: config.audio_settings(),
         sort_order: config.last_playback.sort_order,
         playback_mode: config.last_playback.playback_mode,
         last_playback: config.last_playback.as_track_and_position(),
@@ -110,6 +106,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut app = App::new(
         config,
+        config_path,
         logic,
         playback_rx,
         cover_art_cache,
@@ -507,13 +504,8 @@ fn apply_settings_action(app: &mut App, action: keys::Action) {
     let (settings_action, server_changed) =
         ui::settings::handle_key(&mut app.settings, &mut app.config, action);
     if server_changed {
-        app.config.save();
-        app.logic.reload_library(
-            app.config.server.base_url.clone(),
-            app.config.server.username.clone(),
-            app.config.server.password.clone(),
-            app.config.server.transcode,
-        );
+        app.save_config();
+        app.logic.reload_library(app.config.server_settings());
     }
     // Sync the runtime sidebar order immediately so the next draw reflects
     // component additions/removals without waiting for the next tick.
@@ -523,7 +515,7 @@ fn apply_settings_action(app: &mut App, action: keys::Action) {
     if let Some(sa) = settings_action {
         match sa {
             ui::settings::SettingsAction::ToggleSettings => {
-                app.config.save();
+                app.save_config();
                 app.toggle_settings();
             }
         }
@@ -717,13 +709,8 @@ fn handle_mouse_event(app: &mut App, mouse: &MouseEvent, size: Rect) {
                 let server_changed =
                     ui::settings::handle_mouse_click(&mut app.settings, &mut app.config, y);
                 if server_changed {
-                    app.config.save();
-                    app.logic.reload_library(
-                        app.config.server.base_url.clone(),
-                        app.config.server.username.clone(),
-                        app.config.server.password.clone(),
-                        app.config.server.transcode,
-                    );
+                    app.save_config();
+                    app.logic.reload_library(app.config.server_settings());
                 }
                 return;
             }
@@ -750,16 +737,16 @@ fn handle_mouse_event(app: &mut App, mouse: &MouseEvent, size: Rect) {
             // Save config if the sidebar was being resized.
             if app.lyrics_sidebar_dragging {
                 app.lyrics_sidebar_dragging = false;
-                app.config.save();
+                app.save_config();
             }
             // Save config if a sidebar component boundary was being dragged.
             if app.sidebar_component_drag.take().is_some() {
-                app.config.save();
+                app.save_config();
             }
             // Save config if the settings sidebar border was being dragged.
             if app.settings_sidebar_dragging {
                 app.settings_sidebar_dragging = false;
-                app.config.save();
+                app.save_config();
             }
             ui::library::handle_mouse_up(app);
             // Resolve a pending similar-songs click (sidebar or panel): a

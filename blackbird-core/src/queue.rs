@@ -1,97 +1,127 @@
+//! The playback queue: the precomputed ordering for the current playback
+//! mode, the position within it, the track being loaded, and the audio
+//! cache around it.
+//!
+//! [`QueueState`] keeps its fields private so that the rules tying them
+//! together (request ids, wraparound, the gapless next track) live here.
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use blackbird_state::TrackId;
-use blackbird_subsonic::{ClientResult, ReplayGain};
+use blackbird_subsonic::ClientResult;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 use crate::{
-    AppState, Logic, PlaybackMode, TrackLoadMode,
+    AppState, Logic, PlayPick, PlaybackMode,
     app_state::AppStateError,
+    audio::replaygain_for_track,
+    bs,
+    initial_fetch::Generation,
     library::Library,
     playback_thread::{
-        LogicToPlaybackMessage, PlaybackThreadSendHandle, ReplayGainTrackInfo, TrackPlayback,
+        LogicToPlaybackMessage, PlaybackThreadSendHandle, TrackLoadMode, TrackPlayback,
     },
 };
 
-/// Convenience that reads the track's ReplayGain metadata from the library
-/// and computes the per-track factor/ceiling pair. Returns `None` if the
-/// track is unknown or has no usable gain data.
-///
-/// The returned factor is unconditional — whether it is actually applied is
-/// decided inside the playback thread via a shared atomic toggle, so that
-/// flipping the setting affects the currently playing source.
-pub(crate) fn replaygain_for_track(
-    state: &AppState,
-    track_id: &TrackId,
-) -> Option<ReplayGainTrackInfo> {
-    let track = state.library.track_map.get(track_id)?;
-    compute_replaygain_info(track.replay_gain.as_ref())
+/// How many tracks either side of the current one have their audio kept in
+/// the cache.
+const CACHE_RADIUS: usize = 2;
+
+/// The format tracks are transcoded to when transcoding is enabled.
+const TRANSCODE_FORMAT: &str = "mp3";
+
+/// Identifies a track load, so that a response can tell whether the target
+/// it was loading for has been claimed by a later request since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestId(u64);
+
+impl std::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
-/// Computes the ReplayGain factor and peak-clipping ceiling described by
-/// `replay_gain`.
-///
-/// Returns `None` if no metadata is present or no gain value can be
-/// determined. Prefers album gain over track gain (matching the default of
-/// foobar2000, MPD, and similar players) so that intra-album loudness
-/// relationships are preserved. `baseGain` (if present) is added to the
-/// chosen gain, and `fallbackGain` is used if neither track nor album gain is
-/// available.
-///
-/// The peak-clipping clamp is *not* applied here — it is returned alongside
-/// the factor so the playback thread can recompute the effective gain when
-/// the live preamp changes.
-pub(crate) fn compute_replaygain_info(
-    replay_gain: Option<&ReplayGain>,
-) -> Option<ReplayGainTrackInfo> {
-    let rg = replay_gain?;
-
-    let (gain_db, peak) = match (rg.album_gain, rg.track_gain) {
-        (Some(g), _) => (g, rg.album_peak.or(rg.track_peak)),
-        (None, Some(g)) => (g, rg.track_peak.or(rg.album_peak)),
-        (None, None) => (rg.fallback_gain?, rg.album_peak.or(rg.track_peak)),
-    };
-
-    let total_db = gain_db + rg.base_gain.unwrap_or(0.0);
-    let factor = 10f32.powf(total_db / 20.0);
-    let inv_peak = peak
-        .filter(|p| *p > 0.0)
-        .map(|p| 1.0 / p)
-        .unwrap_or(f32::INFINITY);
-
-    Some(ReplayGainTrackInfo { factor, inv_peak })
+/// What a track load is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadIntent {
+    /// Hand the track to the playback thread in the given mode, if it is
+    /// still the target when it arrives.
+    Playback(TrackLoadMode),
+    /// Only fill the audio cache.
+    Prefetch,
 }
 
-/// How a loaded track should be handled after streaming.
-pub(crate) enum TrackLoadBehavior {
-    /// Play the track immediately.
-    Play,
-    /// Cache only, don't send to the playback thread.
-    CacheOnly,
-    /// Load into the playback thread paused at the given position.
-    Paused(Duration),
+/// Which way to move between groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupDirection {
+    Next,
+    Previous,
 }
 
-// Queue-specific state stored under AppState.
+/// A window of the queue around the current track, in playback order. The
+/// queue wraps around, so a short queue can show a track on both sides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueWindow {
+    tracks: Vec<TrackId>,
+    current: Option<usize>,
+}
+
+impl QueueWindow {
+    /// The tracks in the window, in playback order.
+    pub fn tracks(&self) -> &[TrackId] {
+        &self.tracks
+    }
+
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&TrackId> {
+        self.tracks.get(index)
+    }
+
+    /// The position of the current track within the window, or `None` if the
+    /// queue is empty.
+    pub fn current_index(&self) -> Option<usize> {
+        self.current
+    }
+
+    /// The current track, or `None` if the queue is empty.
+    pub fn current(&self) -> Option<&TrackId> {
+        self.current.map(|index| &self.tracks[index])
+    }
+}
+
+/// The queue's part of the [`AppState`].
 pub struct QueueState {
-    pub shuffle_seed: u64,
-    pub audio_cache: HashMap<TrackId, Vec<u8>>,
-    pub pending_audio_requests: HashMap<TrackId, u64>,
-    pub request_counter: u64,
-    pub current_target: Option<TrackId>,
-    pub current_target_request_id: Option<u64>,
-    pub pending_skip_after_error: bool,
-    pub group_shuffle_seed: u64,
-    pub next_track_appended: Option<TrackId>,
-
+    shuffle_seed: u64,
+    group_shuffle_seed: u64,
+    audio_cache: HashMap<TrackId, Vec<u8>>,
+    /// The tracks being downloaded, with the request that is downloading each.
+    pending_audio_requests: HashMap<TrackId, RequestId>,
+    request_counter: u64,
+    /// The track that should be playing, once it has loaded.
+    current_target: Option<TrackId>,
+    /// The request that claimed `current_target`. A gapless transition moves
+    /// the target on without a new claim.
+    current_target_request_id: Option<RequestId>,
+    /// Set when the target failed to load, so that `Logic::update` skips to
+    /// the next track. Load responses are handled on a task without access to
+    /// `Logic`.
+    pending_skip_after_error: bool,
+    /// The track staged on the playback thread for gapless playback.
+    next_track_appended: Option<TrackId>,
     /// The precomputed full playback ordering for the current mode.
-    pub ordered_tracks: Vec<TrackId>,
+    ordered_tracks: Vec<TrackId>,
     /// The index of the currently playing track within `ordered_tracks`.
-    pub current_index: usize,
+    current_index: usize,
 }
 
 impl Default for QueueState {
@@ -121,453 +151,274 @@ impl QueueState {
         }
     }
 
-    /// Rotates the seed used by `mode`'s shuffle axis, if any. Track-shuffle
-    /// modes bump `shuffle_seed`; group-shuffle modes bump `group_shuffle_seed`;
-    /// non-shuffle modes are left untouched. Returns `true` if a seed was
-    /// rotated, so callers can decide whether a queue recompute is warranted.
-    pub(crate) fn bump_shuffle_seed_for_mode(&mut self, mode: PlaybackMode) -> bool {
+    /// The full playback ordering for the current mode.
+    pub fn ordered_tracks(&self) -> &[TrackId] {
+        &self.ordered_tracks
+    }
+
+    /// The index of the current track within [`Self::ordered_tracks`].
+    pub fn current_index(&self) -> usize {
+        self.current_index
+    }
+
+    /// The track that should be playing, once it has loaded.
+    pub fn current_target(&self) -> Option<&TrackId> {
+        self.current_target.as_ref()
+    }
+
+    /// The window of up to `radius` tracks either side of the current track.
+    pub fn window(&self, radius: usize) -> QueueWindow {
+        let len = self.ordered_tracks.len();
+        if len == 0 {
+            return QueueWindow::default();
+        }
+        let index = self.current_index.min(len - 1);
+        let reach = radius.min(len - 1);
+        let first = index + len - reach;
+        QueueWindow {
+            tracks: (0..=2 * reach)
+                .map(|offset| self.ordered_tracks[(first + offset) % len].clone())
+                .collect(),
+            current: Some(reach),
+        }
+    }
+
+    /// Replaces the ordering, for tests that need a particular queue.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_order(&mut self, tracks: Vec<TrackId>, current_index: usize) {
+        self.ordered_tracks = tracks;
+        self.current_index = current_index;
+    }
+
+    /// The index after the current one, wrapping around.
+    fn next_index(&self) -> Option<usize> {
+        let len = self.ordered_tracks.len();
+        (len > 0).then(|| (self.current_index + 1) % len)
+    }
+
+    /// The index before the current one, wrapping around.
+    fn previous_index(&self) -> Option<usize> {
+        let len = self.ordered_tracks.len();
+        (len > 0).then(|| (self.current_index + len - 1) % len)
+    }
+
+    /// The track after the current one, wrapping around.
+    pub(crate) fn next_track(&self) -> Option<&TrackId> {
+        self.next_index().map(|index| &self.ordered_tracks[index])
+    }
+
+    /// Moves to the track at `index` and returns it.
+    fn move_to(&mut self, index: usize) -> TrackId {
+        self.current_index = index;
+        self.ordered_tracks[index].clone()
+    }
+
+    /// Whether advancing would wrap back to the start of the queue.
+    fn advance_wraps(&self) -> bool {
+        self.next_index() == Some(0)
+    }
+
+    fn next_request_id(&mut self) -> RequestId {
+        self.request_counter = self.request_counter.wrapping_add(1);
+        RequestId(self.request_counter)
+    }
+
+    /// Makes `track_id` the track that should be playing, and returns the
+    /// request id that the load for it must present.
+    pub(crate) fn claim_target(&mut self, track_id: TrackId) -> RequestId {
+        let request_id = self.next_request_id();
+        self.current_target = Some(track_id);
+        self.current_target_request_id = Some(request_id);
+        request_id
+    }
+
+    /// The claimed target and the request that claimed it.
+    pub(crate) fn claimed_target(&self) -> Option<(TrackId, RequestId)> {
+        Some((
+            self.current_target.clone()?,
+            self.current_target_request_id?,
+        ))
+    }
+
+    /// Records that `request_id` is downloading `track_id`, so that the
+    /// prefetch doesn't request it again meanwhile.
+    pub(crate) fn begin_load(&mut self, track_id: TrackId, request_id: RequestId) {
+        self.pending_audio_requests.insert(track_id, request_id);
+    }
+
+    /// Forgets the gapless next track. The returned message must be sent to
+    /// the playback thread, which drops the track it staged.
+    #[must_use = "the playback thread must be told to drop its staged track"]
+    pub(crate) fn invalidate_next(&mut self) -> LogicToPlaybackMessage {
+        self.next_track_appended = None;
+        LogicToPlaybackMessage::ClearQueuedNextTracks
+    }
+
+    /// Updates the queue for `track_id` having started on the playback
+    /// thread.
+    pub(crate) fn track_started(&mut self, track_id: &TrackId) {
+        self.current_target = Some(track_id.clone());
+        // A gapless transition moves to the next track without going through
+        // `schedule_next_track`, so the index has to catch up.
+        if let Some(next) = self.next_index()
+            && self.ordered_tracks[next] == *track_id
+        {
+            self.current_index = next;
+        }
+        // The staged next track has either just become the current one or
+        // been dropped by the load that started this track, so the playback
+        // thread has nothing staged.
+        self.next_track_appended = None;
+    }
+
+    /// Rotates the seed used by `mode`'s shuffle axis, if any.
+    fn bump_shuffle_seed_for_mode(&mut self, mode: PlaybackMode) {
         match mode {
             PlaybackMode::Shuffle | PlaybackMode::LikedShuffle => {
                 self.shuffle_seed = next_seed(self.shuffle_seed);
-                true
             }
             PlaybackMode::GroupShuffle | PlaybackMode::LikedGroupShuffle => {
                 self.group_shuffle_seed = next_seed(self.group_shuffle_seed);
-                true
             }
-            PlaybackMode::Sequential | PlaybackMode::RepeatOne | PlaybackMode::GroupRepeat => false,
+            PlaybackMode::Sequential | PlaybackMode::RepeatOne | PlaybackMode::GroupRepeat => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_request(&self, track_id: &TrackId) -> Option<RequestId> {
+        self.pending_audio_requests.get(track_id).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_requests(&self) -> bool {
+        !self.pending_audio_requests.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_request_id(&self) -> Option<RequestId> {
+        self.current_target_request_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_track_appended(&self) -> Option<&TrackId> {
+        self.next_track_appended.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_track_appended(&mut self, track_id: TrackId) {
+        self.next_track_appended = Some(track_id);
+    }
+}
+
+/// Builds the playback payload for `track_id`, attaching its ReplayGain.
+fn playback_for(library: &Library, track_id: TrackId, data: Vec<u8>) -> TrackPlayback {
+    let replaygain = replaygain_for_track(library, &track_id);
+    TrackPlayback {
+        track_id,
+        data,
+        replaygain,
+    }
+}
+
+/// Downloads tracks and hands the responses to the queue. Shared by the
+/// queue's own loads and the restore of the last session's track.
+#[derive(Clone)]
+pub(crate) struct TrackLoader {
+    pub client: Arc<bs::Client>,
+    pub transcode: bool,
+    pub state: Arc<RwLock<AppState>>,
+    pub playback_tx: PlaybackThreadSendHandle,
+    /// Loads stop touching the state once the server settings change.
+    pub generation: Generation,
+}
+
+impl TrackLoader {
+    /// Downloads `track_id` for `request_id`, which must already be
+    /// registered with [`QueueState::begin_load`], and applies the response.
+    pub async fn load(self, track_id: TrackId, request_id: RequestId, intent: LoadIntent) {
+        tracing::debug!("Starting load request for {track_id} (req_id={request_id})");
+        let format = self.transcode.then(|| TRANSCODE_FORMAT.to_string());
+        let response = self.client.stream(track_id.0.as_str(), format, None).await;
+        let message = {
+            let mut st = self.state.write().unwrap();
+            if !self.generation.is_current() {
+                return;
+            }
+            apply_load_response(&mut st, response, &track_id, request_id, intent)
+        };
+        if let Some(message) = message {
+            self.playback_tx.send(message);
         }
     }
 }
 
-impl Logic {
-    pub(super) fn handle_track_end_advance(&self) {
-        let mode = self.get_playback_mode();
-        tracing::debug!("End-of-track advance handling; mode={:?}", mode);
-        match mode {
-            PlaybackMode::RepeatOne => {
-                if let Some(current) = self.get_playing_track_id() {
-                    tracing::debug!("RepeatOne: replaying current track {}", current.0);
-                    self.schedule_play_track(&current);
-                }
-            }
-            _ => {
-                self.schedule_next_track();
-            }
-        }
-    }
-
-    pub(super) fn schedule_next_track(&self) {
-        // If advancing would wrap the queue back to the start, rotate the
-        // shuffle seed and recompute so the next pass plays a fresh order
-        // rather than replaying the previous permutation verbatim. The
-        // recompute anchors on the currently playing track, leaving the
-        // index pointing at it before we advance off of it below.
-        let (mode, will_wrap, current_tid) = {
-            let st = self.read_state();
-            let len = st.queue.ordered_tracks.len();
-            let will_wrap = len > 0 && st.queue.current_index + 1 >= len;
-            let cur = st.queue.ordered_tracks.get(st.queue.current_index).cloned();
-            (st.playback_mode, will_wrap, cur)
-        };
-        if will_wrap {
-            let bumped = self.write_state().queue.bump_shuffle_seed_for_mode(mode);
-            if bumped {
-                self.recompute_queue(current_tid.as_ref());
-            }
-        }
-
-        if let Some(next) = self.compute_next_track_id() {
-            tracing::debug!("Advancing to next track {}", next.0);
-            // Advance the index before scheduling.
-            {
-                let mut st = self.write_state();
-                let len = st.queue.ordered_tracks.len();
-                if len > 0 {
-                    st.queue.current_index = (st.queue.current_index + 1) % len;
-                }
-            }
-            self.schedule_play_track(&next);
-        } else {
-            tracing::warn!("No next track available to advance to");
-        }
-    }
-
-    pub(super) fn schedule_previous_track(&self) {
-        if let Some(prev) = self.compute_previous_track_id() {
-            tracing::debug!("Advancing to previous track {}", prev.0);
-            // Decrement the index before scheduling.
-            {
-                let mut st = self.write_state();
-                let len = st.queue.ordered_tracks.len();
-                if len > 0 {
-                    st.queue.current_index = (st.queue.current_index + len - 1) % len;
-                }
-            }
-            self.schedule_play_track(&prev);
-        } else {
-            tracing::warn!("No previous track available to advance to");
-        }
-    }
-
-    pub(super) fn schedule_play_track(&self, track_id: &TrackId) {
-        // The library can be browsed from the cache without a server, but
-        // nothing can be played; say so rather than loading forever.
-        {
-            let mut st = self.write_state();
-            if let Some(error) = st.server_unreachable.clone() {
-                st.error = Some(AppStateError::PlaybackUnavailable { error });
-                return;
-            }
-        }
-
-        self.write_state().last_requested_track_for_ui_scroll = Some(track_id.clone());
-
-        // Set target and show loading indicator.
-        let req_id = {
-            let mut st = self.write_state();
-            st.started_loading_track = Some(std::time::Instant::now());
-            st.queue.current_target = Some(track_id.clone());
-            st.queue.request_counter = st.queue.request_counter.wrapping_add(1);
-
-            let req_id = st.queue.request_counter;
-            st.queue.current_target_request_id = Some(req_id);
-
-            // Reset gapless playback state since we're manually changing tracks.
-            st.queue.next_track_appended = None;
-
-            tracing::debug!("Scheduling track {} (req_id={})", track_id, req_id);
-            req_id
-        };
-
-        // If already cached, play immediately.
-        let cached = {
-            let st = self.read_state();
-            st.queue.audio_cache.get(track_id).cloned().map(|data| {
-                let replaygain = replaygain_for_track(&st, track_id);
-                TrackPlayback {
-                    track_id: track_id.clone(),
-                    data,
-                    replaygain,
-                }
-            })
-        };
-        if let Some(track) = cached {
-            tracing::debug!("Playing from cache: {}", track_id);
-            self.send_to_playback(LogicToPlaybackMessage::LoadTrack {
-                track,
-                mode: TrackLoadMode::Play,
-            });
-        } else {
-            tracing::debug!("Loading track {} (req_id={})", track_id, req_id);
-            self.load_track_internal(track_id.clone(), req_id, TrackLoadBehavior::Play);
-        }
-
-        // Also ensure nearby cache is populated.
-        self.ensure_cache_window();
-    }
-
-    /// Loads the current target if it was requested before the playback
-    /// thread existed, which `load_track_internal` can't do. Called once the
-    /// playback thread is available.
-    pub(super) fn load_pending_target(&self) {
-        let pending = {
-            let st = self.read_state();
-            match (
-                st.started_loading_track,
-                &st.queue.current_target,
-                st.queue.current_target_request_id,
-            ) {
-                (Some(_), Some(track_id), Some(request_id))
-                    if !st.queue.pending_audio_requests.contains_key(track_id)
-                        && !st.queue.audio_cache.contains_key(track_id) =>
-                {
-                    Some((track_id.clone(), request_id))
-                }
-                _ => None,
-            }
-        };
-        if let Some((track_id, request_id)) = pending {
-            tracing::debug!("Loading {track_id}, requested before playback was available");
-            self.load_track_internal(track_id, request_id, TrackLoadBehavior::Play);
-        }
-    }
-
-    pub(super) fn load_track_internal(
-        &self,
-        track_id: TrackId,
-        request_id: u64,
-        behavior: TrackLoadBehavior,
-    ) {
-        let Some(ref pt) = self.playback_thread else {
-            return;
-        };
-        let client = self.client.clone();
-        let state = self.state.clone();
-        let playback_tx = pt.send_handle();
-        let transcode = self.transcode;
-
-        state
-            .write()
-            .unwrap()
-            .queue
-            .pending_audio_requests
-            .insert(track_id.clone(), request_id);
-
-        self.tokio_thread.spawn(async move {
-            tracing::debug!(
-                "Starting load request for {} (req_id={})",
-                track_id,
-                request_id
-            );
-            let response = client
-                .stream(
-                    track_id.0.as_str(),
-                    transcode.then(|| "mp3".to_string()),
-                    None,
-                )
-                .await;
-            handle_load_response(response, state, playback_tx, track_id, request_id, behavior);
-        });
-    }
-
-    pub(super) fn schedule_next_group(&self) {
-        let target = {
-            let st = self.read_state();
-            find_next_group_start(&st).map(|idx| (idx, st.queue.ordered_tracks[idx].clone()))
-        };
-        self.play_group_target("next", target);
-    }
-
-    pub(super) fn schedule_previous_group(&self) {
-        let target = {
-            let st = self.read_state();
-            find_previous_group_start(&st).map(|idx| (idx, st.queue.ordered_tracks[idx].clone()))
-        };
-        self.play_group_target("previous", target);
-    }
-
-    fn play_group_target(&self, direction: &str, target: Option<(usize, TrackId)>) {
-        if let Some((idx, track_id)) = target {
-            tracing::debug!("Advancing to {direction} group, track {}", track_id);
-            self.write_state().queue.current_index = idx;
-            self.schedule_play_track(&track_id);
-        }
-    }
-
-    pub(super) fn compute_next_track_id(&self) -> Option<TrackId> {
-        let st = self.read_state();
-        let ordered = &st.queue.ordered_tracks;
-        if ordered.is_empty() {
-            return None;
-        }
-        let next_index = (st.queue.current_index + 1) % ordered.len();
-        Some(ordered[next_index].clone())
-    }
-
-    pub(super) fn compute_previous_track_id(&self) -> Option<TrackId> {
-        let st = self.read_state();
-        let ordered = &st.queue.ordered_tracks;
-        if ordered.is_empty() {
-            return None;
-        }
-        let prev_index = (st.queue.current_index + ordered.len() - 1) % ordered.len();
-        Some(ordered[prev_index].clone())
-    }
-
-    /// Ensures that the audio cache contains tracks surrounding the current queue position.
-    pub(super) fn ensure_cache_window(&self) {
-        let window = {
-            let st = self.read_state();
-            // An empty queue means that the library hasn't loaded yet (e.g. a
-            // restored track started before the library walk finished). Keep
-            // the cache as-is rather than evicting that track's audio; the
-            // window is established once the library is populated.
-            if st.queue.ordered_tracks.is_empty() {
-                return;
-            }
-            compute_window_from_queue(&st.queue, 2)
-        };
-
-        self.write_state()
-            .queue
-            .audio_cache
-            .retain(|key, _| window.contains(key));
-
-        // Prefetch in window order.
-        let mut scheduled = 0usize;
-        for sid in &window {
-            let already = {
-                let st = self.read_state();
-                st.queue.audio_cache.contains_key(sid)
-                    || st.queue.pending_audio_requests.contains_key(sid)
-            };
-            if !already {
-                let req_id = {
-                    let mut st = self.write_state();
-                    st.queue.request_counter = st.queue.request_counter.wrapping_add(1);
-                    st.queue.request_counter
-                };
-                self.load_track_internal(sid.clone(), req_id, TrackLoadBehavior::CacheOnly);
-                scheduled += 1;
-            }
-        }
-        tracing::debug!(
-            "Cache window ensured around index {}: scheduled={}",
-            self.read_state().queue.current_index,
-            scheduled
-        );
-    }
-
-    /// Recomputes the playback queue ordering for the current mode
-    /// and sets `current_index` to the position of `current_track` (or 0 if not found).
-    pub fn recompute_queue(&self, current_track: Option<&TrackId>) {
-        let mut st = self.write_state();
-        recompute_queue_on_state(&mut st, current_track);
-    }
-
-    /// Returns (tracks_before, current_track, tracks_after) by slicing `ordered_tracks`
-    /// around `current_index`, limited to `radius` entries in each direction.
-    pub fn get_queue_window(&self, radius: usize) -> (Vec<TrackId>, Option<TrackId>, Vec<TrackId>) {
-        let st = self.read_state();
-        let ordered = &st.queue.ordered_tracks;
-        if ordered.is_empty() {
-            return (vec![], None, vec![]);
-        }
-
-        let idx = st.queue.current_index.min(ordered.len() - 1);
-        let current = Some(ordered[idx].clone());
-
-        let len = ordered.len();
-        let mut before = Vec::with_capacity(radius);
-        let mut after = Vec::with_capacity(radius);
-
-        for i in 1..=radius {
-            if i >= len {
-                break;
-            }
-            let prev_idx = (idx + len - i) % len;
-            before.push(ordered[prev_idx].clone());
-        }
-        before.reverse();
-
-        for i in 1..=radius {
-            if i >= len {
-                break;
-            }
-            let next_idx = (idx + i) % len;
-            after.push(ordered[next_idx].clone());
-        }
-
-        (before, current, after)
-    }
-}
-
-pub(crate) fn handle_load_response(
+/// Applies the response to a load of `track_id` by `request_id`, returning
+/// the message to send to the playback thread, if any.
+fn apply_load_response(
+    st: &mut AppState,
     response: ClientResult<Vec<u8>>,
-    state: Arc<RwLock<AppState>>,
-    playback_tx: PlaybackThreadSendHandle,
-    track_id: TrackId,
-    request_id: u64,
-    behavior: TrackLoadBehavior,
-) {
+    track_id: &TrackId,
+    request_id: RequestId,
+    intent: LoadIntent,
+) -> Option<LogicToPlaybackMessage> {
+    // Forget the request either way, so that the track can be requested again.
+    st.queue.pending_audio_requests.remove(track_id);
     match response {
         Ok(data) => {
-            let (is_current_target, replaygain) = {
-                let mut st = state.write().unwrap();
-                st.queue.audio_cache.insert(track_id.clone(), data.clone());
-                let is_current = st.queue.current_target.as_ref() == Some(&track_id);
-                let replaygain = replaygain_for_track(&st, &track_id);
-                (is_current, replaygain)
-            };
-
-            match behavior {
-                TrackLoadBehavior::Play if is_current_target => {
+            let is_current_target = st.queue.current_target.as_ref() == Some(track_id);
+            let message = match intent {
+                LoadIntent::Playback(mode) if is_current_target => {
                     tracing::debug!(
-                        "Load complete and current: playing {} (req_id={})",
-                        track_id,
-                        request_id
+                        "Load complete and current: loading {track_id} as {mode:?} (req_id={request_id})"
                     );
-                    playback_tx.send(LogicToPlaybackMessage::LoadTrack {
-                        track: TrackPlayback {
-                            track_id: track_id.clone(),
-                            data,
-                            replaygain,
-                        },
-                        mode: TrackLoadMode::Play,
-                    });
-                }
-                TrackLoadBehavior::Paused(position) if is_current_target => {
-                    tracing::debug!(
-                        "Load complete and current: loading paused {} (req_id={})",
-                        track_id,
-                        request_id
-                    );
-                    playback_tx.send(LogicToPlaybackMessage::LoadTrack {
-                        track: TrackPlayback {
-                            track_id: track_id.clone(),
-                            data,
-                            replaygain,
-                        },
-                        mode: TrackLoadMode::Paused(position),
-                    });
+                    Some(LogicToPlaybackMessage::LoadTrack {
+                        track: playback_for(&st.library, track_id.clone(), data.clone()),
+                        mode,
+                    })
                 }
                 _ => {
                     tracing::debug!(
                         "Load complete but not sending to playback for {track_id} (req_id={request_id})"
                     );
+                    None
                 }
-            }
-
-            state
-                .write()
-                .unwrap()
-                .queue
-                .pending_audio_requests
-                .remove(&track_id);
+            };
+            st.queue.audio_cache.insert(track_id.clone(), data);
+            message
         }
         Err(e) => {
-            let mut st = state.write().unwrap();
-            // Forget the request, so that the track can be requested again.
-            st.queue.pending_audio_requests.remove(&track_id);
-            let is_current = st
-                .queue
-                .current_target_request_id
-                .is_some_and(|rid| rid == request_id)
-                && st.queue.current_target.as_ref() == Some(&track_id);
-
-            if is_current {
-                tracing::warn!(
-                    "Load error for current target {track_id} (req_id={request_id}): {}",
-                    e.to_string()
-                );
-                st.error = Some(AppStateError::LoadTrackFailed {
-                    track_id: track_id.clone(),
-                    error: e.to_string(),
-                });
-                match behavior {
-                    // A paused load is a restore of the last session's track.
-                    // Skipping ahead would start playing a track the user never
-                    // picked, so leave nothing loaded instead.
-                    TrackLoadBehavior::Paused(_) => {
-                        release_target(&mut st, &track_id, request_id);
-                    }
-                    TrackLoadBehavior::Play | TrackLoadBehavior::CacheOnly => {
-                        st.queue.pending_skip_after_error = true;
-                    }
-                }
-            } else {
+            let is_current = st.queue.current_target_request_id == Some(request_id)
+                && st.queue.current_target.as_ref() == Some(track_id);
+            if !is_current {
                 tracing::debug!(
                     "Load error for stale/non-current {track_id} (req_id={request_id}): {e}"
                 );
+                return None;
             }
+            tracing::warn!("Load error for current target {track_id} (req_id={request_id}): {e}");
+            st.error = Some(AppStateError::LoadTrackFailed {
+                track_id: track_id.clone(),
+                error: e.to_string(),
+            });
+            match intent {
+                // A paused load is a restore of the last session's track.
+                // Skipping ahead would start playing a track the user never
+                // picked, so leave nothing loaded instead.
+                LoadIntent::Playback(TrackLoadMode::Paused(_)) => {
+                    release_target(st, track_id, request_id);
+                }
+                LoadIntent::Playback(TrackLoadMode::Play) | LoadIntent::Prefetch => {
+                    st.queue.pending_skip_after_error = true;
+                }
+            }
+            None
         }
     }
 }
 
 /// Releases the queue target `track_id`, claimed by `request_id`, unless
 /// something else has claimed the target since.
-pub(crate) fn release_target(st: &mut AppState, track_id: &TrackId, request_id: u64) {
+pub(crate) fn release_target(st: &mut AppState, track_id: &TrackId, request_id: RequestId) {
     if st.queue.current_target_request_id != Some(request_id)
         || st.queue.current_target.as_ref() != Some(track_id)
     {
@@ -586,11 +437,13 @@ pub(crate) fn release_target(st: &mut AppState, track_id: &TrackId, request_id: 
 
 /// Recomputes the queue ordering on a mutable `AppState` reference.
 /// Useful when the state write lock is already held (e.g. during `initial_fetch`).
-pub fn recompute_queue_on_state(st: &mut AppState, current_track: Option<&TrackId>) {
+///
+/// The gapless next track may no longer follow the current one afterwards;
+/// callers that have a playback thread must invalidate it.
+pub(crate) fn recompute_queue_on_state(st: &mut AppState, current_track: Option<&TrackId>) {
     st.queue.ordered_tracks =
         compute_full_ordering(&st.library, st.playback_mode, &st.queue, current_track);
 
-    // Set current_index to the position of current_track (or 0 if not found).
     // If the current track isn't in the ordering (e.g. switching to LikedGroupShuffle
     // from a track not in any liked group), prepend it so that the queue accurately
     // reflects what's playing. It naturally falls behind once the user advances.
@@ -611,6 +464,362 @@ pub fn recompute_queue_on_state(st: &mut AppState, current_track: Option<&TrackI
         st.queue.ordered_tracks.len(),
         st.queue.current_index,
     );
+}
+
+/// Rotates the shuffle seed for the current mode and recomputes the queue
+/// around `anchor`, so that a shuffle mode plays a fresh permutation.
+fn reshuffle_on_state(st: &mut AppState, anchor: Option<&TrackId>) {
+    let mode = st.playback_mode;
+    st.queue.bump_shuffle_seed_for_mode(mode);
+    recompute_queue_on_state(st, anchor);
+}
+
+impl Logic {
+    pub(super) fn handle_track_end_advance(&self) {
+        let mode = self.get_playback_mode();
+        tracing::debug!("End-of-track advance handling; mode={:?}", mode);
+        match mode {
+            PlaybackMode::RepeatOne => {
+                if let Some(current) = self.get_playing_track_id() {
+                    tracing::debug!("RepeatOne: replaying current track {current}");
+                    self.schedule_play_track(&current);
+                }
+            }
+            _ => {
+                self.schedule_next_track();
+            }
+        }
+    }
+
+    pub(super) fn schedule_next_track(&self) {
+        let next = {
+            let mut st = self.write_state();
+            // If advancing would wrap the queue back to the start, reshuffle
+            // so that the next pass plays a fresh order rather than replaying
+            // the previous permutation verbatim. The recompute anchors on the
+            // current track, leaving the index pointing at it.
+            if st.queue.advance_wraps() {
+                let current = st.queue.ordered_tracks.get(st.queue.current_index).cloned();
+                reshuffle_on_state(&mut st, current.as_ref());
+            }
+            st.queue.next_index().map(|index| st.queue.move_to(index))
+        };
+        match next {
+            Some(next) => {
+                tracing::debug!("Advancing to next track {next}");
+                self.schedule_play_track(&next);
+            }
+            None => tracing::warn!("No next track available to advance to"),
+        }
+    }
+
+    pub(super) fn schedule_previous_track(&self) {
+        let previous = {
+            let mut st = self.write_state();
+            st.queue
+                .previous_index()
+                .map(|index| st.queue.move_to(index))
+        };
+        match previous {
+            Some(previous) => {
+                tracing::debug!("Advancing to previous track {previous}");
+                self.schedule_play_track(&previous);
+            }
+            None => tracing::warn!("No previous track available to advance to"),
+        }
+    }
+
+    pub(super) fn schedule_group(&self, direction: GroupDirection) {
+        let target = {
+            let mut st = self.write_state();
+            let index = match direction {
+                GroupDirection::Next => find_next_group_start(&st),
+                GroupDirection::Previous => find_previous_group_start(&st),
+            };
+            index.map(|index| st.queue.move_to(index))
+        };
+        if let Some(track_id) = target {
+            tracing::debug!("Advancing to {direction:?} group, track {track_id}");
+            self.schedule_play_track(&track_id);
+        }
+    }
+
+    pub(super) fn schedule_play_track(&self, track_id: &TrackId) {
+        let (request_id, cached, clear_next) = {
+            let mut st = self.write_state();
+            // The library can be browsed from the cache without a server, but
+            // nothing can be played; say so rather than loading forever.
+            if let Some(error) = st.server_unreachable.clone() {
+                st.error = Some(AppStateError::PlaybackUnavailable { error });
+                return;
+            }
+            st.last_requested_track_for_ui_scroll = Some(track_id.clone());
+            st.started_loading_track = Some(Instant::now());
+            let request_id = st.queue.claim_target(track_id.clone());
+            let clear_next = st.queue.invalidate_next();
+            let cached = st
+                .queue
+                .audio_cache
+                .get(track_id)
+                .cloned()
+                .map(|data| playback_for(&st.library, track_id.clone(), data));
+            tracing::debug!("Scheduling track {track_id} (req_id={request_id})");
+            (request_id, cached, clear_next)
+        };
+        self.send_to_playback(clear_next);
+
+        if let Some(track) = cached {
+            tracing::debug!("Playing from cache: {track_id}");
+            self.send_to_playback(LogicToPlaybackMessage::LoadTrack {
+                track,
+                mode: TrackLoadMode::Play,
+            });
+        } else {
+            self.load_track(
+                track_id.clone(),
+                request_id,
+                LoadIntent::Playback(TrackLoadMode::Play),
+            );
+        }
+
+        self.ensure_cache_window();
+    }
+
+    /// Loads the current target if it was requested before the playback
+    /// thread existed, which `load_track` can't do. Called once the playback
+    /// thread is available.
+    pub(super) fn load_pending_target(&self) {
+        let pending = {
+            let st = self.read_state();
+            st.started_loading_track
+                .and(st.queue.claimed_target())
+                .filter(|(track_id, _)| {
+                    !st.queue.pending_audio_requests.contains_key(track_id)
+                        && !st.queue.audio_cache.contains_key(track_id)
+                })
+        };
+        if let Some((track_id, request_id)) = pending {
+            tracing::debug!("Loading {track_id}, requested before playback was available");
+            self.load_track(
+                track_id,
+                request_id,
+                LoadIntent::Playback(TrackLoadMode::Play),
+            );
+        }
+    }
+
+    /// The loader for this session, or `None` if there is no playback thread
+    /// to load tracks for yet.
+    fn track_loader(&self) -> Option<TrackLoader> {
+        let playback_tx = self.playback_thread.as_ref()?.send_handle();
+        Some(TrackLoader {
+            client: self.session.client.clone(),
+            transcode: self.session.transcode,
+            state: self.state.clone(),
+            playback_tx,
+            generation: Generation::current(&self.library_generation),
+        })
+    }
+
+    fn load_track(&self, track_id: TrackId, request_id: RequestId, intent: LoadIntent) {
+        let Some(loader) = self.track_loader() else {
+            return;
+        };
+        self.write_state()
+            .queue
+            .begin_load(track_id.clone(), request_id);
+        self.tokio_thread
+            .spawn(loader.load(track_id, request_id, intent));
+    }
+
+    /// Ensures that the audio cache contains the tracks surrounding the
+    /// current queue position, and nothing else.
+    pub(super) fn ensure_cache_window(&self) {
+        let loader = self.track_loader();
+        let requests = {
+            let mut st = self.write_state();
+            // An empty queue means that the library hasn't loaded yet (e.g. a
+            // restored track started before the library walk finished). Keep
+            // the cache as-is rather than evicting that track's audio; the
+            // window is established once the library is populated.
+            if st.queue.ordered_tracks.is_empty() {
+                return;
+            }
+            let window = st.queue.window(CACHE_RADIUS);
+            st.queue
+                .audio_cache
+                .retain(|track_id, _| window.tracks().contains(track_id));
+
+            let mut requests = vec![];
+            if loader.is_some() {
+                for track_id in window.tracks() {
+                    if st.queue.audio_cache.contains_key(track_id)
+                        || st.queue.pending_audio_requests.contains_key(track_id)
+                    {
+                        continue;
+                    }
+                    let request_id = st.queue.next_request_id();
+                    st.queue.begin_load(track_id.clone(), request_id);
+                    requests.push((track_id.clone(), request_id));
+                }
+            }
+            tracing::debug!(
+                "Cache window ensured around index {}: scheduled={}",
+                st.queue.current_index,
+                requests.len()
+            );
+            requests
+        };
+        if let Some(loader) = loader {
+            for (track_id, request_id) in requests {
+                self.tokio_thread.spawn(loader.clone().load(
+                    track_id,
+                    request_id,
+                    LoadIntent::Prefetch,
+                ));
+            }
+        }
+    }
+
+    /// Stages the next track on the playback thread for gapless playback,
+    /// once its audio is cached and no track change is pending.
+    pub(super) fn append_gapless_next(&self) {
+        let track = {
+            let mut st = self.write_state();
+            let Some(playing) = st
+                .current_track_and_position
+                .as_ref()
+                .map(|t| t.track_id.clone())
+            else {
+                return;
+            };
+            if st.queue.current_target.as_ref() != Some(&playing) {
+                return;
+            }
+            let Some(next_id) = st.queue.next_track().cloned() else {
+                return;
+            };
+            if st.queue.next_track_appended.as_ref() == Some(&next_id) {
+                return;
+            }
+            let Some(data) = st.queue.audio_cache.get(&next_id).cloned() else {
+                return;
+            };
+            st.queue.next_track_appended = Some(next_id.clone());
+            playback_for(&st.library, next_id, data)
+        };
+        tracing::debug!(
+            "Appending next track for gapless playback: {}",
+            track.track_id
+        );
+        self.send_to_playback(LogicToPlaybackMessage::AppendNextTrack(track));
+    }
+
+    /// Re-establishes what depends on the queue after the library was
+    /// replaced, which may have changed the queue.
+    pub(super) fn refresh_after_library_replaced(&self) {
+        let (clear_next, has_target) = {
+            let mut st = self.write_state();
+            (
+                st.queue.invalidate_next(),
+                st.queue.current_target.is_some(),
+            )
+        };
+        self.send_to_playback(clear_next);
+        if has_target {
+            self.ensure_cache_window();
+        }
+    }
+
+    /// Skips to the next track if the target failed to load. Returns whether
+    /// it did.
+    pub(super) fn skip_after_load_error(&self) -> bool {
+        let should_skip = std::mem::take(&mut self.write_state().queue.pending_skip_after_error);
+        if should_skip {
+            self.schedule_next_track();
+        }
+        should_skip
+    }
+
+    /// Recomputes the playback queue ordering for the current mode around
+    /// `current_track`, and drops the gapless next track, which may no longer
+    /// follow it.
+    pub(crate) fn recompute_queue(&self, current_track: Option<&TrackId>) {
+        let clear_next = {
+            let mut st = self.write_state();
+            recompute_queue_on_state(&mut st, current_track);
+            st.queue.invalidate_next()
+        };
+        self.send_to_playback(clear_next);
+    }
+
+    /// Returns the window of up to `radius` tracks either side of the
+    /// current track.
+    pub fn queue_window(&self, radius: usize) -> QueueWindow {
+        self.read_state().queue.window(radius)
+    }
+
+    pub fn set_playback_mode(&self, mode: PlaybackMode) {
+        tracing::debug!("Playback mode set to {mode:?}");
+        let (current_track_id, clear_next) = {
+            let mut st = self.write_state();
+            let mode_changed = st.playback_mode != mode;
+            st.playback_mode = mode;
+            let current_track_id = st
+                .current_track_and_position
+                .as_ref()
+                .map(|t| t.track_id.clone());
+            // Entering a shuffle mode rotates the corresponding seed, so each
+            // shuffle session starts from a fresh permutation rather than the
+            // one left behind by the previous visit.
+            if mode_changed {
+                reshuffle_on_state(&mut st, current_track_id.as_ref());
+            } else {
+                recompute_queue_on_state(&mut st, current_track_id.as_ref());
+            }
+            (current_track_id, st.queue.invalidate_next())
+        };
+        self.send_to_playback(clear_next);
+
+        if current_track_id.is_some() {
+            self.ensure_cache_window();
+        }
+    }
+
+    /// Play `track_id`, optionally re-anchoring the queue on it.
+    ///
+    /// `pick` selects how the request relates to the current queue:
+    ///
+    /// - [`PlayPick::Anchor`] — a fresh pick from outside the queue (library,
+    ///   search, similar songs). The queue is recomputed around this track and,
+    ///   for shuffle modes, the seed is rotated so the surrounding order is
+    ///   reshuffled rather than continuing the previous permutation.
+    ///
+    /// - [`PlayPick::Navigate`] — navigation within the existing queue (queue
+    ///   sidebar component / full queue panel). Preserves the ordering and
+    ///   only moves to the track's current position, so next/previous still
+    ///   reach the tracks around it. Picking another track in shuffle mode
+    ///   this way does not strand the previously-playing track. Falls back to
+    ///   [`PlayPick::Anchor`] if the track is not in the current ordering
+    ///   (e.g. the queue changed between press and release).
+    pub fn request_play_track(&self, track_id: &TrackId, pick: PlayPick) {
+        if pick == PlayPick::Navigate {
+            let moved = {
+                let mut st = self.write_state();
+                let position = st.queue.ordered_tracks.iter().position(|t| t == track_id);
+                position.map(|index| st.queue.move_to(index)).is_some()
+            };
+            if moved {
+                self.schedule_play_track(track_id);
+                return;
+            }
+        }
+
+        // Keep the current track playing until the new one is ready, then
+        // re-anchor the queue on it.
+        self.schedule_play_track(track_id);
+        reshuffle_on_state(&mut self.write_state(), Some(track_id));
+    }
 }
 
 /// Computes the full playback ordering for a given mode.
@@ -701,6 +910,9 @@ fn group_at(st: &AppState, idx: usize) -> Option<usize> {
 /// group at `from`. Returns `None` if the entire queue is a single group.
 fn scan_to_group_boundary(st: &AppState, from: usize, direction: isize) -> Option<usize> {
     let len = st.queue.ordered_tracks.len();
+    if len == 0 {
+        return None;
+    }
     let start_group = group_at(st, from);
     for offset in 1..len {
         let idx = (from as isize + direction * offset as isize).rem_euclid(len as isize) as usize;
@@ -740,39 +952,6 @@ fn find_previous_group_start(st: &AppState) -> Option<usize> {
     }
 }
 
-/// Computes a cache window of track IDs around `current_index` in the precomputed queue.
-fn compute_window_from_queue(queue: &QueueState, radius: usize) -> Vec<TrackId> {
-    let ordered = &queue.ordered_tracks;
-    if ordered.is_empty() {
-        return vec![];
-    }
-
-    let idx = queue.current_index.min(ordered.len() - 1);
-    let len = ordered.len();
-    let mut out = Vec::with_capacity(1 + radius * 2);
-
-    // Center.
-    out.push(ordered[idx].clone());
-
-    // Previous tracks.
-    for i in 1..=radius {
-        if i >= len {
-            break;
-        }
-        out.push(ordered[(idx + len - i) % len].clone());
-    }
-
-    // Next tracks.
-    for i in 1..=radius {
-        if i >= len {
-            break;
-        }
-        out.push(ordered[(idx + i) % len].clone());
-    }
-
-    out
-}
-
 // Deterministic Fisher–Yates shuffle from a fixed seed. The same seed and
 // input always produce the same permutation, so recomputing the queue
 // against unchanged inputs is stable, while bumping the seed yields a fresh
@@ -795,7 +974,7 @@ fn next_seed(seed: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use blackbird_state::{Group, Track, TrackId};
     use rustc_hash::FxHashMap;
@@ -864,6 +1043,16 @@ mod tests {
         q.shuffle_seed = 42;
         q.group_shuffle_seed = 99;
         q
+    }
+
+    fn ids(names: &[&str]) -> Vec<TrackId> {
+        names.iter().map(|name| TrackId((*name).into())).collect()
+    }
+
+    fn queue_of(names: &[&str], current_index: usize) -> QueueState {
+        let mut queue = make_queue();
+        queue.set_order(ids(names), current_index);
+        queue
     }
 
     #[test]
@@ -1012,17 +1201,18 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_next_previous() {
-        let library = make_library(3, 1);
-        let queue = make_queue();
-        let ordering = compute_full_ordering(&library, PlaybackMode::Sequential, &queue, None);
+    fn next_and_previous_wrap_around() {
+        let last = queue_of(&["a", "b", "c"], 2);
+        assert_eq!(last.next_index(), Some(0));
+        assert!(last.advance_wraps());
 
-        let last_idx = ordering.len() - 1;
-        let next_idx = (last_idx + 1) % ordering.len();
-        assert_eq!(next_idx, 0);
+        let first = queue_of(&["a", "b", "c"], 0);
+        assert_eq!(first.previous_index(), Some(2));
+        assert!(!first.advance_wraps());
 
-        let prev_idx = (ordering.len() - 1) % ordering.len();
-        assert_eq!(prev_idx, last_idx);
+        let empty = make_queue();
+        assert_eq!(empty.next_index(), None);
+        assert_eq!(empty.previous_index(), None);
     }
 
     #[test]
@@ -1068,28 +1258,71 @@ mod tests {
     }
 
     #[test]
-    fn compute_window_from_queue_basic() {
-        let mut queue = make_queue();
-        queue.ordered_tracks = vec![
-            TrackId("a".into()),
-            TrackId("b".into()),
-            TrackId("c".into()),
-            TrackId("d".into()),
-            TrackId("e".into()),
-        ];
-        queue.current_index = 2; // "c"
-
-        let window = compute_window_from_queue(&queue, 2);
-        // Should contain c (center), a, b (prev), d, e (next).
-        assert_eq!(window.len(), 5);
-        assert_eq!(window[0], TrackId("c".into())); // center
+    fn window_surrounds_the_current_track() {
+        let queue = queue_of(&["a", "b", "c", "d", "e", "f"], 2);
+        let window = queue.window(2);
+        assert_eq!(window.tracks(), ids(&["a", "b", "c", "d", "e"]));
+        assert_eq!(window.current_index(), Some(2));
+        assert_eq!(window.current(), Some(&TrackId("c".into())));
     }
 
     #[test]
-    fn compute_window_from_queue_empty() {
-        let queue = make_queue();
-        let window = compute_window_from_queue(&queue, 2);
+    fn window_wraps_around_the_ends() {
+        let queue = queue_of(&["a", "b", "c", "d", "e"], 0);
+        let window = queue.window(2);
+        assert_eq!(window.tracks(), ids(&["d", "e", "a", "b", "c"]));
+        assert_eq!(window.current_index(), Some(2));
+    }
+
+    #[test]
+    fn window_of_a_short_queue_reaches_at_most_the_queue_length() {
+        let queue = queue_of(&["a", "b"], 1);
+        let window = queue.window(2);
+        assert_eq!(window.tracks(), ids(&["a", "b", "a"]));
+        assert_eq!(window.current_index(), Some(1));
+    }
+
+    #[test]
+    fn window_of_an_empty_queue_is_empty() {
+        let window = make_queue().window(2);
         assert!(window.is_empty());
+        assert_eq!(window.current_index(), None);
+        assert_eq!(window.current(), None);
+    }
+
+    #[test]
+    fn gapless_track_start_advances_the_index() {
+        let mut queue = queue_of(&["a", "b", "c"], 0);
+        queue.set_next_track_appended(TrackId("b".into()));
+
+        queue.track_started(&TrackId("b".into()));
+
+        assert_eq!(queue.current_index(), 1);
+        assert_eq!(queue.current_target(), Some(&TrackId("b".into())));
+        assert_eq!(queue.next_track_appended(), None);
+    }
+
+    #[test]
+    fn non_gapless_track_start_keeps_the_index() {
+        let mut queue = queue_of(&["a", "b", "c"], 2);
+        queue.track_started(&TrackId("c".into()));
+        assert_eq!(queue.current_index(), 2);
+    }
+
+    #[test]
+    fn each_claim_gets_a_fresh_request_id() {
+        let mut queue = make_queue();
+        let first = queue.claim_target(TrackId("a".into()));
+        let second = queue.claim_target(TrackId("b".into()));
+        assert_ne!(first, second);
+        assert_eq!(queue.claimed_target(), Some((TrackId("b".into()), second)));
+    }
+
+    #[test]
+    fn group_navigation_on_an_empty_queue_finds_nothing() {
+        let st = AppState::default();
+        assert_eq!(find_next_group_start(&st), None);
+        assert_eq!(find_previous_group_start(&st), None);
     }
 
     #[test]
@@ -1118,7 +1351,7 @@ mod tests {
             let mut queue = make_queue();
             let track_before = queue.shuffle_seed;
             let group_before = queue.group_shuffle_seed;
-            assert!(queue.bump_shuffle_seed_for_mode(mode), "mode {mode:?}");
+            queue.bump_shuffle_seed_for_mode(mode);
             assert_ne!(queue.shuffle_seed, track_before, "mode {mode:?}");
             assert_eq!(queue.group_shuffle_seed, group_before, "mode {mode:?}");
         }
@@ -1130,7 +1363,7 @@ mod tests {
             let mut queue = make_queue();
             let track_before = queue.shuffle_seed;
             let group_before = queue.group_shuffle_seed;
-            assert!(queue.bump_shuffle_seed_for_mode(mode), "mode {mode:?}");
+            queue.bump_shuffle_seed_for_mode(mode);
             assert_eq!(queue.shuffle_seed, track_before, "mode {mode:?}");
             assert_ne!(queue.group_shuffle_seed, group_before, "mode {mode:?}");
         }
@@ -1146,90 +1379,18 @@ mod tests {
             let mut queue = make_queue();
             let track_before = queue.shuffle_seed;
             let group_before = queue.group_shuffle_seed;
-            assert!(!queue.bump_shuffle_seed_for_mode(mode), "mode {mode:?}");
+            queue.bump_shuffle_seed_for_mode(mode);
             assert_eq!(queue.shuffle_seed, track_before, "mode {mode:?}");
             assert_eq!(queue.group_shuffle_seed, group_before, "mode {mode:?}");
         }
     }
 
-    fn approx_eq(a: f32, b: f32) -> bool {
-        (a - b).abs() < 1e-3
-    }
-
-    #[test]
-    fn replaygain_missing_metadata_returns_none() {
-        assert!(compute_replaygain_info(None).is_none());
-    }
-
-    #[test]
-    fn replaygain_prefers_album_gain_over_track_gain() {
-        let rg = ReplayGain {
-            track_gain: Some(-6.0),
-            album_gain: Some(-3.0),
-            ..Default::default()
-        };
-        let info = compute_replaygain_info(Some(&rg)).unwrap();
-        // -3 dB = 10^(-0.15) ≈ 0.708.
-        assert!(approx_eq(info.factor, 0.708));
-        assert!(info.inv_peak.is_infinite());
-    }
-
-    #[test]
-    fn replaygain_falls_back_to_track_gain_when_no_album_gain() {
-        let rg = ReplayGain {
-            track_gain: Some(-6.0),
-            ..Default::default()
-        };
-        let info = compute_replaygain_info(Some(&rg)).unwrap();
-        // -6 dB = 10^(-0.3) ≈ 0.501.
-        assert!(approx_eq(info.factor, 0.501));
-    }
-
-    #[test]
-    fn replaygain_uses_fallback_gain_when_no_track_or_album() {
-        let rg = ReplayGain {
-            fallback_gain: Some(-6.0),
-            ..Default::default()
-        };
-        let info = compute_replaygain_info(Some(&rg)).unwrap();
-        assert!(approx_eq(info.factor, 0.501));
-    }
-
-    #[test]
-    fn replaygain_adds_base_gain() {
-        let rg = ReplayGain {
-            album_gain: Some(-6.0),
-            base_gain: Some(-6.0),
-            ..Default::default()
-        };
-        let info = compute_replaygain_info(Some(&rg)).unwrap();
-        // -12 dB = 10^(-0.6) ≈ 0.251.
-        assert!(approx_eq(info.factor, 0.251));
-    }
-
-    #[test]
-    fn replaygain_reports_inv_peak_without_clamping_factor() {
-        let rg = ReplayGain {
-            album_gain: Some(6.0),
-            album_peak: Some(0.9),
-            ..Default::default()
-        };
-        let info = compute_replaygain_info(Some(&rg)).unwrap();
-        // Factor is returned unclamped so the playback thread can combine it
-        // with the live preamp before clipping protection kicks in.
-        assert!(approx_eq(info.factor, 10f32.powf(0.3)));
-        assert!(approx_eq(info.inv_peak, 1.0 / 0.9));
-    }
-
-    /// Sets up a state where `track_id` is the current target of `request_id`.
-    fn state_targeting(track_id: &TrackId, request_id: u64) -> Arc<RwLock<AppState>> {
+    /// Sets up a state where `track_id` is the current target, being loaded.
+    fn state_targeting(track_id: &TrackId) -> (AppState, RequestId) {
         let mut st = AppState::default();
-        st.queue.current_target = Some(track_id.clone());
-        st.queue.current_target_request_id = Some(request_id);
-        st.queue
-            .pending_audio_requests
-            .insert(track_id.clone(), request_id);
-        Arc::new(RwLock::new(st))
+        let request_id = st.queue.claim_target(track_id.clone());
+        st.queue.begin_load(track_id.clone(), request_id);
+        (st, request_id)
     }
 
     fn load_error() -> ClientResult<Vec<u8>> {
@@ -1242,80 +1403,102 @@ mod tests {
     #[test]
     fn failed_paused_restore_clears_target_without_skipping() {
         let track_id = TrackId("gone".into());
-        let state = state_targeting(&track_id, 7);
-        let (playback_tx, playback_rx) = PlaybackThreadSendHandle::for_test();
+        let (mut st, request_id) = state_targeting(&track_id);
 
-        handle_load_response(
+        let message = apply_load_response(
+            &mut st,
             load_error(),
-            state.clone(),
-            playback_tx,
-            track_id,
-            7,
-            TrackLoadBehavior::Paused(Duration::from_secs(5)),
+            &track_id,
+            request_id,
+            LoadIntent::Playback(TrackLoadMode::Paused(Duration::from_secs(5))),
         );
 
-        let st = state.read().unwrap();
+        assert!(message.is_none());
         assert!(!st.queue.pending_skip_after_error);
-        assert_eq!(st.queue.current_target, None);
-        assert_eq!(st.queue.current_target_request_id, None);
+        assert_eq!(st.queue.claimed_target(), None);
         // The failed request is forgotten, so the track can be requested again.
         assert!(st.queue.pending_audio_requests.is_empty());
         assert!(matches!(
             st.error,
             Some(AppStateError::LoadTrackFailed { .. })
         ));
-        assert!(playback_rx.try_recv().is_err());
     }
 
     #[test]
     fn failed_play_schedules_skip() {
         let track_id = TrackId("broken".into());
-        let state = state_targeting(&track_id, 3);
-        let (playback_tx, _playback_rx) = PlaybackThreadSendHandle::for_test();
+        let (mut st, request_id) = state_targeting(&track_id);
 
-        handle_load_response(
+        apply_load_response(
+            &mut st,
             load_error(),
-            state.clone(),
-            playback_tx,
-            track_id.clone(),
-            3,
-            TrackLoadBehavior::Play,
+            &track_id,
+            request_id,
+            LoadIntent::Playback(TrackLoadMode::Play),
         );
 
-        let st = state.read().unwrap();
         assert!(st.queue.pending_skip_after_error);
-        assert_eq!(st.queue.current_target, Some(track_id));
+        assert_eq!(st.queue.current_target(), Some(&track_id));
+    }
+
+    #[test]
+    fn failed_load_for_a_superseded_claim_is_ignored() {
+        let track_id = TrackId("t".into());
+        let (mut st, stale) = state_targeting(&track_id);
+        st.queue.claim_target(track_id.clone());
+
+        apply_load_response(
+            &mut st,
+            load_error(),
+            &track_id,
+            stale,
+            LoadIntent::Playback(TrackLoadMode::Play),
+        );
+
+        assert!(!st.queue.pending_skip_after_error);
+        assert!(st.error.is_none());
     }
 
     #[test]
     fn successful_paused_restore_loads_paused_at_position() {
         let track_id = TrackId("restored".into());
-        let state = state_targeting(&track_id, 1);
-        let (playback_tx, playback_rx) = PlaybackThreadSendHandle::for_test();
+        let (mut st, request_id) = state_targeting(&track_id);
 
-        handle_load_response(
+        let message = apply_load_response(
+            &mut st,
             Ok(vec![1, 2, 3]),
-            state.clone(),
-            playback_tx,
-            track_id.clone(),
-            1,
-            TrackLoadBehavior::Paused(Duration::from_secs(5)),
+            &track_id,
+            request_id,
+            LoadIntent::Playback(TrackLoadMode::Paused(Duration::from_secs(5))),
         );
 
-        match playback_rx.try_recv() {
-            Ok(LogicToPlaybackMessage::LoadTrack { track, mode }) => {
+        match message {
+            Some(LogicToPlaybackMessage::LoadTrack { track, mode }) => {
                 assert_eq!(track.track_id, track_id);
-                assert!(matches!(mode, TrackLoadMode::Paused(p) if p == Duration::from_secs(5)));
+                assert_eq!(mode, TrackLoadMode::Paused(Duration::from_secs(5)));
             }
             other => panic!("expected a paused load, got {other:?}"),
         }
-        assert!(
-            state
-                .read()
-                .unwrap()
-                .queue
-                .audio_cache
-                .contains_key(&track_id)
+        assert!(st.queue.audio_cache.contains_key(&track_id));
+        assert!(st.queue.pending_audio_requests.is_empty());
+    }
+
+    #[test]
+    fn successful_prefetch_only_fills_the_cache() {
+        let track_id = TrackId("next".into());
+        let mut st = AppState::default();
+        st.queue.claim_target(track_id.clone());
+        let request_id = st.queue.next_request_id();
+
+        let message = apply_load_response(
+            &mut st,
+            Ok(vec![1]),
+            &track_id,
+            request_id,
+            LoadIntent::Prefetch,
         );
+
+        assert!(message.is_none());
+        assert!(st.queue.audio_cache.contains_key(&track_id));
     }
 }
