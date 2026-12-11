@@ -1,18 +1,21 @@
-//! Animated blackbird-themed loading screen for the library content area.
+//! Animated blackbird-themed loading screen for the library content area,
+//! and the error that replaces it when the library can't be loaded.
 //!
 //! Renders a flock of small bird glyphs drifting in a wave pattern,
 //! with the "blackbird" title and track-count status centered below.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use ratatui::{
     Frame,
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
-    text::{Line, Span},
-    widgets::Paragraph,
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::{Paragraph, Wrap},
 };
+
+use crate::keys;
 
 use super::{dim_message, palette::Palette};
 
@@ -71,7 +74,7 @@ pub fn draw(
         return;
     }
 
-    let accent = palette.colors.library.track_name_playing;
+    let accent = palette.colors.general.accent;
     let dim = palette.colors.general.dim;
 
     // Vertical centering: place the block in the middle of the area.
@@ -84,32 +87,73 @@ pub fn draw(
 
     // "blackbird" title, centered below the flock.
     let title_y = top_y + FLOCK_HEIGHT + 1;
-    if title_y < area.y + area.height {
-        let title_area = Rect::new(area.x, title_y, area.width, 1);
-        let title = Paragraph::new(Line::from(Span::styled(
-            "blackbird",
-            Style::default().fg(accent).add_modifier(Modifier::BOLD),
-        )))
-        .centered();
-        frame.render_widget(title, title_area);
-    }
+    let title_area = Rect::new(area.x, title_y, area.width, 1);
+    let title = Paragraph::new(Line::from(Span::styled(
+        "blackbird",
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    )))
+    .centered();
+    frame.render_widget(title, title_area);
 
     // Status line, centered below the title.
-    let status_y = title_y + 1;
-    if status_y < area.y + area.height {
-        let status_area = Rect::new(area.x, status_y, area.width, 1);
-        let status_text = loading_status_text(track_count, index);
-        let status = Paragraph::new(Line::from(Span::styled(
-            status_text,
+    let status_area = Rect::new(area.x, title_y + 1, area.width, 1);
+    let status_text = loading_status_text(track_count, index);
+    let status = Paragraph::new(Line::from(Span::styled(
+        status_text,
+        Style::default().fg(dim),
+    )))
+    .centered();
+    frame.render_widget(status, status_area);
+}
+
+/// Draws a centered error message when the server connection fails,
+/// directing the user to the settings panel or config file.
+pub(crate) fn draw_connection_error(
+    frame: &mut Frame,
+    palette: &Palette,
+    error: &str,
+    config_path: &Path,
+    area: Rect,
+) {
+    let accent = palette.colors.general.accent;
+    let dim = palette.colors.general.dim;
+    let text_color = palette.colors.general.text;
+
+    let lines = vec![
+        Line::from(Span::styled(
+            "connection failed",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            error.to_string(),
+            Style::default().fg(text_color),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Press ", Style::default().fg(dim)),
+            Span::styled(
+                keys::settings_key().to_string(),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " to open settings and check your server configuration.",
+                Style::default().fg(dim),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!("Config file: {}", config_path.display()),
             Style::default().fg(dim),
-        )))
-        .centered();
-        frame.render_widget(status, status_area);
-    }
+        )),
+    ];
+
+    let text = Text::from(lines);
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false }).centered();
+    frame.render_widget(paragraph, area);
 }
 
 /// Renders each bird glyph into the buffer at its animated position.
-fn draw_flock(buf: &mut Buffer, index: u64, color: ratatui::style::Color, cx: u16, area: Rect) {
+fn draw_flock(buf: &mut Buffer, index: u64, color: Color, cx: u16, area: Rect) {
     let index = index as usize;
 
     for (i, &(base_x, base_y)) in FLOCK.iter().enumerate() {

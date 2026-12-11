@@ -11,6 +11,7 @@
 use std::path::Path;
 
 use blackbird_client_shared::{config as shared, style::Style};
+use blackbird_shared::config as shared_config;
 use serde::{Deserialize, Serialize};
 
 /// The TUI's configuration: the shared sections plus [`General`].
@@ -130,7 +131,7 @@ impl Config {
     /// Saves the config to `path`. A failure is logged rather than returned,
     /// as it must not interrupt the session.
     pub fn save_to(&self, path: &Path) {
-        if let Err(e) = blackbird_shared::config::save_to(path, self) {
+        if let Err(e) = shared_config::save_to(path, self) {
             tracing::error!("failed to {e}");
         }
     }
@@ -159,6 +160,8 @@ impl Default for General {
 
 #[cfg(test)]
 mod tests {
+    use blackbird_client_shared::style::GROUPS;
+
     use super::*;
 
     /// A config with a value for every field of every section, plus unknown
@@ -176,6 +179,9 @@ window_width = 1280
 background = [0.015625, 0.5, 0.25]
 text = [0.03125, 0.5, 0.25]
 dim = [0.40625, 0.5, 0.25]
+accent = [0.421875, 0.5, 0.25]
+heart = [0.4375, 0.5, 0.25]
+heart_hovered = [0.453125, 0.5, 0.25]
 
 [style.library]
 album = [0.046875, 0.5, 0.25]
@@ -335,10 +341,7 @@ play = "space"
             config.shared.playback.replaygain_preamp_db,
             default.shared.playback.replaygain_preamp_db
         );
-        for field in blackbird_client_shared::style::GROUPS
-            .iter()
-            .flat_map(|group| group.fields)
-        {
+        for field in GROUPS.iter().flat_map(|group| group.fields) {
             assert!(
                 !field.is_default(config.style()),
                 "{} is left at its default",

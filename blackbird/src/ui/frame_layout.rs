@@ -3,9 +3,8 @@
 //! [`FrameLayout::compute`] plans the whole screen at the start of each draw,
 //! and the result is kept on the app. Every draw function takes its rect from
 //! it, and every mouse event is hit-tested against it, so a click always acts
-//! on what the user saw. Geometry that is only known while drawing (how
-//! tall each settings row is) is written back into [`RowMaps`] by the draw
-//! that knows it; the library keeps the geometry of its last draw itself.
+//! on what the user saw. Geometry that is only known while drawing (where
+//! each library entry or settings row went) is kept by the view that drew it.
 //!
 //! The clickable parts of the screen are kept as regions in drawing order;
 //! [`FrameLayout::hit`] returns the topmost region under a point, which is
@@ -21,7 +20,7 @@ use ratatui::{
 use smallvec::SmallVec;
 
 use crate::{
-    app::{App, FocusedPanel},
+    app::{App, FocusedPanel, Modal},
     keys::Action,
 };
 
@@ -97,47 +96,24 @@ pub(crate) struct SettingsColumn {
     pub column: Rect,
 }
 
-/// The rows of a list as they were last drawn, for mapping a row on screen
-/// back to the item drawn there.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ListRows {
-    /// The area the items were drawn into.
-    pub area: Rect,
-    /// The first item drawn.
-    pub first: usize,
-    /// The height of every item, drawn or not.
-    pub heights: Vec<u16>,
-}
-
-impl ListRows {
-    /// The item drawn at row `y`, with the line of the item that row shows.
-    pub fn item_at(&self, y: u16) -> Option<(usize, u16)> {
-        if y < self.area.y || y >= self.area.bottom() {
-            return None;
-        }
-        let mut row = y - self.area.y;
-        for (index, &height) in self.heights.iter().enumerate().skip(self.first) {
-            if row < height {
-                return Some((index, row));
-            }
-            row -= height;
-        }
-        None
-    }
-}
-
-/// Geometry that is only known while drawing, written by the draw that
-/// knows it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RowMaps {
-    /// The settings list.
-    pub settings: ListRows,
+/// The view the main panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MainView {
+    pub id: ViewId,
+    /// Whether the view is framed, in which case the frame covers the
+    /// whole panel.
+    pub framed: bool,
+    /// Where the view is drawn.
+    pub inner: Rect,
+    /// Whether the view takes input; the library preview beside the
+    /// settings panel is display-only.
+    pub interactive: bool,
 }
 
 /// A clickable part of the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
-    /// The main panel's interactive area (see [`FrameLayout::panel_inner`]).
+    /// The main panel inside its frame (see [`FrameLayout::panel_inner`]).
     MainPanel,
     /// The settings panel.
     Settings,
@@ -205,13 +181,12 @@ pub(crate) struct FrameLayout {
     pub content: MainContent,
     /// The main panel's outer rect.
     pub panel: Rect,
-    /// The main panel's interactive area: inside the frame of a framed
+    /// The main panel's clickable area: inside the frame of a framed
     /// library, else the whole panel.
     pub panel_inner: Rect,
-    /// The view the main panel shows, if it shows one, and the area the
-    /// view is drawn into: the library, the search results, the queue, or
-    /// the logs.
-    pub main_view: Option<(ViewId, Rect)>,
+    /// The view the main panel shows, if it shows one: the library (or its
+    /// preview), the search results, the queue, or the logs.
+    pub main_view: Option<MainView>,
     pub sidebar: Option<SidebarColumn>,
     /// The sidebar components where they are shown (in the sidebar column,
     /// or as the main panel).
@@ -230,7 +205,6 @@ pub(crate) struct FrameLayout {
     /// The quit dialog, when open.
     pub quit_dialog: Option<Rect>,
     pub help_bar: HelpBar,
-    pub rows: RowMaps,
     /// The clickable regions, bottom to top.
     regions: Vec<(Rect, Target)>,
 }
@@ -299,7 +273,11 @@ impl FrameLayout {
             FocusedPanel::Logs => MainContent::Logs,
         };
         let content = match content {
-            MainContent::Library { .. } | MainContent::EmptySidebar if is_loading => {
+            MainContent::Library { .. }
+            | MainContent::LibraryPreview { .. }
+            | MainContent::EmptySidebar
+                if is_loading =>
+            {
                 MainContent::Loading
             }
             content => content,
@@ -310,36 +288,45 @@ impl FrameLayout {
         if !is_loading
             && content.shows_library()
             && app.config.layout().show_inline_lyrics
-            && app.lyrics.has_synced_lyrics()
+            && app
+                .lyrics
+                .has_synced_lyrics(app.logic.get_playing_track_id().as_ref())
         {
             let (rest, lyrics) = layout::split_inline_lyrics(panel);
             panel = rest;
             inline_lyrics = lyrics;
         }
 
-        let panel_inner = match content {
-            MainContent::Library { framed: true }
-            | MainContent::LibraryPreview { framed: true } => Rect::new(
-                panel.x + 1,
-                panel.y + 1,
-                panel.width.saturating_sub(2),
-                panel.height.saturating_sub(2),
-            ),
-            _ => panel,
+        let framed_inner = Block::bordered().inner(panel);
+        let view = |id, framed, interactive| {
+            Some(MainView {
+                id,
+                framed,
+                inner: if framed { framed_inner } else { panel },
+                interactive,
+            })
         };
         let main_view = match content {
-            MainContent::Library { .. } | MainContent::EmptySidebar => {
-                Some((ViewId::Library, panel_inner))
-            }
-            MainContent::Search => Some((ViewId::Search, search::results_rect(panel))),
-            MainContent::Queue => Some((ViewId::Queue, Block::bordered().inner(panel))),
-            MainContent::Logs => Some((ViewId::Logs, Block::bordered().inner(panel))),
-            // The preview beside settings is display-only, the loading
-            // screen hides the library, and the sidebar panel's components
-            // are views of their own.
-            MainContent::LibraryPreview { .. } | MainContent::Loading | MainContent::Sidebar => {
-                None
-            }
+            MainContent::Library { framed } => view(ViewId::Library, framed, true),
+            MainContent::EmptySidebar => view(ViewId::Library, false, true),
+            MainContent::LibraryPreview { framed } => view(ViewId::Library, framed, false),
+            MainContent::Search => view(ViewId::Search, true, true).map(|view| MainView {
+                inner: search::results_area(view.inner),
+                ..view
+            }),
+            MainContent::Queue => view(ViewId::Queue, true, true),
+            MainContent::Logs => view(ViewId::Logs, true, true),
+            // The loading screen hides the library, and the sidebar panel's
+            // components are views of their own.
+            MainContent::Loading | MainContent::Sidebar => None,
+        };
+        let panel_inner = match main_view {
+            Some(MainView {
+                id: ViewId::Library,
+                framed: true,
+                ..
+            }) => framed_inner,
+            _ => panel,
         };
 
         let components_area = match (sidebar, content) {
@@ -368,14 +355,16 @@ impl FrameLayout {
             (!is_loading && app.logic.get_track_display_details().is_some()).then_some(bar);
         let scrub = (!is_loading).then(|| ScrubLayout::new(app, main.scrub_bar));
 
-        let dropdown = app.playback_mode_dropdown.then_some(bar.dropdown);
-        let overlay = app.album_art_overlay.as_ref().map(|overlay| {
-            let aspect_ratio = app
-                .cover_art_cache
-                .aspect_ratio(Some(&overlay.cover_art_id));
-            layout::overlay_rect(main.content, aspect_ratio, cells)
-        });
-        let quit_dialog = app.quit_confirming.then(|| super::quit_dialog_rect(size));
+        let (mut dropdown, mut overlay, mut quit_dialog) = (None, None, None);
+        match app.modal() {
+            Some(Modal::PlaybackModeDropdown) => dropdown = Some(bar.dropdown),
+            Some(Modal::Overlay(open)) => {
+                let aspect_ratio = app.cover_art_cache.aspect_ratio(Some(&open.cover_art_id));
+                overlay = Some(layout::overlay_rect(main.content, aspect_ratio, cells));
+            }
+            Some(Modal::QuitConfirm) => quit_dialog = Some(super::quit_dialog_rect(size)),
+            Some(Modal::Volume) | None => {}
+        }
 
         let mut frame = Self {
             size,
@@ -395,7 +384,6 @@ impl FrameLayout {
             overlay,
             quit_dialog,
             help_bar: help_bar::build(app, main.help_bar),
-            rows: RowMaps::default(),
             regions: Vec::new(),
         };
         frame.regions = frame.regions();
@@ -460,7 +448,7 @@ impl FrameLayout {
             };
             regions.push((band.intersection(column.content), Target::SidebarBorder));
         }
-        if let Some(scrub) = self.scrub {
+        if let Some(scrub) = &self.scrub {
             regions.push((scrub.bar, Target::Scrub));
             regions.push((scrub.volume, Target::Volume));
         }
@@ -510,14 +498,20 @@ impl FrameLayout {
             .map(|(_, target)| *target)
     }
 
-    /// The area view `id` was drawn into, if it is on screen.
+    /// The view the main panel shows, if it takes input.
+    pub fn interactive_view(&self) -> Option<MainView> {
+        self.main_view.filter(|view| view.interactive)
+    }
+
+    /// The area view `id` was drawn into, if it is on screen and takes
+    /// input.
     pub fn view_area(&self, id: ViewId) -> Option<Rect> {
         match id {
             ViewId::Component(component) => self.sidebar_slot(component).map(|slot| slot.inner),
             _ => self
-                .main_view
-                .filter(|(main, _)| *main == id)
-                .map(|(_, area)| area),
+                .interactive_view()
+                .filter(|view| view.id == id)
+                .map(|view| view.inner),
         }
     }
 
@@ -532,6 +526,8 @@ impl FrameLayout {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use blackbird_core as bc;
 
     use super::*;
@@ -542,16 +538,18 @@ mod tests {
 
     const SIZE: Rect = Rect::new(0, 0, 120, 30);
 
-    /// Loads synced lyrics for `track_id`, so inline lyrics can show.
+    /// Plays `track_id` with synced lyrics loaded, so inline lyrics can
+    /// show.
     fn inject_synced_lyrics(app: &mut App, track_id: &str) {
         let track_id = bc::blackbird_state::TrackId(track_id.into());
-        let _ = app.lyrics.on_track_started(&track_id, true);
+        app.logic.set_playing(track_id.clone(), Duration::ZERO);
+        app.lyrics.wants_fetch(&track_id);
         app.lyrics.on_lyrics_loaded(&bc::LyricsData {
             track_id,
             lyrics: Some(bc::Lyrics {
                 synced: true,
                 lines: vec![bc::LyricLine {
-                    start: Some(std::time::Duration::ZERO),
+                    start: Some(Duration::ZERO),
                     text: "First line".to_string(),
                 }],
             }),
@@ -633,7 +631,7 @@ mod tests {
         let (x, y) = center(layout.panel_inner);
         assert_eq!(layout.hit(x, y), Some(Target::MainPanel));
 
-        app.quit_confirming = true;
+        app.open_modal(Modal::QuitConfirm);
         let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let dialog = layout.quit_dialog.expect("quit dialog should be open");
         assert_eq!(layout.hit(dialog.x, dialog.y), Some(Target::QuitDialog));
@@ -650,11 +648,11 @@ mod tests {
     #[test]
     fn the_overlay_and_dropdown_cover_the_screen() {
         let mut app = test_app();
-        app.album_art_overlay = Some(AlbumArtOverlay::new(
+        app.open_modal(Modal::Overlay(AlbumArtOverlay::new(
             bc::blackbird_state::CoverArtId("art".into()),
             "artist",
             "album",
-        ));
+        )));
         let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let overlay = layout.overlay.expect("overlay should be open");
         assert_eq!(
@@ -669,7 +667,7 @@ mod tests {
         );
 
         let mut app = test_app();
-        app.playback_mode_dropdown = true;
+        app.open_modal(Modal::PlaybackModeDropdown);
         let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let dropdown = layout.dropdown.expect("dropdown should be open").rect;
         assert_eq!(
@@ -745,21 +743,5 @@ mod tests {
         assert_eq!(layout.content, MainContent::Library { framed: true });
         // The library's frame is not part of its interactive area.
         assert_eq!(layout.hit(layout.panel.x, layout.panel.y), None);
-    }
-
-    #[test]
-    fn list_rows_map_multi_line_items() {
-        let rows = ListRows {
-            area: Rect::new(0, 10, 20, 6),
-            first: 1,
-            heights: vec![1, 1, 3, 1, 1],
-        };
-        assert_eq!(rows.item_at(9), None);
-        assert_eq!(rows.item_at(10), Some((1, 0)));
-        assert_eq!(rows.item_at(11), Some((2, 0)));
-        assert_eq!(rows.item_at(13), Some((2, 2)));
-        assert_eq!(rows.item_at(14), Some((3, 0)));
-        assert_eq!(rows.item_at(15), Some((4, 0)));
-        assert_eq!(rows.item_at(16), None);
     }
 }

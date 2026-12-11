@@ -1,20 +1,21 @@
 //! The search panel: a query line over the matching tracks.
 
+use std::borrow::Cow;
+
 use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
-    style::Style,
+    layout::Rect,
+    style::{Color, Style},
     text::{Line, Span},
-    widgets::Block,
 };
 
 use crate::{app::FocusedPanel, input::Handled, keys::Action};
 
 use super::{
-    dim_message, framed_block,
+    dim_message,
     list_view::{ListLook, ListView},
-    palette::Palette,
+    palette::Colors,
     text_input::TextInput,
     track_line::{RowSource, TrackRows},
     view::{ListBacked, ViewContext, ViewRequest},
@@ -31,10 +32,6 @@ pub struct SearchState {
 }
 
 impl SearchState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn reset(&mut self) {
         self.query.clear();
         self.results.clear();
@@ -71,6 +68,64 @@ impl SearchState {
 }
 
 impl ListBacked for SearchState {
+    fn title(&self, _cx: &ViewContext) -> Cow<'static, str> {
+        " Search ".into()
+    }
+
+    fn border_color(&self, colors: &Colors) -> Color {
+        colors.panels.border
+    }
+
+    /// Draws the results into `area`, with the query on the row above it
+    /// (see [`results_area`]).
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
+        let colors = &cx.palette.colors;
+        if area.y > 0 {
+            let query_line = Rect {
+                y: area.y - 1,
+                height: 1,
+                ..area
+            };
+            let highlight = Style::default().fg(colors.panels.search_highlight);
+            let mut input = vec![Span::styled("> ", highlight)];
+            input.extend(
+                self.query
+                    .spans(Style::default().fg(colors.general.text), highlight),
+            );
+            frame.render_widget(Line::from(input), query_line);
+        }
+
+        let hint = if self.query.text().is_empty() {
+            Some("Type to search...".to_string())
+        } else if !self.query_is_searchable() {
+            Some(format!("Enter at least {MIN_QUERY_CHARS} characters..."))
+        } else if self.results.is_empty() {
+            Some("No results found.".to_string())
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            frame.render_widget(dim_message(hint, cx.palette), area);
+            return;
+        }
+
+        let library = cx.logic.library();
+        let rows = TrackRows {
+            tracks: RowSource::Library(&self.results),
+            current: None,
+            library: &library,
+            palette: cx.palette,
+            title: |colors| colors.library.track_name,
+        };
+        self.list.draw(
+            frame,
+            area,
+            self.results.len(),
+            ListLook::new(cx.palette, cx.mouse, focused),
+            |row| rows.line(row),
+        );
+    }
+
     fn list(&self) -> &ListView {
         &self.list
     }
@@ -108,70 +163,15 @@ impl ListBacked for SearchState {
     }
 }
 
-/// Draws the search panel at `area`, with its results in `results` (see
-/// [`results_rect`]).
-pub fn draw(
-    frame: &mut Frame,
-    search: &mut SearchState,
-    palette: &Palette,
-    logic: &bc::Logic,
-    mouse: Option<(u16, u16)>,
-    area: Rect,
-    results: Rect,
-) {
-    let colors = &palette.colors;
-    frame.render_widget(framed_block(" Search ", colors.panels.border), area);
-    let [query_line, _] = split(area);
-
-    let highlight = Style::default().fg(colors.panels.search_highlight);
-    let mut input = vec![Span::styled("> ", highlight)];
-    input.extend(
-        search
-            .query
-            .spans(Style::default().fg(colors.general.text), highlight),
-    );
-    frame.render_widget(Line::from(input), query_line);
-
-    let hint = if search.query.text().is_empty() {
-        Some("Type to search...".to_string())
-    } else if !search.query_is_searchable() {
-        Some(format!("Enter at least {MIN_QUERY_CHARS} characters..."))
-    } else if search.results.is_empty() {
-        Some("No results found.".to_string())
-    } else {
-        None
-    };
-    if let Some(hint) = hint {
-        frame.render_widget(dim_message(hint, palette), results);
-        return;
+/// The results list of the search panel, given the inside of its frame:
+/// everything below the query line.
+pub(crate) fn results_area(inner: Rect) -> Rect {
+    let query_rows = inner.height.min(1);
+    Rect {
+        y: inner.y + query_rows,
+        height: inner.height - query_rows,
+        ..inner
     }
-
-    let library = logic.library();
-    let rows = TrackRows {
-        tracks: RowSource::Library(&search.results),
-        current: None,
-        library: &library,
-        palette,
-        title: |colors| colors.library.track_name,
-    };
-    search.list.draw(
-        frame,
-        results,
-        search.results.len(),
-        ListLook::new(palette, mouse, true),
-        |row| rows.line(row),
-    );
-}
-
-/// The query line and the results list of the search panel at `area`.
-fn split(area: Rect) -> [Rect; 2] {
-    let inner = Block::bordered().inner(area);
-    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner)
-}
-
-/// The results list of the search panel at `area`.
-pub(crate) fn results_rect(area: Rect) -> Rect {
-    split(area)[1]
 }
 
 #[cfg(test)]
@@ -206,8 +206,10 @@ mod tests {
 
     #[test]
     fn the_minimum_query_counts_characters_not_bytes() {
-        let mut search = SearchState::new();
-        search.query = TextInput::new("ab".into());
+        let mut search = SearchState {
+            query: TextInput::new("ab".into()),
+            ..Default::default()
+        };
         assert!(!search.query_is_searchable());
         // Two characters, though six bytes.
         search.query = TextInput::new("日本".into());

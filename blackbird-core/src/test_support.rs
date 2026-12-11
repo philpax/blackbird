@@ -2,12 +2,12 @@
 //! tests in this crate and, with the `test-support` feature, in dependent
 //! crates.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use blackbird_state::test_support::*;
 use blackbird_state::{RawLibrary, TrackId};
 
-use crate::{AudioSettings, Logic, LogicArgs, PlaybackMode, Server, SortOrder};
+use crate::{AudioSettings, Logic, LogicArgs, PlaybackMode, Server, SortOrder, TrackAndPosition};
 
 impl LogicArgs {
     /// Arguments for a logic that talks to the server at `base_url`, with
@@ -45,6 +45,13 @@ impl Logic {
     /// pending.
     pub fn set_play_pending_since(&self, since: Option<Instant>) {
         self.write_state().queue.set_play_pending_since(since);
+    }
+
+    /// Makes `track_id` the playing track, at `position`, as the playback
+    /// thread reports it.
+    pub fn set_playing(&self, track_id: TrackId, position: Duration) {
+        self.write_state().current_track_and_position =
+            Some(TrackAndPosition { track_id, position });
     }
 
     /// Replaces the queue's ordering and position.

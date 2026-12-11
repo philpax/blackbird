@@ -8,17 +8,26 @@ mod log_buffer;
 mod test_support;
 mod ui;
 
-use std::io::Write as _;
+#[cfg(feature = "media-controls")]
+use std::mem;
 #[cfg(unix)]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind, Stdout, Write as _, stdout},
+    panic,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 use app::App;
 use blackbird_client_shared::cover_art_cache;
 use blackbird_core as bc;
+use blackbird_shared::{config as shared_config, paths};
 use config::{AlbumArtProtocol, Config};
 use log_buffer::{LogBuffer, LogBufferLayer};
 
@@ -37,32 +46,33 @@ use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     flag,
 };
-use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
+use tracing_subscriber::{
+    EnvFilter, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
+};
 
 fn main() -> anyhow::Result<()> {
     // Logs go to a buffer the log panel shows, rather than to stdout.
     let log_buffer = LogBuffer::new();
 
     // Also log to a file for debugging (especially shutdown issues).
-    let log_dir = blackbird_shared::paths::data_dir();
-    std::fs::create_dir_all(&log_dir)?;
-    let log_file = std::fs::File::create(log_dir.join("blackbird.log"))?;
-    let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::sync::Mutex::new(log_file))
+    let log_dir = paths::data_dir();
+    fs::create_dir_all(&log_dir)?;
+    let log_file = File::create(log_dir.join("blackbird.log"))?;
+    let file_layer = fmt::layer()
+        .with_writer(Mutex::new(log_file))
         .with_ansi(false);
 
-    tracing_subscriber::registry()
+    registry()
         .with(LogBufferLayer::new(log_buffer.clone()))
         .with(file_layer)
         .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("blackbird=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("blackbird=info")),
         )
         .init();
 
-    let config_path = blackbird_shared::config::path();
-    let config: Config = blackbird_shared::config::load_from(&config_path)
-        .map_err(|e| anyhow::anyhow!("failed to {e}"))?;
+    let config_path = shared_config::path();
+    let config: Config =
+        shared_config::load_from(&config_path).map_err(|e| anyhow::anyhow!("failed to {e}"))?;
 
     let (logic, receivers) = bc::Logic::new(bc::LogicArgs {
         server: config.shared.server.clone(),
@@ -70,7 +80,7 @@ fn main() -> anyhow::Result<()> {
         sort_order: config.shared.last_playback.sort_order,
         playback_mode: config.shared.last_playback.playback_mode,
         last_playback: config.shared.last_playback.as_track_and_position(),
-        library_cache_dir: Some(blackbird_shared::paths::library_cache_dir()),
+        library_cache_dir: Some(paths::library_cache_dir()),
     });
 
     // Initialize media controls (MPRIS on Linux, SMTC on Windows) for global playback keys.
@@ -84,10 +94,9 @@ fn main() -> anyhow::Result<()> {
 
     // Without a disk cache, cover art is still shown; it is just fetched
     // again in each session.
-    let cover_art_cache_dir =
-        cover_art_cache::create_disk_cache_dir(blackbird_shared::paths::album_art_cache_dir())
-            .map_err(|e| tracing::error!("failed to {e}; cover art isn't cached on disk"))
-            .ok();
+    let cover_art_cache_dir = cover_art_cache::create_disk_cache_dir(paths::album_art_cache_dir())
+        .map_err(|e| tracing::error!("failed to {e}; cover art isn't cached on disk"))
+        .ok();
     let mut app = App::new(
         config,
         config_path,
@@ -98,7 +107,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     let _terminal_guard = TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let quit_signal = QuitSignal::register();
 
     // The query writes escape sequences to stdout and reads the terminal's
@@ -124,7 +133,7 @@ fn main() -> anyhow::Result<()> {
     // Controls cleanup can block when the GLib main context is not being iterated.
     // Let process exit handle it instead.
     #[cfg(feature = "media-controls")]
-    std::mem::forget(media_controls);
+    mem::forget(media_controls);
 
     result
 }
@@ -137,22 +146,22 @@ fn main() -> anyhow::Result<()> {
 struct TerminalGuard;
 
 impl TerminalGuard {
-    fn enter() -> std::io::Result<Self> {
+    fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         // Created before anything else can fail, so a failure below still
         // leaves raw mode.
         let guard = Self;
-        let main_thread = std::thread::current().id();
-        let previous_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
+        let main_thread = thread::current().id();
+        let previous_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
             // A panic on another thread doesn't end the session, so the
             // terminal stays as the UI needs it.
-            if std::thread::current().id() == main_thread {
+            if thread::current().id() == main_thread {
                 restore_terminal();
             }
             previous_hook(info);
         }));
-        execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
         Ok(guard)
     }
 }
@@ -170,12 +179,7 @@ fn restore_terminal() {
     if let Err(e) = disable_raw_mode() {
         tracing::error!("failed to leave raw mode: {e}");
     }
-    if let Err(e) = execute!(
-        std::io::stdout(),
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        Show
-    ) {
+    if let Err(e) = execute!(stdout(), LeaveAlternateScreen, DisableMouseCapture, Show) {
         tracing::error!("failed to restore the terminal: {e}");
     }
 }
@@ -291,7 +295,7 @@ fn correct_picker_font_size(picker: Picker) -> Picker {
 }
 
 fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
     quit_signal: &QuitSignal,
     #[cfg(feature = "media-controls")] media_controls: &mut Option<
@@ -322,9 +326,7 @@ fn run_app(
                 terminal.swap_buffers();
                 last_full_redraw = Instant::now();
             }
-            app.cover_art_cache.begin_frame();
-            app.begin_render();
-            terminal.draw(|frame| ui::draw(frame, app))?;
+            terminal.draw(|frame| app.draw(frame))?;
 
             // Written after the draw and before the next event poll, which
             // keeps the OSC escape sequence out of the input stream.
@@ -402,9 +404,9 @@ fn run_app(
 /// Waits up to `timeout` for an input event, returning whether one is
 /// ready. A wait cut short by a signal is a wait with no event, so the loop
 /// goes on to notice the signal.
-fn poll(timeout: Duration) -> std::io::Result<bool> {
+fn poll(timeout: Duration) -> io::Result<bool> {
     match event::poll(timeout) {
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+        Err(e) if e.kind() == ErrorKind::Interrupted => Ok(false),
         result => result,
     }
 }

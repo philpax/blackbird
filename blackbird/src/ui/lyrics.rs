@@ -1,16 +1,18 @@
 //! The lyrics view: the playing track's lyrics, wrapped to the view's width,
 //! following playback for synced lyrics. Selecting a synced line (with the
-//! keyboard or a click) seeks to it.
+//! keyboard, or with a click, on release) seeks to it.
 //!
 //! The lyrics themselves are the shared
 //! [`LyricsState`](blackbird_client_shared::lyrics::LyricsState); this view
 //! holds only how they are shown: the selection, the scroll position, and
 //! the lyrics wrapped for the width they were last drawn at, which drawing,
-//! hovering, and clicking all read.
+//! hovering, and clicking all read. The mouse scrolls the lyrics as it does
+//! a list (see [`scroll`](super::scroll)), but the selection is for seeking,
+//! so it doesn't follow the mouse.
 
-use std::time::Duration;
+use std::{borrow::Cow, mem, time::Duration};
 
-use blackbird_client_shared::lyrics::find_current_lyrics_line;
+use blackbird_client_shared::lyrics::{TrackLyrics, find_current_lyrics_line};
 use blackbird_core::{self as bc, Lyrics, util::seconds_to_hms_string};
 use ratatui::{
     Frame,
@@ -27,7 +29,7 @@ use super::{
     dim_message, layout,
     list_view::hovered_row,
     palette::{Colors, Palette},
-    scroll::{ScrollbarLook, Scroller},
+    scroll::{Release, ScrollbarLook, Scroller},
     sidebar::SidebarView,
     underline,
     view::{View, ViewContext},
@@ -75,20 +77,20 @@ pub(crate) struct LyricsView {
     scroller: Scroller,
     /// Whether the user scrolled, which stops following playback.
     user_scrolled: bool,
+    /// Whether the selection is to be brought into view at the next draw,
+    /// which is when the rows and the viewport's height are known.
+    reveal: bool,
     /// The lyrics as last drawn, wrapped.
     wrapped: Option<WrappedLyrics>,
 }
 
 impl LyricsView {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Returns to following playback from the top.
     pub fn reset(&mut self) {
         self.selected = None;
-        self.scroller = Scroller::new();
+        self.scroller = Scroller::default();
         self.user_scrolled = false;
+        self.reveal = false;
     }
 
     /// The rows of `lyrics` wrapped to `width`, wrapping them again only if
@@ -113,16 +115,12 @@ impl LyricsView {
         self.wrapped.as_ref().map_or(&[], |w| &w.rows)
     }
 
-    /// The scrollbar column of the lyrics drawn in `area`, while they have
-    /// one.
-    fn scrollbar(&self, area: Rect) -> Option<Rect> {
-        self.scroller
-            .needs_scrollbar(self.rows().len())
-            .then(|| Rect {
-                x: area.right().saturating_sub(1),
-                width: area.width.min(1),
-                ..area
-            })
+    /// The first row of lyric line `line`, as last drawn.
+    fn first_row_of(&self, line: usize) -> usize {
+        self.rows()
+            .iter()
+            .position(|row| row.line == line)
+            .unwrap_or(0)
     }
 
     /// The lyric line drawn at `(x, y)` in `area`, if any.
@@ -131,17 +129,30 @@ impl LyricsView {
         self.rows().get(row).map(|row| row.line)
     }
 
-    /// Moves the selection by `delta` lines, starting from the playing line
-    /// if nothing is selected.
-    fn move_selection(&mut self, lyrics: &Lyrics, position: Option<Duration>, delta: isize) {
-        if lyrics.lines.is_empty() {
-            return;
-        }
+    /// Moves the selection for a navigation action, starting from the
+    /// playing line if nothing is selected, and brings it into view, which
+    /// resumes following for synced lyrics. Returns whether `action` was a
+    /// navigation action.
+    fn navigate(&mut self, lyrics: &Lyrics, position: Option<Duration>, action: Action) -> bool {
         let current = self
             .selected
             .unwrap_or_else(|| find_current_lyrics_line(lyrics, position));
-        let last = lyrics.lines.len() - 1;
-        self.selected = Some(current.saturating_add_signed(delta).min(last));
+        let last = lyrics.lines.len().saturating_sub(1);
+        let page = layout::PAGE_SCROLL_SIZE;
+        let line = match action {
+            Action::MoveUp => current.saturating_sub(1),
+            Action::MoveDown => current + 1,
+            Action::PageUp => current.saturating_sub(page),
+            Action::PageDown => current + page,
+            Action::GotoTop => 0,
+            Action::GotoBottom => last,
+            _ => return false,
+        };
+        self.scroller.cancel_inertia();
+        self.selected = Some(line.min(last));
+        self.user_scrolled = false;
+        self.reveal = true;
+        true
     }
 
     /// Seeks to the start of `line`, if it has one, returning to following
@@ -153,20 +164,50 @@ impl LyricsView {
             self.user_scrolled = false;
         }
     }
+
+    /// Places the viewport, `height` rows tall, for this draw: centred on
+    /// the selection or the playing line while following synced lyrics, and
+    /// otherwise just far enough to show a selection made with the keyboard.
+    fn place_viewport(&mut self, lyrics: &Lyrics, current: usize, height: usize) {
+        let total_rows = self.rows().len();
+        let line = self.scroller.line();
+        let reveal = mem::take(&mut self.reveal);
+        let target = if lyrics.synced && !self.user_scrolled {
+            let focus = self.first_row_of(self.selected.unwrap_or(current));
+            focus.saturating_sub(height / 2)
+        } else if let Some(selected) = self.selected.filter(|_| reveal) {
+            let row = self.first_row_of(selected);
+            if row < line {
+                row
+            } else if row >= line + height {
+                row + 1 - height
+            } else {
+                line
+            }
+        } else {
+            line
+        };
+        self.scroller.set_line(target, total_rows);
+    }
 }
 
-/// The lyrics, if any are loaded and they have lines.
+/// The playing track's lyrics, if they are loaded.
 fn loaded<'a>(cx: &ViewContext<'a>) -> Option<&'a Lyrics> {
-    cx.lyrics.data.as_ref().filter(|l| !l.lines.is_empty())
+    match cx.lyrics.get(cx.logic.get_playing_track_id().as_ref()) {
+        TrackLyrics::Loaded(lyrics) => Some(lyrics),
+        TrackLyrics::Loading | TrackLyrics::Unavailable => None,
+    }
 }
 
 impl SidebarView for LyricsView {
-    fn on_track_started(&mut self, _cx: &ViewContext) {
+    fn on_track_started(&mut self, _logic: &bc::Logic) {
         self.reset();
     }
+}
 
-    fn title(&self) -> &'static str {
-        " Lyrics "
+impl View for LyricsView {
+    fn title(&self, _cx: &ViewContext) -> Cow<'static, str> {
+        " Lyrics ".into()
     }
 
     fn border_color(&self, colors: &Colors) -> Color {
@@ -175,17 +216,20 @@ impl SidebarView for LyricsView {
 
     /// Draws the lyrics into `area`, following playback for synced lyrics
     /// unless the user scrolled, centring the selection if there is one.
-    fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
-        if cx.lyrics.loading {
-            frame.render_widget(dim_message("Loading lyrics...", cx.palette), area);
-            return;
-        }
-        let Some(lyrics) = loaded(cx) else {
-            frame.render_widget(
-                dim_message("No lyrics available for this track.", cx.palette),
-                area,
-            );
-            return;
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
+        let lyrics = match cx.lyrics.get(cx.logic.get_playing_track_id().as_ref()) {
+            TrackLyrics::Loaded(lyrics) => lyrics,
+            TrackLyrics::Loading => {
+                frame.render_widget(dim_message("Loading lyrics...", cx.palette), area);
+                return;
+            }
+            TrackLyrics::Unavailable => {
+                frame.render_widget(
+                    dim_message("No lyrics available for this track.", cx.palette),
+                    area,
+                );
+                return;
+            }
         };
 
         // A column is left for the scrollbar, so it never covers the end of
@@ -194,18 +238,8 @@ impl SidebarView for LyricsView {
         let total_rows = self.wrap(lyrics, width).len();
         let height = area.height as usize;
         self.scroller.layout(height, total_rows);
-
         let current = find_current_lyrics_line(lyrics, cx.logic.get_playing_position());
-        if lyrics.synced && !self.user_scrolled {
-            let focus = self.selected.unwrap_or(current);
-            let focus_row = self
-                .rows()
-                .iter()
-                .position(|row| row.line == focus)
-                .unwrap_or(0);
-            self.scroller
-                .set_line(focus_row.saturating_sub(height / 2), total_rows);
-        }
+        self.place_viewport(lyrics, current, height);
 
         let state = LineState {
             current,
@@ -226,68 +260,81 @@ impl SidebarView for LyricsView {
         self.scroller
             .render_scrollbar(frame, area, total_rows, &ScrollbarLook::new(cx.palette));
     }
-}
 
-impl View for LyricsView {
     fn handle_action(&mut self, cx: &mut ViewContext, action: Action) -> Handled {
         let Some(lyrics) = loaded(cx) else {
             return Handled::No;
         };
-        let position = cx.logic.get_playing_position();
-        let page = layout::PAGE_SCROLL_SIZE as isize;
+        if self.navigate(lyrics, cx.logic.get_playing_position(), action) {
+            return Handled::Yes;
+        }
         match action {
-            Action::MoveUp => self.move_selection(lyrics, position, -1),
-            Action::MoveDown => self.move_selection(lyrics, position, 1),
-            Action::PageUp => self.move_selection(lyrics, position, -page),
-            Action::PageDown => self.move_selection(lyrics, position, page),
             Action::Select => {
                 if let Some(selected) = self.selected {
                     self.seek_to_line(lyrics, cx.logic, selected);
                 }
+                Handled::Yes
             }
-            _ => return Handled::No,
+            _ => Handled::No,
         }
-        Handled::Yes
     }
 
-    /// The wheel scrolls the lyrics, which stops following playback. The
-    /// selection is for seeking, so it doesn't follow the wheel.
+    /// The wheel scrolls the lyrics, which stops following playback.
     fn wheel(&mut self, _cx: &mut ViewContext, direction: i32, steps: usize) {
         let total_rows = self.rows().len();
         if total_rows > 0 {
             self.user_scrolled = true;
+            self.reveal = false;
             self.scroller.apply_wheel(direction, steps, total_rows);
         }
     }
 
     /// A press on the scrollbar scrolls there and starts a scrollbar drag,
-    /// which stops following playback; a click on a line seeks to it.
+    /// which stops following playback; a press on a line seeks to it if it
+    /// is released without a drag.
     fn press(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) -> bool {
+        self.scroller.cancel_inertia();
+        self.reveal = false;
         let total_rows = self.rows().len();
+        let column = self.scroller.scrollbar_column(area, total_rows);
         if self
             .scroller
-            .press_scrollbar(self.scrollbar(area), total_rows, x, y)
+            .press_scrollbar(column, total_rows, x, y)
             .is_some()
         {
             self.user_scrolled = true;
-            return true;
-        }
-        if let Some(lyrics) = loaded(cx)
+        } else if loaded(cx).is_some()
             && let Some(line) = self.line_at(area, Some((x, y)))
+        {
+            self.scroller.press_item(line, y);
+        }
+        true
+    }
+
+    /// A drag scrolls the lyrics, which stops following playback.
+    fn drag(&mut self, _cx: &mut ViewContext, area: Rect, x: u16, y: u16) {
+        let total_rows = self.rows().len();
+        let column = self.scroller.scrollbar_column(area, total_rows);
+        if self.scroller.drag(area, column, total_rows, x, y).is_some() {
+            self.user_scrolled = true;
+        }
+    }
+
+    /// A click on a line seeks to it.
+    fn release(&mut self, cx: &mut ViewContext) {
+        if let Release::Click(line) = self.scroller.release()
+            && let Some(lyrics) = loaded(cx)
         {
             self.seek_to_line(lyrics, cx.logic, line);
         }
-        false
     }
 
-    fn drag(&mut self, _cx: &mut ViewContext, area: Rect, x: u16, y: u16) {
-        let total_rows = self.rows().len();
-        let column = self.scrollbar(area);
-        self.scroller.drag(area, column, total_rows, x, y);
+    fn tick(&mut self, _cx: &mut ViewContext) -> bool {
+        self.scroller.tick_inertia(self.rows().len()).moved
     }
 
-    fn release(&mut self, _cx: &mut ViewContext) {
-        self.scroller.release();
+    fn inertia_active(&self) -> bool {
+        self.scroller.inertia_active()
     }
 }
 
@@ -349,7 +396,7 @@ fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
             continue;
         }
         if !current.is_empty() {
-            rows.push(std::mem::take(&mut current));
+            rows.push(mem::take(&mut current));
         }
         // A word wider than a row is broken across rows. A row takes at
         // least one character, even one wider than the row, so the wrap
@@ -358,7 +405,7 @@ fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
         for ch in word.chars() {
             let char_width = ch.width().unwrap_or(0);
             if current_width + char_width > max_width && !current.is_empty() {
-                rows.push(std::mem::take(&mut current));
+                rows.push(mem::take(&mut current));
                 current_width = 0;
             }
             current.push(ch);
@@ -408,7 +455,7 @@ impl LyricColors {
             upcoming: palette.lyrics_upcoming,
             past: palette.lyrics_past,
             timestamp: colors.sidebar.lyrics_timestamp,
-            accent: colors.library.track_name_playing,
+            accent: colors.general.accent,
             selected: colors.library.track_name_hovered,
         }
     }
@@ -486,12 +533,15 @@ fn row_line(
 
 #[cfg(test)]
 mod tests {
-    use blackbird_client_shared::lyrics::LyricsState;
+    use blackbird_client_shared::config::SidebarComponent;
     use blackbird_core::{LyricLine, LyricsData, blackbird_state::TrackId};
-    use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
-    use crate::test_support::test_app;
+    use crate::{
+        app::FocusedPanel,
+        test_support::{TestApp, test_app},
+        ui::view::ViewId,
+    };
 
     fn make_lyrics(synced: bool, lines: &[(Option<u64>, &str)]) -> Lyrics {
         Lyrics {
@@ -619,54 +669,15 @@ mod tests {
             true,
             &[(Some(0), "a"), (Some(1000), "b"), (Some(2000), "c")],
         );
-        let mut view = LyricsView::new();
-        view.move_selection(&lyrics, Some(Duration::from_millis(1500)), 1);
+        let mut view = LyricsView::default();
+        view.navigate(&lyrics, Some(Duration::from_millis(1500)), Action::MoveDown);
         assert_eq!(view.selected, Some(2));
-        view.move_selection(&lyrics, None, 1);
+        view.navigate(&lyrics, None, Action::MoveDown);
         assert_eq!(view.selected, Some(2));
-        view.move_selection(&lyrics, None, -5);
+        view.navigate(&lyrics, None, Action::GotoTop);
         assert_eq!(view.selected, Some(0));
-    }
-
-    /// Loads `lyrics` as the shared lyrics state for a track.
-    fn loaded_state(lyrics: Lyrics) -> LyricsState {
-        let track_id = TrackId("t".into());
-        let mut state = LyricsState::new();
-        state.on_track_started(&track_id, true);
-        state.on_lyrics_loaded(&LyricsData {
-            track_id,
-            lyrics: Some(lyrics),
-        });
-        state
-    }
-
-    /// Clicks map through the rows as drawn: the wrapped rows, from the
-    /// scroll position of the last draw.
-    #[test]
-    fn a_click_seeks_to_the_line_drawn_there() {
-        let app = test_app();
-        let lyrics = loaded_state(make_lyrics(
-            true,
-            &[
-                (Some(0), "a line long enough to wrap in a narrow view"),
-                (Some(3000), "second"),
-            ],
-        ));
-        let cx = ViewContext {
-            lyrics: &lyrics,
-            ..app.view_context()
-        };
-        let area = Rect::new(0, 0, 24, 10);
-        let mut view = LyricsView::new();
-        let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
-        terminal
-            .draw(|frame| view.draw(frame, &cx, area, true))
-            .unwrap();
-        let second_row = view.rows().iter().position(|row| row.line == 1).unwrap();
-        assert!(second_row > 1, "the first line should wrap");
-        assert_eq!(view.line_at(area, Some((3, second_row as u16))), Some(1));
-        assert_eq!(view.line_at(area, Some((3, 1))), Some(0));
-        assert_eq!(view.line_at(area, Some((3, 9))), None);
+        view.navigate(&lyrics, None, Action::GotoBottom);
+        assert_eq!(view.selected, Some(2));
     }
 
     /// A character wider than a row gets a row of its own, rather than
@@ -680,36 +691,157 @@ mod tests {
         assert_eq!(wrap_lyric_line("a \u{65E5}b", 1), ["a", "\u{65E5}", "b"]);
     }
 
-    /// The scrollbar can be dragged, which scrolls the lyrics and stops
-    /// following playback.
-    #[test]
-    fn the_scrollbar_drags() {
-        let app = test_app();
-        let lines: Vec<(Option<u64>, String)> = (0..40)
-            .map(|i| (Some(i * 1000), format!("line {i}")))
+    const ID: ViewId = ViewId::Component(SidebarComponent::Lyrics);
+
+    /// An app playing a track with `lyrics`, shown in a sidebar of the
+    /// lyrics alone.
+    fn app_with_lyrics(lyrics: Lyrics) -> TestApp {
+        let mut app = test_app();
+        let track_id = TrackId("t".into());
+        app.logic.set_playing(track_id.clone(), Duration::ZERO);
+        app.lyrics.wants_fetch(&track_id);
+        app.lyrics.on_lyrics_loaded(&LyricsData {
+            track_id,
+            lyrics: Some(lyrics),
+        });
+        let sidebar = app.config.sidebar_mut();
+        sidebar.enabled = true;
+        sidebar.set_components(vec![SidebarComponent::Lyrics]);
+        app.set_focus(FocusedPanel::Sidebar);
+        app
+    }
+
+    /// `count` lines of lyrics, synced a second apart or unsynced.
+    fn numbered(synced: bool, count: u64) -> Lyrics {
+        let lines: Vec<(Option<u64>, String)> = (0..count)
+            .map(|i| (synced.then_some(i * 1000), format!("line {i}")))
             .collect();
         let lines: Vec<(Option<u64>, &str)> = lines
             .iter()
             .map(|(start, text)| (*start, text.as_str()))
             .collect();
-        let lyrics = loaded_state(make_lyrics(true, &lines));
-        let mut cx = ViewContext {
-            lyrics: &lyrics,
-            ..app.view_context()
-        };
-        let area = Rect::new(0, 0, 24, 10);
-        let mut view = LyricsView::new();
-        let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
-        terminal
-            .draw(|frame| view.draw(frame, &cx, area, true))
-            .unwrap();
+        make_lyrics(synced, &lines)
+    }
+
+    /// Draws the app, returning the lyrics view's area and the text of its
+    /// rows.
+    fn draw(app: &mut TestApp) -> (Rect, Vec<String>) {
+        let buffer = app.render(80, 24);
+        let area = app
+            .layout
+            .view_area(ID)
+            .expect("the lyrics should be shown");
+        let rows = (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        (area, rows)
+    }
+
+    fn act(app: &mut TestApp, action: Action) {
+        app.with_view(ID, |view, cx| view.handle_action(cx, action));
+    }
+
+    /// Whether one of `rows` is the selected line, whose text is `text`.
+    fn shows_selected(rows: &[String], text: &str) -> bool {
+        rows.iter()
+            .any(|row| row.starts_with("> ") && row.contains(&format!("{text} ")))
+    }
+
+    /// Clicks map through the rows as drawn: the wrapped rows, from the
+    /// scroll position of the last draw.
+    #[test]
+    fn a_click_maps_to_the_line_drawn_there() {
+        let long = "a line long enough to wrap in the sidebar column ".repeat(3);
+        let mut app = app_with_lyrics(make_lyrics(
+            true,
+            &[(Some(0), long.as_str()), (Some(3000), "second")],
+        ));
+        let (area, _) = draw(&mut app);
+        let view = &app.sidebar.lyrics;
+        let second_row = view.rows().iter().position(|row| row.line == 1).unwrap();
+        assert!(second_row > 1, "the first line should wrap");
+        let y = area.y + second_row as u16;
+        assert_eq!(view.line_at(area, Some((area.x + 3, y))), Some(1));
+        assert_eq!(view.line_at(area, Some((area.x + 3, area.y + 1))), Some(0));
+        assert_eq!(
+            view.line_at(area, Some((area.x + 3, area.bottom() - 1))),
+            None
+        );
+    }
+
+    /// With the keyboard, the selection is always brought into view, even
+    /// for unsynced lyrics, which don't follow playback.
+    #[test]
+    fn keyboard_moves_scroll_unsynced_lyrics() {
+        let mut app = app_with_lyrics(numbered(false, 60));
+        let (area, rows) = draw(&mut app);
+        assert!(rows.iter().all(|row| !row.contains("line 40")));
+        for _ in 0..40 {
+            act(&mut app, Action::MoveDown);
+        }
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 40"), "{rows:#?}");
+
+        act(&mut app, Action::GotoTop);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 0"), "{rows:#?}");
+        act(&mut app, Action::GotoBottom);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 59"), "{rows:#?}");
+        assert!(area.height < 60);
+    }
+
+    /// After the wheel moves synced lyrics away from the playing line, a
+    /// keyboard move still brings the selection into view.
+    #[test]
+    fn keyboard_moves_after_the_wheel_stay_on_screen() {
+        let mut app = app_with_lyrics(numbered(true, 60));
+        draw(&mut app);
+        app.with_view(ID, |view, cx| view.wheel(cx, 1, 40));
+        let (_, rows) = draw(&mut app);
+        assert!(rows.iter().all(|row| !row.contains("line 1 ")));
+        act(&mut app, Action::MoveDown);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 1"), "{rows:#?}");
+    }
+
+    /// A drag on the lyrics scrolls them, as in a list, rather than
+    /// seeking to the line pressed; a click without a drag doesn't scroll.
+    #[test]
+    fn a_drag_scrolls_rather_than_seeking() {
+        let mut app = app_with_lyrics(numbered(false, 60));
+        let (area, _) = draw(&mut app);
+        let (x, y) = (area.x + 3, area.y + 10);
+        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, y)));
+        app.with_view(ID, |view, cx| view.drag(cx, area, x, y - 6));
+        app.with_view(ID, |view, cx| view.release(cx));
+        assert_eq!(app.sidebar.lyrics.scroller.line(), 6);
+        assert!(app.sidebar.lyrics.user_scrolled);
+
+        let mut app = app_with_lyrics(numbered(false, 60));
+        let (area, _) = draw(&mut app);
+        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, y)));
+        app.with_view(ID, |view, cx| view.release(cx));
+        assert_eq!(app.sidebar.lyrics.scroller.line(), 0);
+        assert!(!app.sidebar.lyrics.user_scrolled);
+    }
+
+    /// The scrollbar can be dragged, which scrolls the lyrics and stops
+    /// following playback.
+    #[test]
+    fn the_scrollbar_drags() {
+        let mut app = app_with_lyrics(numbered(true, 60));
+        let (area, _) = draw(&mut app);
         let x = area.right() - 1;
-        assert!(view.press(&mut cx, area, x, area.bottom() - 1));
-        let line = view.scroller.line();
-        assert!(line > 0);
-        view.drag(&mut cx, area, x, area.y);
-        assert_eq!(view.scroller.line(), 0);
-        view.release(&mut cx);
-        assert!(view.user_scrolled);
+        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, area.bottom() - 1)));
+        assert!(app.sidebar.lyrics.scroller.line() > 0);
+        app.with_view(ID, |view, cx| view.drag(cx, area, x, area.y));
+        assert_eq!(app.sidebar.lyrics.scroller.line(), 0);
+        app.with_view(ID, |view, cx| view.release(cx));
+        assert!(app.sidebar.lyrics.user_scrolled);
     }
 }

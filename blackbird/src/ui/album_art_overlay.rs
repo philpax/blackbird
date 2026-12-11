@@ -11,9 +11,12 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::App;
+use crate::app::{App, Modal};
 
-use super::art::Art;
+use super::{
+    art::Art,
+    layout::{OVERLAY_BORDER_OVERHEAD, OVERLAY_X_BUTTON_OFFSET},
+};
 
 /// State for the album art overlay popup.
 #[derive(Debug, Clone)]
@@ -38,7 +41,7 @@ const CLOSE_BUTTON: &str = "[X]";
 /// The close button's cell range in the top border of the overlay at `rect`.
 pub(crate) fn close_button(rect: Rect) -> Rect {
     Rect::new(
-        (rect.x + rect.width).saturating_sub(super::layout::OVERLAY_X_BUTTON_OFFSET),
+        (rect.x + rect.width).saturating_sub(OVERLAY_X_BUTTON_OFFSET),
         rect.y,
         CLOSE_BUTTON.width() as u16,
         1,
@@ -51,7 +54,7 @@ pub(crate) fn close_button(rect: Rect) -> Rect {
 /// It shows a large view of the cover art, through a graphics protocol when
 /// available and with half-block characters otherwise.
 pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
-    let Some(ref overlay) = app.album_art_overlay else {
+    let Some(Modal::Overlay(overlay)) = app.modal() else {
         return;
     };
     let cover_art_id = overlay.cover_art_id.clone();
@@ -60,7 +63,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
     let background_color = app.palette.colors.general.background;
     let text_color = app.palette.colors.general.text;
 
-    if overlay_rect.width < 2 || overlay_rect.height < super::layout::OVERLAY_BORDER_OVERHEAD {
+    if overlay_rect.width < 2 || overlay_rect.height < OVERLAY_BORDER_OVERHEAD {
         return;
     }
 
@@ -76,14 +79,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
     frame.render_widget(border_block, overlay_rect);
 
     // Draw title bar with X button.
-    // Title on left, X on right, inside the top border row.
-    let title_y = overlay_rect.y;
+    // Title on left, X on right, inside the top border row, with a cell
+    // between them.
+    let x_button_area = close_button(overlay_rect);
+    let title_x = overlay_rect.x + 2;
     let title_area = Rect::new(
-        overlay_rect.x + 2,
-        title_y,
-        overlay_rect
-            .width
-            .saturating_sub(super::layout::OVERLAY_X_BUTTON_OFFSET),
+        title_x,
+        overlay_rect.y,
+        x_button_area.x.saturating_sub(title_x + 1),
         1,
     );
     let title_line = Line::from(vec![Span::styled(
@@ -92,7 +95,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
     )]);
     frame.render_widget(Paragraph::new(title_line), title_area);
 
-    let x_button_area = close_button(overlay_rect);
     let x_button = Line::from(vec![Span::styled(
         CLOSE_BUTTON,
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),

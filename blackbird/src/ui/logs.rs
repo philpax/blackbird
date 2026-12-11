@@ -1,19 +1,22 @@
 //! The logs panel: the log entries of this session, newest last.
 
+use std::borrow::Cow;
+
 use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use tracing::Level;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::log_buffer::LogBuffer;
 
 use super::{
-    dim_message, framed_block,
+    dim_message,
     list_view::{ListLook, ListView},
-    palette::Palette,
+    palette::Colors,
     view::{ListBacked, ViewContext},
 };
 
@@ -25,13 +28,17 @@ const LOG_TARGET_ELLIPSIS: &str = "...";
 pub struct LogsState {
     pub log_buffer: LogBuffer,
     pub list: ListView,
+    /// How many entries the buffer had evicted when the list was last
+    /// drawn, which tells how far the entries have moved since.
+    evicted: usize,
 }
 
 impl LogsState {
     pub fn new(log_buffer: LogBuffer) -> Self {
         Self {
             log_buffer,
-            list: ListView::new(),
+            list: ListView::default(),
+            evicted: 0,
         }
     }
 
@@ -40,63 +47,6 @@ impl LogsState {
         let len = self.log_buffer.len();
         self.list.select(len.saturating_sub(1), len);
     }
-}
-
-/// Draws the logs panel at `area`, with the entries inside its frame.
-pub fn draw(
-    frame: &mut Frame,
-    logs: &mut LogsState,
-    palette: &Palette,
-    mouse: Option<(u16, u16)>,
-    area: Rect,
-) {
-    let entries = logs.log_buffer.entries();
-
-    let colors = &palette.colors;
-    let block = framed_block(&format!(" Logs ({}) ", entries.len()), colors.panels.border);
-    let list = block.inner(area);
-    frame.render_widget(block, area);
-
-    if entries.is_empty() {
-        frame.render_widget(dim_message("No log entries", palette), list);
-        return;
-    }
-
-    let text_color = colors.general.text;
-    let dim = colors.general.dim;
-    let selected_style = Style::default()
-        .bg(colors.library.track_name_hovered)
-        .add_modifier(Modifier::BOLD);
-    let look = ListLook::new(palette, mouse, true);
-
-    logs.list.draw(frame, list, entries.len(), look, |row| {
-        let entry = &entries[row.index];
-        // Log levels keep their conventional colours.
-        let (level_str, level_color) = match entry.level {
-            tracing::Level::ERROR => ("ERR", Color::Red),
-            tracing::Level::WARN => ("WRN", Color::Yellow),
-            tracing::Level::INFO => ("INF", Color::Cyan),
-            tracing::Level::DEBUG => ("DBG", Color::Green),
-            tracing::Level::TRACE => ("TRC", dim),
-        };
-        let line = Line::from(vec![
-            Span::styled(
-                level_str,
-                Style::default()
-                    .fg(level_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(shorten_target(entry.target), Style::default().fg(dim)),
-            Span::raw(" "),
-            Span::styled(entry.message.clone(), Style::default().fg(text_color)),
-        ]);
-        if row.selected {
-            line.style(selected_style)
-        } else {
-            line
-        }
-    });
 }
 
 /// The target padded or shortened to exactly [`LOG_TARGET_WIDTH`] columns.
@@ -123,6 +73,68 @@ fn shorten_target(target: &str) -> String {
 }
 
 impl ListBacked for LogsState {
+    fn title(&self, _cx: &ViewContext) -> Cow<'static, str> {
+        format!(" Logs ({}) ", self.log_buffer.len()).into()
+    }
+
+    fn border_color(&self, colors: &Colors) -> Color {
+        colors.panels.border
+    }
+
+    /// Draws the entries into `area`. The buffer evicts its oldest entries
+    /// once it is full, so the selection and the viewport are first moved
+    /// back by the entries evicted since the last draw, to stay on the
+    /// entries they were on.
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
+        let log = self.log_buffer.lock();
+        let entries = &log.entries;
+        self.list
+            .remove_front(log.evicted - self.evicted, entries.len());
+        self.evicted = log.evicted;
+
+        if entries.is_empty() {
+            frame.render_widget(dim_message("No log entries.", cx.palette), area);
+            return;
+        }
+
+        let colors = &cx.palette.colors;
+        let text_color = colors.general.text;
+        let dim = colors.general.dim;
+        let selected_style = Style::default()
+            .bg(colors.library.track_name_hovered)
+            .add_modifier(Modifier::BOLD);
+        let look = ListLook::new(cx.palette, cx.mouse, focused);
+
+        self.list.draw(frame, area, entries.len(), look, |row| {
+            let entry = &entries[row.index];
+            // Log levels keep their conventional colours.
+            let (level_str, level_color) = match entry.level {
+                Level::ERROR => ("ERR", Color::Red),
+                Level::WARN => ("WRN", Color::Yellow),
+                Level::INFO => ("INF", Color::Cyan),
+                Level::DEBUG => ("DBG", Color::Green),
+                Level::TRACE => ("TRC", dim),
+            };
+            let line = Line::from(vec![
+                Span::styled(
+                    level_str,
+                    Style::default()
+                        .fg(level_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(shorten_target(entry.target), Style::default().fg(dim)),
+                Span::raw(" "),
+                Span::styled(entry.message.clone(), Style::default().fg(text_color)),
+            ]);
+            if row.selected {
+                line.style(selected_style)
+            } else {
+                line
+            }
+        });
+    }
+
     fn list(&self) -> &ListView {
         &self.list
     }
@@ -141,7 +153,44 @@ impl ListBacked for LogsState {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
+    use tracing::{Dispatch, dispatcher};
+    use tracing_subscriber::{layer::SubscriberExt as _, registry};
+
     use super::*;
+    use crate::{
+        app::FocusedPanel,
+        log_buffer::{LogBufferLayer, MAX_LOG_ENTRIES},
+        test_support::test_app,
+    };
+
+    /// Once the buffer is full, new entries evict the oldest ones; the
+    /// selection stays on the entry it was on rather than drifting to newer
+    /// ones.
+    #[test]
+    fn the_selection_stays_on_its_entry_as_old_entries_are_evicted() {
+        let mut app = test_app();
+        let layer = LogBufferLayer::new(app.logs.log_buffer.clone());
+        let dispatch = Dispatch::new(registry().with(layer));
+        let log = |range: Range<usize>| {
+            dispatcher::with_default(&dispatch, || {
+                for i in range {
+                    tracing::info!("entry {i}");
+                }
+            })
+        };
+        log(0..MAX_LOG_ENTRIES);
+        app.set_focus(FocusedPanel::Logs);
+        app.render(80, 24);
+        app.logs.list.select(500, MAX_LOG_ENTRIES);
+        app.render(80, 24);
+
+        log(MAX_LOG_ENTRIES..MAX_LOG_ENTRIES + 10);
+        app.render(80, 24);
+        let log = app.logs.log_buffer.lock();
+        assert_eq!(log.entries[app.logs.list.selected()].message, "entry 500");
+    }
 
     #[test]
     fn targets_fill_the_column_by_display_width() {

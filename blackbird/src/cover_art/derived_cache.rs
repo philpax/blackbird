@@ -6,7 +6,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc,
-        mpsc::{Receiver, Sender},
+        mpsc::{self, Receiver, Sender},
     },
 };
 
@@ -96,7 +96,7 @@ where
     V: Send + 'static,
 {
     pub(super) fn new(name: &'static str) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         Self {
             entries: HashMap::new(),
             tx,
@@ -145,6 +145,13 @@ where
             value: entry.value.as_ref().map(|(value, _)| value.clone()),
             stale: entry.computing.is_some() || wants_compute,
         }
+    }
+
+    /// Returns `true` if `key` has been looked up or seeded since it was
+    /// last evicted.
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
     }
 
     /// Returns `true` if a value has been computed for `key`.
@@ -244,7 +251,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
 
     use blackbird_core::blackbird_state::CoverArtId;
 
@@ -263,12 +273,12 @@ mod tests {
     /// Polls `drain` until it reports a change or the timeout elapses.
     /// Returns `true` if a change was observed.
     fn drain_within(cache: &mut DerivedCache<TestKey, u32>, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
             if cache.drain() {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
         }
         false
     }

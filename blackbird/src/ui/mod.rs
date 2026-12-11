@@ -28,7 +28,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -41,6 +41,7 @@ use crate::{
 use frame_layout::{FrameLayout, MainContent};
 use layout::CellMetrics;
 use palette::Palette;
+use view::ViewId;
 
 /// Underlines `spans`, as for the row under the cursor.
 pub(crate) fn underline(spans: &mut [Span]) {
@@ -56,7 +57,7 @@ pub(crate) fn underline(spans: &mut [Span]) {
 pub(crate) fn framed_block(title: &str, border_color: Color) -> Block<'static> {
     Block::default()
         .title(title.to_string())
-        .borders(ratatui::widgets::Borders::ALL)
+        .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
 }
 
@@ -85,21 +86,23 @@ pub(crate) fn truncate_to_width(s: &str, max_width: usize) -> String {
 }
 
 /// Maps a [`HeartState`] to the heart glyph and style: filled when starred,
-/// an outline while hovered, red unless hovering would unstar. A hidden heart
-/// is a space in `hidden_color`, so it inherits the surrounding style.
-pub(crate) fn heart_to_tui(state: HeartState, hidden_color: Color) -> (&'static str, Style) {
+/// an outline while hovered, in the heart colour unless hovering would
+/// unstar. A hidden heart is a space in the dim colour, so it inherits the
+/// surrounding style.
+pub(crate) fn heart_to_tui(state: HeartState, palette: &Palette) -> (&'static str, Style) {
+    let colors = &palette.colors.general;
     if !state.visible() {
-        return (" ", Style::default().fg(hidden_color));
+        return (" ", Style::default().fg(colors.dim));
     }
     let glyph = if state.filled() {
         "\u{2665}"
     } else {
         "\u{2661}"
     };
-    let color = if state.is_red() {
-        Color::Red
+    let color = if state.is_accented() {
+        colors.heart
     } else {
-        Color::White
+        colors.heart_hovered
     };
     (glyph, Style::default().fg(color))
 }
@@ -112,7 +115,9 @@ pub(crate) fn needs_full_redraw(config: &Config) -> bool {
     config.layout().use_terminal_background
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
+/// Draws the UI. Called through [`App::draw`], which prepares the app for
+/// the frame first.
+pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     let size = frame.area();
     app.palette = Palette::new(&app.config);
     app.layout = FrameLayout::compute(app, size, CellMetrics::measure());
@@ -133,53 +138,38 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let main = app.layout.main;
     // The now-playing header and scrub bar are hidden while the loading
     // animation is active, so only the centered flock animation is visible.
-    if let Some(scrub) = app.layout.scrub {
+    if let Some(scrub) = app.layout.scrub.clone() {
         let now_playing = app.layout.now_playing;
         now_playing::draw(frame, app, main.now_playing, now_playing.as_ref());
         scrub_bar::draw(frame, app, &scrub);
     }
 
     let panel = app.layout.panel;
+    if let Some(view) = app.layout.main_view {
+        draw_view(
+            frame,
+            app,
+            view.id,
+            view.framed.then_some(panel),
+            view.inner,
+            true,
+        );
+    }
     match app.layout.content {
-        MainContent::Library { framed } | MainContent::LibraryPreview { framed } => {
-            if framed {
-                library::draw_in_frame(frame, app, panel);
-            } else {
-                library::draw(frame, app, panel);
-            }
-        }
-        MainContent::Loading => library::draw(frame, app, panel),
-        MainContent::EmptySidebar => {
-            library::draw(frame, app, panel);
-            frame.render_widget(
-                dim_message(sidebar::EMPTY_SIDEBAR_MESSAGE, &app.palette),
-                Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1),
-            );
-        }
-        MainContent::Search => {
-            let mouse = app.panel_mouse_position();
-            search::draw(
-                frame,
-                &mut app.search,
-                &app.palette,
-                &app.logic,
-                mouse,
-                panel,
-                search::results_rect(panel),
-            );
-        }
+        MainContent::Loading => draw_loading(frame, app, panel),
+        MainContent::EmptySidebar => sidebar::draw_empty(frame, app, panel),
         MainContent::Sidebar => sidebar::draw_components(frame, app, true),
-        MainContent::Logs => {
-            let mouse = app.panel_mouse_position();
-            logs::draw(frame, &mut app.logs, &app.palette, mouse, panel);
-        }
-        MainContent::Queue => queue::draw_panel(frame, app),
+        MainContent::Library { .. }
+        | MainContent::LibraryPreview { .. }
+        | MainContent::Search
+        | MainContent::Queue
+        | MainContent::Logs => {}
     }
 
     if let Some(settings) = app.layout.settings {
-        app.layout.rows.settings = settings::draw(
+        settings::draw(
             frame,
-            &app.settings,
+            &mut app.settings,
             &app.config,
             &app.palette,
             settings.rect,
@@ -220,6 +210,42 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
+/// Draws view `id` into `inner`, inside a frame drawn over `framed` with
+/// the view's title and border colour if it is given. `focused` shows the
+/// view's selection.
+pub(crate) fn draw_view(
+    frame: &mut Frame,
+    app: &mut App,
+    id: ViewId,
+    framed: Option<Rect>,
+    inner: Rect,
+    focused: bool,
+) {
+    app.with_view(id, |view, cx| {
+        if let Some(rect) = framed {
+            let block = framed_block(&view.title(cx), view.border_color(&cx.palette.colors));
+            frame.render_widget(block, rect);
+        }
+        if !inner.is_empty() {
+            view.draw(frame, cx, inner, focused);
+        }
+    });
+}
+
+/// Draws the loading screen at `area`, or the error that stopped the
+/// library from loading.
+fn draw_loading(frame: &mut Frame, app: &mut App, area: Rect) {
+    if let Some(error) = app.logic.library_load_error() {
+        loading::draw_connection_error(frame, &app.palette, &error, app.config_path(), area);
+        return;
+    }
+    // The loading screen animates, so it asks to be redrawn for as long as
+    // it is on screen; nothing else changes during the initial fetch.
+    app.request_render_animation(loading::FRAME_INTERVAL);
+    let track_count = app.logic.library().track_count();
+    loading::draw(frame, app.elapsed(), &app.palette, track_count, area);
+}
+
 /// The quit dialog, centred in a terminal of `size`.
 pub(crate) fn quit_dialog_rect(size: Rect) -> Rect {
     // The prompt is padded by a space on each side, inside the border.
@@ -233,7 +259,8 @@ pub(crate) fn quit_dialog_rect(size: Rect) -> Rect {
 fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
     let colors = &app.palette.colors;
     let position = app.logic.get_playing_position();
-    let lyrics_line = app.lyrics.current_inline_line(position);
+    let playing = app.logic.get_playing_track_id();
+    let lyrics_line = app.lyrics.current_inline_line(playing.as_ref(), position);
 
     let line = if let Some(lyrics_line) = lyrics_line {
         let mut spans = Vec::new();
@@ -241,7 +268,7 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
         if let Some(start) = lyrics_line.start {
             spans.push(Span::styled(
                 format!(" {} ", lyrics::lyric_timestamp(start)),
-                Style::default().fg(colors.library.track_name_playing),
+                Style::default().fg(colors.general.accent),
             ));
         } else {
             spans.push(Span::raw(" "));
@@ -266,7 +293,7 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
     // Use top and bottom borders to visually separate inline lyrics from
     // the content area above and the help bar below.
     let block = Block::default()
-        .borders(ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::BOTTOM)
+        .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(Style::default().fg(colors.sidebar.lyrics_border));
     // Clear the area first so library content underneath doesn't bleed through.
     frame.render_widget(Clear, area);
@@ -282,6 +309,7 @@ mod render_tests {
         Terminal,
         backend::TestBackend,
         layout::{Position, Rect, Size},
+        style::Color,
     };
     use ratatui_image::{
         Image, Resize,
@@ -364,8 +392,7 @@ mod render_tests {
             .flat_map(|y| (0..2u16).map(move |x| (x, y)))
             .any(|(x, y)| {
                 let cell = buffer.cell(Position { x, y }).unwrap();
-                cell.fg != ratatui::style::Color::default()
-                    || cell.bg != ratatui::style::Color::default()
+                cell.fg != Color::default() || cell.bg != Color::default()
             });
 
         assert!(
@@ -402,8 +429,7 @@ mod render_tests {
             .flat_map(|y| (0..2u16).map(move |x| (x, y)))
             .any(|(x, y)| {
                 let cell = buffer.cell(Position { x, y }).unwrap();
-                cell.fg != ratatui::style::Color::default()
-                    || cell.bg != ratatui::style::Color::default()
+                cell.fg != Color::default() || cell.bg != Color::default()
             });
 
         assert!(!has_color, "fallback path should not render image colors");
@@ -439,8 +465,7 @@ mod render_tests {
                 .flat_map(|y| (0..8u16).map(move |x| (x, y)))
                 .any(|(x, y)| {
                     let cell = buffer.cell(Position { x, y }).unwrap();
-                    cell.fg != ratatui::style::Color::default()
-                        || cell.bg != ratatui::style::Color::default()
+                    cell.fg != Color::default() || cell.bg != Color::default()
                 });
         assert!(
             has_content_scrolled,
@@ -464,8 +489,7 @@ mod render_tests {
                 .flat_map(|y| (0..8u16).map(move |x| (x, y)))
                 .any(|(x, y)| {
                     let cell = buffer2.cell(Position { x, y }).unwrap();
-                    cell.fg != ratatui::style::Color::default()
-                        || cell.bg != ratatui::style::Color::default()
+                    cell.fg != Color::default() || cell.bg != Color::default()
                 });
         assert!(
             has_content_normal,

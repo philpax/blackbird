@@ -1,3 +1,6 @@
+//! The session's log, kept in memory for the logs panel: a tracing layer
+//! writes each event into a bounded [`LogBuffer`], which the panel reads.
+
 use std::{
     collections::VecDeque,
     fmt::{Debug, Write as _},
@@ -5,10 +8,10 @@ use std::{
 };
 
 use tracing::Subscriber;
-use tracing_subscriber::Layer;
+use tracing_subscriber::{Layer, layer::Context};
 
 /// Maximum number of log entries to keep in the buffer.
-const MAX_LOG_ENTRIES: usize = 1000;
+pub(crate) const MAX_LOG_ENTRIES: usize = 1000;
 
 /// A log entry with level, target, and message.
 #[derive(Debug, Clone)]
@@ -20,44 +23,54 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// The entries of a [`LogBuffer`].
+#[derive(Debug, Default)]
+pub struct Log {
+    /// The entries, oldest first.
+    pub entries: VecDeque<LogEntry>,
+    /// How many entries have been evicted to make room for newer ones, so
+    /// that a reader can tell how far the entries moved since it last read
+    /// them.
+    pub evicted: usize,
+}
+
 /// Shared log buffer that can be written to by the tracing layer and read by the UI.
 #[derive(Clone)]
 pub struct LogBuffer {
-    entries: Arc<Mutex<VecDeque<LogEntry>>>,
+    log: Arc<Mutex<Log>>,
 }
 
 impl LogBuffer {
     pub fn new() -> Self {
         Self {
-            entries: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
+            log: Arc::new(Mutex::new(Log {
+                entries: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+                evicted: 0,
+            })),
         }
     }
 
     /// Push a new log entry, evicting old entries if the buffer is full.
     fn push(&self, entry: LogEntry) {
-        let mut entries = self.lock();
-        if entries.len() >= MAX_LOG_ENTRIES {
-            entries.pop_front();
+        let mut log = self.lock();
+        if log.entries.len() >= MAX_LOG_ENTRIES {
+            log.entries.pop_front();
+            log.evicted += 1;
         }
-        entries.push_back(entry);
-    }
-
-    /// Locks the entries, oldest first. Logging from any thread blocks while
-    /// the guard is held, so hold it only to read.
-    pub fn entries(&self) -> MutexGuard<'_, VecDeque<LogEntry>> {
-        self.lock()
+        log.entries.push_back(entry);
     }
 
     /// Get the number of log entries.
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().entries.len()
     }
 
-    /// Locks the entries. A thread that panicked while logging leaves them
-    /// intact (a push either happened or didn't), so a poisoned lock is
-    /// still usable.
-    fn lock(&self) -> MutexGuard<'_, VecDeque<LogEntry>> {
-        self.entries
+    /// Locks the log. Logging from any thread blocks while the guard is
+    /// held, so hold it only to read. A thread that panicked while logging
+    /// leaves the log intact (a push either happened or didn't), so a
+    /// poisoned lock is still usable.
+    pub fn lock(&self) -> MutexGuard<'_, Log> {
+        self.log
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -78,11 +91,7 @@ impl<S> Layer<S> for LogBufferLayer
 where
     S: Subscriber,
 {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         let metadata = event.metadata();
         let level = *metadata.level();
         let mut visitor = EventVisitor::default();
@@ -153,7 +162,7 @@ mod tests {
         let buffer = LogBuffer::new();
         let subscriber = Registry::default().with(LogBufferLayer::new(buffer.clone()));
         tracing::subscriber::with_default(subscriber, log);
-        buffer.entries().iter().cloned().collect()
+        buffer.lock().entries.iter().cloned().collect()
     }
 
     /// Structured fields are kept after the message, as `key=value` pairs.
@@ -171,6 +180,23 @@ mod tests {
             entries[0].message,
             r#"failed to fetch error=connection refused attempt=3 path="a/b""#
         );
+    }
+
+    /// Once the buffer is full, each new entry evicts the oldest, and the
+    /// evictions are counted.
+    #[test]
+    fn a_full_buffer_counts_its_evictions() {
+        let buffer = LogBuffer::new();
+        let subscriber = Registry::default().with(LogBufferLayer::new(buffer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            for i in 0..MAX_LOG_ENTRIES + 3 {
+                tracing::info!("entry {i}");
+            }
+        });
+        let log = buffer.lock();
+        assert_eq!(log.entries.len(), MAX_LOG_ENTRIES);
+        assert_eq!(log.evicted, 3);
+        assert_eq!(log.entries[0].message, "entry 3");
     }
 
     /// An event with only fields renders them without a leading space.

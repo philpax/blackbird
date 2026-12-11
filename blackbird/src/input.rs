@@ -1,12 +1,13 @@
 //! Input handling: keys, mouse buttons, and the wheel, applied to the app.
 //!
-//! Keys take one path. An open modal layer (the album art overlay, the quit
-//! dialog, the playback mode dropdown, or volume mode) takes the key;
-//! otherwise the key is mapped to an [`Action`] in the focused panel's
-//! [`KeyContext`] and [`dispatch`]ed. The focused panel handles the actions
-//! that are its own and leaves the rest to one global layer (transport,
-//! seeking, panel toggles, and so on). A help bar click dispatches its
-//! action the same way, so it always does what its key does.
+//! Keys take one path. A key is mapped to an [`Action`] in the
+//! [`KeyContext`] of the open [`Modal`] layer (the album art overlay, the
+//! quit dialog, the playback mode dropdown, or volume mode), or else of the
+//! focused panel, and [`dispatch`]ed. An open modal takes every action;
+//! otherwise the focused panel handles the actions that are its own and
+//! leaves the rest to one global layer (transport, seeking, panel toggles,
+//! and so on). A help bar click dispatches its action the same way, so it
+//! always does what its key does.
 //!
 //! Mouse events are hit-tested against the [`FrameLayout`] of the last drawn
 //! frame. A mouse-down starts a [`Drag`] when it lands on something that can
@@ -19,8 +20,8 @@ use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::{
-    app::{App, Drag, FocusedPanel},
-    keys::{Action, KeyContext, action_for},
+    app::{App, Drag, FocusedPanel, Modal},
+    keys::{Action, action_for},
     ui::{
         album_art_overlay::AlbumArtOverlay, frame_layout::Target, layout,
         now_playing::TransportButton, settings, view::ViewId,
@@ -39,45 +40,20 @@ pub(crate) enum Handled {
 
 /// Handles a key press.
 pub(crate) fn handle_key(app: &mut App, key: &KeyEvent) {
-    if app.album_art_overlay.is_some() {
-        if action_for(KeyContext::AlbumArtOverlay, key).is_some() {
-            app.album_art_overlay = None;
-        }
-        return;
-    }
-    if app.quit_confirming {
-        match action_for(KeyContext::QuitConfirm, key) {
-            Some(Action::Select) => app.should_quit = true,
-            _ => app.quit_confirming = false,
-        }
-        return;
-    }
-    if app.playback_mode_dropdown {
-        match action_for(KeyContext::PlaybackModeDropdown, key) {
-            Some(Action::Back | Action::Select) => app.playback_mode_dropdown = false,
-            Some(Action::MoveUp) => app.cycle_playback_mode(Direction::Backward),
-            Some(Action::MoveDown) => app.cycle_playback_mode(Direction::Forward),
-            _ => {}
-        }
-        return;
-    }
-    if app.volume_editing {
-        match action_for(KeyContext::Volume, key) {
-            Some(Action::VolumeUp) => app.adjust_volume(VOLUME_STEP),
-            Some(Action::VolumeDown) => app.adjust_volume(-VOLUME_STEP),
-            Some(Action::Back) => app.volume_editing = false,
-            _ => {}
-        }
-        return;
-    }
-    if let Some(action) = action_for(app.focus_key_context(), key) {
+    if let Some(action) = action_for(app.key_context(), key) {
         dispatch(app, action);
     }
 }
 
-/// Performs `action` in the focused panel, falling back to the global
-/// bindings for actions the panel doesn't handle.
+/// Performs `action` in the open modal layer, or else in the focused panel,
+/// falling back to the global bindings for actions the panel doesn't
+/// handle.
 pub(crate) fn dispatch(app: &mut App, action: Action) {
+    if let Some(modal) = app.modal() {
+        let modal = modal.clone();
+        modal_action(app, &modal, action);
+        return;
+    }
     let handled = match app.focused_view() {
         Some(id) => app.with_view(id, |view, cx| view.handle_action(cx, action)),
         None if app.focus() == FocusedPanel::Settings => settings::handle_action(app, action),
@@ -88,28 +64,49 @@ pub(crate) fn dispatch(app: &mut App, action: Action) {
     }
 }
 
+/// Performs `action` in `modal`, which takes every action while it is open.
+fn modal_action(app: &mut App, modal: &Modal, action: Action) {
+    match (modal, action) {
+        (Modal::QuitConfirm, Action::Select) => app.should_quit = true,
+        (Modal::PlaybackModeDropdown, Action::MoveUp) => {
+            app.cycle_playback_mode(Direction::Backward);
+        }
+        (Modal::PlaybackModeDropdown, Action::MoveDown) => {
+            app.cycle_playback_mode(Direction::Forward);
+        }
+        (Modal::Volume, Action::VolumeUp) => app.adjust_volume(VOLUME_STEP),
+        (Modal::Volume, Action::VolumeDown) => app.adjust_volume(-VOLUME_STEP),
+        (_, Action::Back | Action::Select) => app.close_modal(),
+        _ => {}
+    }
+}
+
 /// The bindings shared by every panel.
 fn global_action(app: &mut App, action: Action) {
     match action {
-        Action::Quit => app.quit_confirming = true,
+        Action::Quit => app.open_modal(Modal::QuitConfirm),
         Action::PlayPause => app.logic.handle(bc::LogicRequestMessage::ToggleCurrent),
         Action::Stop => app.logic.handle(bc::LogicRequestMessage::StopCurrent),
         Action::Next => app.logic.handle(bc::LogicRequestMessage::Next),
         Action::Previous => app.logic.handle(bc::LogicRequestMessage::Previous),
         Action::NextGroup => app.logic.handle(bc::LogicRequestMessage::NextGroup),
         Action::PreviousGroup => app.logic.handle(bc::LogicRequestMessage::PreviousGroup),
-        Action::SeekForward => app.seek_relative(SEEK_STEP_SECS),
-        Action::SeekBackward => app.seek_relative(-SEEK_STEP_SECS),
+        Action::SeekForward => app.logic.handle(bc::LogicRequestMessage::SeekBy {
+            seconds: SEEK_STEP_SECS,
+        }),
+        Action::SeekBackward => app.logic.handle(bc::LogicRequestMessage::SeekBy {
+            seconds: -SEEK_STEP_SECS,
+        }),
         Action::CyclePlaybackMode(direction) => app.cycle_playback_mode(direction),
         Action::ToggleSortOrder(direction) => app.cycle_sort_order(direction),
         Action::Star => app.toggle_star_playing(),
         Action::Search => app.toggle_focus(FocusedPanel::Search),
-        Action::Lyrics => app.toggle_focus(FocusedPanel::Sidebar),
+        Action::FocusSidebar => app.toggle_focus(FocusedPanel::Sidebar),
         Action::Logs => app.toggle_focus(FocusedPanel::Logs),
         Action::Queue => app.toggle_focus(FocusedPanel::Queue),
         Action::Settings => app.toggle_focus(FocusedPanel::Settings),
         Action::ToggleSidebar => app.toggle_sidebar(),
-        Action::VolumeMode => app.volume_editing = true,
+        Action::VolumeMode => app.open_modal(Modal::Volume),
         Action::GotoPlaying => {
             if let Some(track_id) = app.logic.get_playing_track_id() {
                 app.logic.set_scroll_target(&track_id);
@@ -168,25 +165,26 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: &MouseEvent) {
 /// Handles a left button press on `target`.
 fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
     match target {
-        Target::DismissQuit => app.quit_confirming = false,
-        Target::DismissOverlay | Target::OverlayClose => app.album_art_overlay = None,
-        Target::DismissDropdown => app.playback_mode_dropdown = false,
+        Target::DismissQuit
+        | Target::DismissOverlay
+        | Target::OverlayClose
+        | Target::DismissDropdown => app.close_modal(),
         Target::QuitDialog | Target::Overlay | Target::InlineLyrics => {}
         Target::DropdownItem(i) => {
             if let Some(mode) = PlaybackMode::ALL.get(i) {
                 app.logic.set_playback_mode(*mode);
             }
-            app.playback_mode_dropdown = false;
+            app.close_modal();
         }
         Target::AlbumArt => {
             if let Some(details) = app.logic.get_track_display_details()
                 && let Some(cover_art_id) = details.cover_art_id
             {
-                app.album_art_overlay = Some(AlbumArtOverlay::new(
+                app.open_modal(Modal::Overlay(AlbumArtOverlay::new(
                     cover_art_id,
                     &details.album_artist,
                     &details.album_name,
-                ));
+                )));
             }
         }
         Target::TrackHeart => app.toggle_star_playing(),
@@ -213,7 +211,7 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
                 TransportButton::Next => Action::Next,
             },
         ),
-        Target::PlaybackModeLabel => app.playback_mode_dropdown = !app.playback_mode_dropdown,
+        Target::PlaybackModeLabel => app.open_modal(Modal::PlaybackModeDropdown),
         Target::Scrub => {
             app.drag = Some(Drag::Scrub);
             continue_drag(app, Drag::Scrub, x, y);
@@ -225,6 +223,7 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
             if app
                 .layout
                 .scrub
+                .as_ref()
                 .is_some_and(|scrub| scrub.volume_bar.contains((x, y).into()))
             {
                 continue_drag(app, Drag::Volume, x, y);
@@ -246,9 +245,9 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
         }
         Target::Settings => settings::press(app, y),
         Target::MainPanel => {
-            if let Some((id, area)) = app.layout.main_view {
-                app.set_focus(id.panel());
-                press_view(app, id, area, x, y);
+            if let Some(view) = app.layout.interactive_view() {
+                app.set_focus(view.id.panel());
+                press_view(app, view.id, view.inner, x, y);
             }
         }
         Target::HelpItem(action) => dispatch(app, action),
@@ -267,13 +266,23 @@ fn press_view(app: &mut App, id: ViewId, area: Rect, x: u16, y: u16) {
 fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
     match drag {
         Drag::Scrub => {
-            if let Some(ratio) = app.layout.scrub.and_then(|scrub| scrub.seek_ratio(x)) {
+            if let Some(ratio) = app
+                .layout
+                .scrub
+                .as_ref()
+                .and_then(|scrub| scrub.seek_ratio(x))
+            {
                 // Seeking waits for the release; the bar previews it.
                 app.scrub_preview_ratio = Some(ratio);
             }
         }
         Drag::Volume => {
-            if let Some(ratio) = app.layout.scrub.and_then(|scrub| scrub.volume_ratio(x)) {
+            if let Some(ratio) = app
+                .layout
+                .scrub
+                .as_ref()
+                .and_then(|scrub| scrub.volume_ratio(x))
+            {
                 app.logic.set_volume(ratio);
             }
         }
@@ -359,8 +368,8 @@ pub(crate) fn scroll(app: &mut App, x: u16, y: u16, delta: i32) {
                 None => scroll_focused(app, direction, steps),
             }
         }
-        Some(Target::MainPanel) => match app.layout.main_view {
-            Some((id, _)) => app.with_view(id, |view, cx| view.wheel(cx, direction, steps)),
+        Some(Target::MainPanel) => match app.layout.interactive_view() {
+            Some(view) => app.with_view(view.id, |view, cx| view.wheel(cx, direction, steps)),
             None => scroll_focused(app, direction, steps),
         },
         _ => scroll_focused(app, direction, steps),
@@ -427,22 +436,21 @@ mod tests {
     use blackbird_client_shared::config::{SidebarComponent, SidebarPosition};
     use blackbird_core::{blackbird_state::TrackId, test_support::raw_library};
     use crossterm::event::{KeyCode, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+    use ratatui::layout::Rect;
 
     use super::*;
     use crate::{
         config::Config,
-        test_support::test_app,
-        ui::{self, flat_library::LibraryEntry, queue::QUEUE_RADIUS},
+        test_support::{TestApp, test_app},
+        ui::{flat_library::LibraryEntry, queue::QUEUE_RADIUS},
     };
 
     // Wide enough for the whole library help bar.
     const SIZE: Rect = Rect::new(0, 0, 240, 30);
 
     /// Draws a frame, which lays it out for hit-testing.
-    fn draw(app: &mut App) {
-        let mut terminal = Terminal::new(TestBackend::new(SIZE.width, SIZE.height)).unwrap();
-        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    fn draw(app: &mut TestApp) {
+        app.render(SIZE.width, SIZE.height);
     }
 
     fn mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
@@ -533,13 +541,14 @@ mod tests {
     #[test]
     fn clicks_during_the_quit_dialog_do_not_reach_the_ui() {
         let mut app = test_app();
-        app.quit_confirming = true;
         draw(&mut app);
         let (x, y) = help_item(&app, Action::Search);
+        app.open_modal(Modal::QuitConfirm);
+        draw(&mut app);
         click(&mut app, x, y);
         assert_eq!(app.focus(), FocusedPanel::Library);
         // A click outside the dialog dismisses it, like a key other than yes.
-        assert!(!app.quit_confirming);
+        assert!(app.modal().is_none());
         assert!(!app.should_quit);
     }
 
@@ -547,18 +556,18 @@ mod tests {
     fn the_wheel_under_the_overlay_scrolls_nothing() {
         let mut app = test_app();
         fill_library(&mut app, 20, 5);
-        app.album_art_overlay = Some(AlbumArtOverlay::new(
+        app.open_modal(Modal::Overlay(AlbumArtOverlay::new(
             bc::blackbird_state::CoverArtId("art".into()),
             "artist",
             "album",
-        ));
+        )));
         draw(&mut app);
         let inner = app.layout.panel_inner;
         let line = app.library.line();
         scroll(&mut app, inner.x + 2, inner.y + 2, 3);
         assert_eq!(app.library.line(), line);
 
-        app.album_art_overlay = None;
+        app.close_modal();
         draw(&mut app);
         scroll(&mut app, inner.x + 2, inner.y + 2, 3);
         assert!(app.library.line() > line);
@@ -653,7 +662,11 @@ mod tests {
         let tracks = queue_tracks(&mut app, 60);
         app.set_focus(FocusedPanel::Queue);
         draw(&mut app);
-        let (_, list) = app.layout.main_view.expect("the queue should be shown");
+        let list = app
+            .layout
+            .main_view
+            .expect("the queue should be shown")
+            .inner;
         mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
@@ -770,10 +783,11 @@ mod tests {
         // toggling it.
         let (x, y) = help_item(&app, Action::VolumeMode);
         click(&mut app, x, y);
+        draw(&mut app);
         click(&mut app, x, y);
-        assert!(app.volume_editing);
+        assert!(matches!(app.modal(), Some(Modal::Volume)));
         press(&mut app, KeyCode::Esc);
-        assert!(!app.volume_editing);
+        assert!(app.modal().is_none());
 
         // Closing search from the help bar resets it, as Esc does.
         press(&mut app, KeyCode::Char('/'));
@@ -872,5 +886,37 @@ mod tests {
         assert_eq!(app.sidebar.focused, 1);
         wheel.flush(&mut app);
         assert_eq!(app.sidebar.focused, 0);
+    }
+
+    /// At most one modal layer is open: opening one closes the other, so
+    /// closing it returns to the panels, not to the one it replaced.
+    #[test]
+    fn a_modal_replaces_the_open_one() {
+        let mut app = test_app();
+        press(&mut app, KeyCode::Char('v'));
+        assert!(matches!(app.modal(), Some(Modal::Volume)));
+        mouse_down(&mut app, Target::PlaybackModeLabel, 0, 0);
+        assert!(matches!(app.modal(), Some(Modal::PlaybackModeDropdown)));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal().is_none());
+    }
+
+    /// The help bar shows the open modal's bindings, and its entries act in
+    /// the modal, as its keys do.
+    #[test]
+    fn the_help_bar_shows_the_open_modal() {
+        let mut app = test_app();
+        app.logic.set_volume(0.5);
+        press(&mut app, KeyCode::Char('v'));
+        draw(&mut app);
+        let actions: Vec<Action> = app.layout.help_bar.items.iter().map(|(_, a)| *a).collect();
+        assert!(!actions.contains(&Action::Search), "{actions:?}");
+        let (x, y) = help_item(&app, Action::VolumeUp);
+        click(&mut app, x, y);
+        assert!(app.logic.get_volume() > 0.5);
+        assert!(matches!(app.modal(), Some(Modal::Volume)));
+        let (x, y) = help_item(&app, Action::Back);
+        click(&mut app, x, y);
+        assert!(app.modal().is_none());
     }
 }

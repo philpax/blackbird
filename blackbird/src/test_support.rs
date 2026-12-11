@@ -1,10 +1,11 @@
-//! Test helpers for building an [`App`].
+//! Test helpers for building an [`App`] and drawing it.
 
 use std::ops::{Deref, DerefMut};
 
 use blackbird_client_shared::cover_art_cache;
 use blackbird_core as bc;
 use blackbird_test_support::{MockServer, TestDir};
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
 use crate::{app::App, config::Config, log_buffer::LogBuffer};
 
@@ -19,6 +20,27 @@ pub(crate) struct TestApp {
     /// Holds the cover art cache and the config file, so that tests don't
     /// touch the user's real cache or config.
     _dir: TestDir,
+}
+
+impl TestApp {
+    /// Draws a frame `width` by `height` cells the way the event loop does,
+    /// and returns what was drawn.
+    pub fn render(&mut self, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| self.app.draw(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+}
+
+/// The text drawn in `buffer`, a line per row.
+pub(crate) fn screen_text(buffer: &Buffer) -> String {
+    let width = usize::from(buffer.area.width.max(1));
+    buffer
+        .content()
+        .chunks(width)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl Deref for TestApp {

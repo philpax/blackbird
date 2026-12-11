@@ -1,6 +1,8 @@
 //! The similar songs view: tracks like the playing one, as the server
 //! suggests them. The suggestions need not be in the library.
 
+use std::borrow::Cow;
+
 use blackbird_core::{
     self as bc,
     blackbird_state::{Track, TrackId},
@@ -16,10 +18,10 @@ use super::{
     view::{ListBacked, ViewContext},
 };
 
-/// What the view has for the playing track.
+/// What the view has fetched.
 #[derive(Debug, Default)]
 enum Results {
-    /// Nothing has been fetched for the playing track.
+    /// Nothing has been fetched since the last track started.
     #[default]
     Idle,
     /// The similar songs to the track are being fetched.
@@ -31,6 +33,16 @@ enum Results {
     },
 }
 
+impl Results {
+    /// The tracks fetched, if any.
+    fn tracks(&self) -> &[Track] {
+        match self {
+            Results::Loaded { tracks, .. } => tracks,
+            Results::Idle | Results::Loading(_) => &[],
+        }
+    }
+}
+
 /// The similar songs to the playing track.
 #[derive(Debug, Default)]
 pub(crate) struct SimilarSongsView {
@@ -39,10 +51,6 @@ pub(crate) struct SimilarSongsView {
 }
 
 impl SimilarSongsView {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// The track the results are for, or are being fetched for.
     pub fn track_id(&self) -> Option<&TrackId> {
         match &self.results {
@@ -69,64 +77,35 @@ impl SimilarSongsView {
         };
         self.list.reset();
     }
-
-    fn tracks(&self) -> &[Track] {
-        match &self.results {
-            Results::Loaded { tracks, .. } => tracks,
-            Results::Idle | Results::Loading(_) => &[],
-        }
-    }
 }
 
 impl ListBacked for SimilarSongsView {
-    fn list(&self) -> &ListView {
-        &self.list
-    }
-
-    fn list_mut(&mut self) -> &mut ListView {
-        &mut self.list
-    }
-
-    fn len(&self, _cx: &ViewContext) -> usize {
-        self.tracks().len()
-    }
-
-    /// Plays result `index`, a fresh pick from outside the queue, so it
-    /// re-anchors the queue.
-    fn activate(&mut self, cx: &mut ViewContext, index: usize) {
-        if let Some(track) = self.tracks().get(index) {
-            cx.logic.request_play_track(&track.id, bc::PlayPick::Anchor);
-        }
-    }
-}
-
-impl SidebarView for SimilarSongsView {
-    fn title(&self) -> &'static str {
-        " Similar songs "
+    fn title(&self, _cx: &ViewContext) -> Cow<'static, str> {
+        " Similar songs ".into()
     }
 
     fn border_color(&self, colors: &Colors) -> Color {
         colors.sidebar.similar_border
     }
 
-    fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
-        let message = match &self.results {
-            Results::Idle => Some("No track is playing."),
-            Results::Loading(_) => Some("Loading similar songs..."),
-            Results::Loaded { tracks, .. } if tracks.is_empty() => {
-                Some("No similar songs available for this track.")
-            }
-            Results::Loaded { .. } => None,
+    /// Draws the results for the playing track. Results for another track
+    /// are never drawn: until the playing track's are fetched, it shows as
+    /// loading.
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
+        let playing = cx.logic.get_playing_track_id();
+        let message = match (&self.results, &playing) {
+            (_, None) => Some("No track is playing."),
+            (Results::Loaded { track_id, tracks }, Some(playing)) if track_id == playing => tracks
+                .is_empty()
+                .then_some("No similar songs available for this track."),
+            _ => Some("Loading similar songs..."),
         };
         if let Some(message) = message {
             frame.render_widget(dim_message(message, cx.palette), area);
             return;
         }
         let library = cx.logic.library();
-        let tracks = match &self.results {
-            Results::Loaded { tracks, .. } => tracks.as_slice(),
-            Results::Idle | Results::Loading(_) => &[],
-        };
+        let tracks = self.results.tracks();
         let rows = TrackRows {
             tracks: RowSource::Fetched(tracks),
             current: None,
@@ -144,7 +123,29 @@ impl SidebarView for SimilarSongsView {
         );
     }
 
-    fn on_track_started(&mut self, _cx: &ViewContext) {
+    fn list(&self) -> &ListView {
+        &self.list
+    }
+
+    fn list_mut(&mut self) -> &mut ListView {
+        &mut self.list
+    }
+
+    fn len(&self, _cx: &ViewContext) -> usize {
+        self.results.tracks().len()
+    }
+
+    /// Plays result `index`, a fresh pick from outside the queue, so it
+    /// re-anchors the queue.
+    fn activate(&mut self, cx: &mut ViewContext, index: usize) {
+        if let Some(track) = self.results.tracks().get(index) {
+            cx.logic.request_play_track(&track.id, bc::PlayPick::Anchor);
+        }
+    }
+}
+
+impl SidebarView for SimilarSongsView {
+    fn on_track_started(&mut self, _logic: &bc::Logic) {
         self.results = Results::Idle;
         self.list.reset();
     }
@@ -152,11 +153,13 @@ impl SidebarView for SimilarSongsView {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use blackbird_client_shared::config::SidebarComponent;
     use blackbird_core::test_support::track;
-    use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
-    use crate::test_support::test_app;
+    use crate::test_support::{screen_text, test_app};
 
     fn data(track_id: &str, similar: &[&str]) -> bc::SimilarSongsData {
         bc::SimilarSongsData {
@@ -168,8 +171,7 @@ mod tests {
     #[test]
     fn similar_songs_are_kept_until_the_next_track() {
         let app = test_app();
-        let cx = app.view_context();
-        let mut view = SimilarSongsView::new();
+        let mut view = SimilarSongsView::default();
         view.on_fetch_started(&TrackId("current".into()));
         assert!(matches!(view.results, Results::Loading(_)));
         // A response for an earlier track is ignored.
@@ -177,34 +179,30 @@ mod tests {
         assert!(matches!(view.results, Results::Loading(_)));
         view.on_loaded(&data("current", &["a"]));
         assert_eq!(view.track_id(), Some(&TrackId("current".into())));
-        assert_eq!(view.tracks().len(), 1);
+        assert_eq!(view.results.tracks().len(), 1);
 
-        view.on_track_started(&cx);
+        view.on_track_started(&app.logic);
         assert_eq!(view.track_id(), None);
-        assert!(view.tracks().is_empty());
+        assert!(view.results.tracks().is_empty());
     }
 
     /// Suggestions the library doesn't have are drawn with their own
     /// details, not their IDs.
     #[test]
     fn suggestions_outside_the_library_are_drawn() {
-        let app = test_app();
-        let cx = app.view_context();
-        let mut view = SimilarSongsView::new();
-        view.on_fetch_started(&TrackId("current".into()));
-        view.on_loaded(&data("current", &["elsewhere"]));
+        let mut app = test_app();
+        let current = TrackId("current".into());
+        app.logic.set_playing(current.clone(), Duration::ZERO);
+        let sidebar = app.config.sidebar_mut();
+        sidebar.enabled = true;
+        sidebar.set_components(vec![SidebarComponent::SimilarSongs]);
+        app.sidebar.similar_songs.on_fetch_started(&current);
+        app.sidebar
+            .similar_songs
+            .on_loaded(&data("current", &["elsewhere"]));
 
-        let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
-        terminal
-            .draw(|frame| view.draw(frame, &cx, frame.area(), false))
-            .unwrap();
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
+        app.config.layout_mut().sidebar_width = 60;
+        let screen = screen_text(&app.render(120, 20));
         assert!(screen.contains("Track elsewhere"), "{screen}");
         assert!(!screen.contains("[elsewhere]"), "{screen}");
     }

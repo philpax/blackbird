@@ -1,4 +1,5 @@
-//! The help bar: the key bindings of the focused context, each clickable.
+//! The help bar: the key bindings of the open modal layer or the focused
+//! panel, each clickable.
 //!
 //! The bar is built once per frame as part of the
 //! [`FrameLayout`](super::frame_layout::FrameLayout), so the line that is drawn
@@ -60,7 +61,7 @@ impl Builder {
 
 /// Builds the help bar for the focused context into `area`.
 pub(crate) fn build(app: &App, area: Rect) -> HelpBar {
-    let highlight = Style::default().fg(app.palette.colors.library.track_name_playing);
+    let highlight = Style::default().fg(app.palette.colors.general.accent);
     let mut b = Builder {
         spans: Vec::new(),
         items: Vec::new(),
@@ -70,33 +71,45 @@ pub(crate) fn build(app: &App, area: Rect) -> HelpBar {
     };
     b.push(" ".to_string(), Style::default(), None);
 
-    for entry in keys::help_entries(app.focus_key_context()) {
+    let context = app.key_context();
+    let map = keys::key_map(context);
+    // An action is shown with the first key bound to it in the context, and
+    // only if it has a description there.
+    let label = |action: Action| {
+        let key = map.key_for(action)?;
+        let desc = action.description(&app.logic)?;
+        Some((key.label(), desc))
+    };
+
+    for entry in keys::help_entries(context) {
         match *entry {
             HelpEntry::Single(action) => {
-                if let Some((key, desc)) = action.help_label(&app.logic) {
+                if let Some((key, desc)) = label(action) {
                     b.entry(&key, &desc, action);
                 }
             }
             HelpEntry::Custom(action, desc) => {
-                if let Some((key, _)) = action.help_label(&app.logic) {
+                if let Some((key, _)) = label(action) {
                     b.entry(&key, desc, action);
                 }
             }
-            HelpEntry::Pair(first, second, desc) => {
-                match (first.help_label(&app.logic), second.help_label(&app.logic)) {
-                    (Some((key_a, _)), Some((key_b, _))) => {
-                        b.push(key_a.to_string(), highlight, Some(first));
-                        b.push("/".to_string(), highlight, None);
-                        b.push(key_b.to_string(), highlight, Some(second));
-                        b.push(format!(":{desc} "), Style::default(), None);
-                    }
-                    // With only one of the pair available, it is shown as a
-                    // single entry with its own description.
-                    (Some((key, own_desc)), None) => b.entry(&key, &own_desc, first),
-                    (None, Some((key, own_desc))) => b.entry(&key, &own_desc, second),
-                    (None, None) => {}
+            HelpEntry::Pair(first, second, desc) => match (label(first), label(second)) {
+                (Some((key_a, desc_a)), Some((key_b, _))) => {
+                    b.push(key_a.to_string(), highlight, Some(first));
+                    b.push("/".to_string(), highlight, None);
+                    b.push(key_b.to_string(), highlight, Some(second));
+                    b.push(
+                        format!(":{} ", desc.unwrap_or(&desc_a)),
+                        Style::default(),
+                        None,
+                    );
                 }
-            }
+                // With only one of the pair available, it is shown as a
+                // single entry with its own description.
+                (Some((key, own_desc)), None) => b.entry(&key, &own_desc, first),
+                (None, Some((key, own_desc))) => b.entry(&key, &own_desc, second),
+                (None, None) => {}
+            },
         }
     }
 

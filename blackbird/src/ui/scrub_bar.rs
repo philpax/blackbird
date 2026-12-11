@@ -4,6 +4,7 @@
 //! [`FrameLayout`](super::frame_layout::FrameLayout); drawing and the mouse
 //! mapping both read it, so the seekable range is the range that is drawn.
 
+use blackbird_core::util::seconds_to_hms_string;
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Position, Rect},
@@ -11,9 +12,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use smol_str::{SmolStr, format_smolstr};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::App;
+use crate::app::{App, Modal};
 
 const SCRUB_BAR_MIN_WIDTH: u16 = 20;
 const VOLUME_SLIDER_WIDTH: u16 = 16;
@@ -22,8 +24,8 @@ const VOLUME_ICON_WIDTH: u16 = 2;
 /// The width of the " nnn%" label after the volume bar.
 const VOLUME_LABEL_WIDTH: u16 = 5;
 
-/// The geometry of the scrub bar row.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The geometry of the scrub bar row, and what it shows.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ScrubLayout {
     /// The scrub bar, including the time label at its right edge.
     pub bar: Rect,
@@ -34,10 +36,15 @@ pub(crate) struct ScrubLayout {
     pub volume: Rect,
     /// The part of the volume slider that maps to a volume.
     pub volume_bar: Rect,
+    /// How much of the bar is filled: the position shown, as a fraction of
+    /// the track.
+    ratio: f32,
+    /// The time label at the right edge of the bar.
+    label: SmolStr,
 }
 
 impl ScrubLayout {
-    /// Lays out the scrub bar row in `area` for the current time label.
+    /// Lays out the scrub bar row in `area` for the position shown.
     pub fn new(app: &App, area: Rect) -> Self {
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
@@ -47,7 +54,8 @@ impl ScrubLayout {
             ])
             .split(area);
         let (bar, volume) = (chunks[0], chunks[1]);
-        let label_width = u16::try_from(time_label(app).width()).unwrap_or(u16::MAX);
+        let (ratio, label) = shown_position(app);
+        let label_width = u16::try_from(label.width()).unwrap_or(u16::MAX);
         let seekable = Rect {
             width: bar.width.saturating_sub(label_width),
             ..bar
@@ -64,6 +72,8 @@ impl ScrubLayout {
             seekable,
             volume,
             volume_bar,
+            ratio,
+            label,
         }
     }
 
@@ -88,9 +98,12 @@ impl ScrubLayout {
     }
 }
 
-/// The track position and duration in seconds, or zeroes with no track.
-fn position_and_duration(app: &App) -> (f32, f32) {
-    app.logic
+/// The position the scrub bar shows, as a fraction of the track, and its
+/// time label (` position / duration `). While dragging, both show the
+/// previewed position, which gives instant feedback.
+fn shown_position(app: &App) -> (f32, SmolStr) {
+    let (position_secs, duration_secs) = app
+        .logic
         .get_track_display_details()
         .map(|d| {
             (
@@ -98,39 +111,27 @@ fn position_and_duration(app: &App) -> (f32, f32) {
                 d.track_duration.as_secs_f32(),
             )
         })
-        .unwrap_or((0.0, 0.0))
-}
-
-/// The time label at the right edge of the scrub bar: ` position / duration `.
-/// While dragging it shows the previewed position, matching the fill.
-fn time_label(app: &App) -> String {
-    let (position_secs, duration_secs) = position_and_duration(app);
-    let display_position_secs = if let Some(preview) = app.scrub_preview_ratio {
-        preview.clamp(0.0, 1.0) * duration_secs
+        .unwrap_or((0.0, 0.0));
+    let (ratio, shown_secs) = if let Some(preview) = app.scrub_preview_ratio {
+        let preview = preview.clamp(0.0, 1.0);
+        (preview, preview * duration_secs)
     } else if duration_secs > 0.0 {
-        position_secs
+        (
+            (position_secs / duration_secs).clamp(0.0, 1.0),
+            position_secs,
+        )
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    let position_str =
-        blackbird_core::util::seconds_to_hms_string(display_position_secs as u32, true);
-    let duration_str = blackbird_core::util::seconds_to_hms_string(duration_secs as u32, true);
-    format!(" {position_str} / {duration_str} ")
+    let position = seconds_to_hms_string(shown_secs as u32, true);
+    let duration = seconds_to_hms_string(duration_secs as u32, true);
+    (ratio, format_smolstr!(" {position} / {duration} "))
 }
 
 /// Draws the scrub bar and the volume slider.
 pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
     let colors = &app.palette.colors;
-    let (position_secs, duration_secs) = position_and_duration(app);
-
-    // The preview ratio gives instant feedback while dragging.
-    let ratio = if let Some(preview) = app.scrub_preview_ratio {
-        preview.clamp(0.0, 1.0)
-    } else if duration_secs > 0.0 {
-        (position_secs / duration_secs).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let ratio = layout.ratio;
 
     // Each column shows empty, a left-half block, or a full block, giving
     // twice the resolution of the built-in Gauge widget.
@@ -139,7 +140,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
     let full_cols = filled_half_blocks / 2;
     let has_half = filled_half_blocks % 2 == 1;
 
-    let fg = colors.library.track_name_playing;
+    let fg = colors.general.accent;
     let bg = colors.general.background;
     let buf = frame.buffer_mut();
     let y = layout.bar.y;
@@ -170,7 +171,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
         ..layout.bar
     };
     frame.render_widget(
-        Paragraph::new(time_label(app))
+        Paragraph::new(layout.label.as_str())
             .style(Style::default().fg(colors.now_playing.duration).bg(bg)),
         label_area,
     );
@@ -180,8 +181,8 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
     let slider_width = layout.volume_bar.width as usize;
     let filled = ((volume * slider_width as f32).round() as usize).min(slider_width);
     let empty = slider_width.saturating_sub(filled);
-    let vol_active_color = if app.volume_editing {
-        colors.library.track_name_playing
+    let vol_active_color = if matches!(app.modal(), Some(Modal::Volume)) {
+        colors.general.accent
     } else {
         colors.general.dim
     };

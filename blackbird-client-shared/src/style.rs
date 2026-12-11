@@ -235,7 +235,7 @@ macro_rules! style {
 }
 
 style! {
-    /// General app-wide colours (background, default text).
+    /// General app-wide colours (background, default text, the accent).
     general: General = "General" {
         /// The app background.
         background = "Background", [0.65, 0.40, 0.01];
@@ -244,6 +244,17 @@ style! {
         /// Secondary text: hints, empty-state messages, and labels that sit
         /// behind the content.
         dim = "Dim text", [0.0, 0.0, 0.5];
+        /// The accent of the interface: the scrub and volume bars, the help
+        /// bar's keys, the play button, scrollbar markers, the settings
+        /// highlight, the loading screen, and the timestamp of the lyric
+        /// being sung.
+        accent = "Accent", [0.55, 0.70, 1.0];
+        /// A heart that stars its item: filled when starred, an outline
+        /// while hovered over an unstarred item.
+        heart = "Heart", [0.0, 1.0, 1.0];
+        /// The outline of a starred item's heart while hovered, which
+        /// unstars it.
+        heart_hovered = "Heart (hovered, starred)", [0.0, 0.0, 1.0];
     }
 
     /// Library list colours.
@@ -309,11 +320,13 @@ style! {
 pub enum HeartState {
     /// Unstarred + not hovered: invisible.
     Hidden,
-    /// Unstarred + hovered: show red outline (preview what starring looks like).
+    /// Unstarred + hovered: show an outline in the heart colour (preview what
+    /// starring looks like).
     Preview,
-    /// Starred + not hovered: show red filled.
+    /// Starred + not hovered: show filled in the heart colour.
     Active,
-    /// Starred + hovered: show white outline (indicate "click to unstar").
+    /// Starred + hovered: show an outline in the hovered heart colour
+    /// (indicate "click to unstar").
     HoveredActive,
 }
 
@@ -331,7 +344,9 @@ impl HeartState {
         !matches!(self, Self::Hidden)
     }
 
-    pub fn is_red(&self) -> bool {
+    /// Whether the heart is drawn in the heart colour, rather than the
+    /// hovered heart colour.
+    pub fn is_accented(&self) -> bool {
         matches!(self, Self::Preview | Self::Active)
     }
 

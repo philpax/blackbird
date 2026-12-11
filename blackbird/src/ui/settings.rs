@@ -32,7 +32,6 @@ use crate::{
 };
 
 use super::{
-    frame_layout::ListRows,
     framed_block,
     palette::{Palette, hsv_color},
     text_input::TextInput,
@@ -501,11 +500,42 @@ enum Editing {
     },
 }
 
+/// The rows of the settings list as they were last drawn, for mapping a row
+/// on screen back to the item drawn there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ListRows {
+    /// The area the items were drawn into.
+    area: Rect,
+    /// The first item drawn.
+    first: usize,
+    /// The height of every item, drawn or not.
+    heights: Vec<u16>,
+}
+
+impl ListRows {
+    /// The item drawn at row `y`, with the line of the item that row shows.
+    fn item_at(&self, y: u16) -> Option<(usize, u16)> {
+        if y < self.area.y || y >= self.area.bottom() {
+            return None;
+        }
+        let mut row = y - self.area.y;
+        for (index, &height) in self.heights.iter().enumerate().skip(self.first) {
+            if row < height {
+                return Some((index, row));
+            }
+            row -= height;
+        }
+        None
+    }
+}
+
 pub struct SettingsState {
     selected_index: usize,
     editing: Editing,
     sections: Vec<Section>,
     rows: Vec<Row>,
+    /// Where the rows were last drawn, which clicks are mapped through.
+    drawn: ListRows,
 }
 
 impl SettingsState {
@@ -524,6 +554,7 @@ impl SettingsState {
             editing: Editing::None,
             sections,
             rows,
+            drawn: ListRows::default(),
         };
         state.reset();
         state
@@ -589,21 +620,22 @@ impl SettingsState {
     }
 }
 
-/// Draws the settings list into `area`, returning where each row was drawn
+/// Draws the settings list into `area`, keeping where each row was drawn
 /// for mouse hit-testing.
 pub(crate) fn draw(
     frame: &mut Frame,
-    state: &SettingsState,
+    state: &mut SettingsState,
     config: &Config,
     palette: &Palette,
     area: Rect,
-) -> ListRows {
+) {
     let block = framed_block(" Settings ", palette.colors.panels.border);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if inner.height == 0 || inner.width == 0 {
-        return ListRows::default();
+        state.drawn = ListRows::default();
+        return;
     }
 
     let look = RowLook::new(palette);
@@ -631,11 +663,11 @@ pub(crate) fn draw(
         &mut list_state,
     );
 
-    ListRows {
+    state.drawn = ListRows {
         area: inner,
         first,
         heights,
-    }
+    };
 }
 
 /// The first row to draw so that the selected row is centred where possible
@@ -666,7 +698,7 @@ impl RowLook {
     fn new(palette: &Palette) -> Self {
         let colors = &palette.colors;
         Self {
-            highlight: colors.library.track_name_playing,
+            highlight: colors.general.accent,
             text: colors.general.text,
             dim: colors.general.dim,
             header: colors.library.album,
@@ -914,6 +946,7 @@ fn edit(state: &mut SettingsState, config: &mut Config, action: Action) -> Setti
         editing,
         sections,
         rows,
+        drawn: _,
     } = state;
     let Some(Row::Field(s, f)) = rows.get(*selected_index) else {
         *editing = Editing::None;
@@ -1059,20 +1092,15 @@ fn edit_components(
 /// Handles a press at row `y` of the settings panel as it was last drawn,
 /// applying what the press edited.
 pub(crate) fn press(app: &mut App, y: u16) {
-    handle_mouse_click(
-        &mut app.settings,
-        &mut app.config,
-        &app.layout.rows.settings,
-        y,
-    );
+    handle_mouse_click(&mut app.settings, &mut app.config, y);
     apply(app);
 }
 
-/// Handles a mouse click at row `y` of the settings list as `rows` was drawn.
-/// Selects the clicked row and activates it (toggles bools, cycles enums,
-/// enters edit mode for text).
-fn handle_mouse_click(state: &mut SettingsState, config: &mut Config, rows: &ListRows, y: u16) {
-    let Some((clicked_index, line)) = rows.item_at(y) else {
+/// Handles a mouse click at row `y` of the settings list as it was last
+/// drawn. Selects the clicked row and activates it (toggles bools, cycles
+/// enums, enters edit mode for text).
+fn handle_mouse_click(state: &mut SettingsState, config: &mut Config, y: u16) {
+    let Some((clicked_index, line)) = state.drawn.item_at(y) else {
         return;
     };
     if clicked_index >= state.rows.len() {
@@ -1106,8 +1134,26 @@ pub fn scroll_selection(state: &mut SettingsState, delta: i32) {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
     use super::*;
     use crate::test_support::test_app;
+
+    #[test]
+    fn list_rows_map_multi_line_items() {
+        let rows = ListRows {
+            area: Rect::new(0, 10, 20, 6),
+            first: 1,
+            heights: vec![1, 1, 3, 1, 1],
+        };
+        assert_eq!(rows.item_at(9), None);
+        assert_eq!(rows.item_at(10), Some((1, 0)));
+        assert_eq!(rows.item_at(11), Some((2, 0)));
+        assert_eq!(rows.item_at(13), Some((2, 2)));
+        assert_eq!(rows.item_at(14), Some((3, 0)));
+        assert_eq!(rows.item_at(15), Some((4, 0)));
+        assert_eq!(rows.item_at(16), None);
+    }
 
     /// The index of the row labelled `label`.
     fn row_of(state: &SettingsState, label: &str) -> usize {
@@ -1166,18 +1212,17 @@ mod tests {
         assert!(matches!(state.editing, Editing::Components { .. }));
 
         let area = Rect::new(0, 0, 40, 30);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
-        let mut rows = ListRows::default();
+        let mut terminal = Terminal::new(TestBackend::new(40, 30)).unwrap();
         terminal
-            .draw(|frame| rows = draw(frame, &state, &config, &Palette::default(), area))
+            .draw(|frame| draw(frame, &mut state, &config, &Palette::default(), area))
             .unwrap();
+        let rows = state.drawn.clone();
         let list_height = rows.heights[list_row];
         assert!(list_height > 1, "the edited list should be expanded");
 
         // Lines of the expanded row other than its header do nothing.
         let header_y = rows.area.y + rows.heights[rows.first..list_row].iter().sum::<u16>();
-        handle_mouse_click(&mut state, &mut config, &rows, header_y + 1);
+        handle_mouse_click(&mut state, &mut config, header_y + 1);
         assert_eq!(state.selected_index, list_row);
         assert!(matches!(state.editing, Editing::Components { .. }));
 
@@ -1187,7 +1232,7 @@ mod tests {
         let below = (list_row + 1..state.rows.len())
             .find(|&i| state.rows[i].is_selectable())
             .unwrap();
-        handle_mouse_click(&mut state, &mut config, &rows, below_y);
+        handle_mouse_click(&mut state, &mut config, below_y);
         assert_eq!(state.selected_index, below);
     }
 
@@ -1323,11 +1368,10 @@ mod tests {
 
         // The error is drawn beside the text.
         let area = Rect::new(0, 0, 60, 60);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 60)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 60)).unwrap();
         terminal
             .draw(|frame| {
-                draw(frame, &state, &config, &Palette::default(), area);
+                draw(frame, &mut state, &config, &Palette::default(), area);
             })
             .unwrap();
         let screen: String = terminal

@@ -8,7 +8,7 @@
 //! [`GroupLayout`](blackbird_client_shared::group_layout::GroupLayout)), so
 //! that mapping between entries and lines doesn't walk the library.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use blackbird_client_shared::{
     config::{AlbumArtStyle, Layout},
@@ -68,6 +68,19 @@ pub enum LibraryEntry {
 }
 
 impl LibraryEntry {
+    /// The lines of a group header: the artist, then the album.
+    pub const HEADER_HEIGHT: usize = 2;
+
+    /// The line of the entry that ends with its heart: a track's only line,
+    /// or a header's album line.
+    pub fn heart_line(&self) -> Option<usize> {
+        match self {
+            LibraryEntry::Track { .. } => Some(0),
+            LibraryEntry::GroupHeader { .. } => Some(1),
+            LibraryEntry::GroupSpacer { .. } | LibraryEntry::AlbumGap => None,
+        }
+    }
+
     /// Returns the track ID of the entry, if it is a track.
     pub fn track_id(&self) -> Option<&TrackId> {
         match self {
@@ -84,7 +97,7 @@ impl LibraryEntry {
 
     pub fn height(&self) -> usize {
         match self {
-            LibraryEntry::GroupHeader { .. } => 2,
+            LibraryEntry::GroupHeader { .. } => Self::HEADER_HEIGHT,
             LibraryEntry::Track { .. }
             | LibraryEntry::GroupSpacer { .. }
             | LibraryEntry::AlbumGap => 1,
@@ -305,7 +318,7 @@ impl FlatLibrary {
     }
 
     /// The entries with a line in `lines`.
-    pub fn on_screen(&self, lines: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    pub fn on_screen(&self, lines: Range<usize>) -> Range<usize> {
         self.lines.visible(lines, 0)
     }
 

@@ -89,7 +89,7 @@ fn scaled([h, s, v]: Hsv, factor: f32) -> Hsv {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::BTreeSet, fs, time::Duration};
 
     use blackbird_client_shared::{config::SidebarComponent, style::Style};
     use blackbird_core::{
@@ -177,7 +177,8 @@ mod tests {
         let sidebar = app.config.sidebar_mut();
         sidebar.enabled = true;
         sidebar.set_components(vec![SidebarComponent::Lyrics, SidebarComponent::Queue]);
-        app.lyrics.on_track_started(&TrackId("a2".into()), true);
+        app.logic.set_playing(TrackId("a2".into()), Duration::ZERO);
+        app.lyrics.wants_fetch(&TrackId("a2".into()));
         app.lyrics.on_lyrics_loaded(&sample_lyrics());
         app.sidebar.queue.reset(&app.logic);
 
@@ -186,7 +187,7 @@ mod tests {
         let mut draw = |app: &mut App| {
             // The first draw lays the views out; the second shows them settled.
             for _ in 0..2 {
-                terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+                terminal.draw(|frame| app.draw(frame)).unwrap();
             }
             buffers.push(terminal.backend().buffer().clone());
         };
@@ -222,8 +223,10 @@ mod tests {
         assert!(defaults.iter().all(|buffer| !draws_in(buffer, marker)));
 
         type Restyle = fn(&mut Style);
-        let cases: [(&str, usize, Restyle); 5] = [
+        let cases: [(&str, usize, Restyle); 7] = [
             ("general.dim", 0, |style| style.general.dim = MARKER),
+            ("general.accent", 0, |style| style.general.accent = MARKER),
+            ("general.heart", 0, |style| style.general.heart = MARKER),
             ("sidebar.lyrics_text", 0, |style| {
                 style.sidebar.lyrics_text = MARKER
             }),
@@ -243,10 +246,35 @@ mod tests {
         }
     }
 
+    /// The playing-track colour of the library marks the playing track in
+    /// the library and the track lists, and nothing else: the chrome is
+    /// coloured by the accent.
+    #[test]
+    fn the_library_playing_colour_only_marks_the_playing_track() {
+        const MARKER: Hsv = [0.5, 1.0, 1.0];
+        let marker = hsv_color(MARKER);
+        let buffers = sample_buffers(|style| style.library.track_name_playing = MARKER);
+        let buffer = &buffers[0];
+        let rows: BTreeSet<u16> = buffer
+            .content()
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.fg == marker)
+            .map(|(i, _)| buffer.pos_of(i).1)
+            .collect();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let text: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, row)].symbol())
+                .collect();
+            assert!(text.contains("▶") && text.contains("Track a2"), "{text}");
+        }
+    }
+
     #[test]
     #[ignore = "writes the fixture"]
     fn write_default_frames() {
-        std::fs::write(
+        fs::write(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/ui/testdata/default_frames.txt"

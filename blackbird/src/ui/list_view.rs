@@ -23,7 +23,7 @@ use crate::keys::Action;
 use super::{
     layout,
     palette::Palette,
-    scroll::{InertiaTick, Release, ScrollbarLook, Scroller},
+    scroll::{Release, ScrollbarLook, Scroller},
     underline,
 };
 
@@ -67,10 +67,6 @@ pub(crate) struct ListView {
 }
 
 impl ListView {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// The selected row.
     pub fn selected(&self) -> usize {
         self.selected
@@ -104,6 +100,15 @@ impl ListView {
     /// Keeps the selection within `len` rows, as when the items changed.
     pub fn clamp_selection(&mut self, len: usize) {
         self.selected = self.selected.min(len.saturating_sub(1));
+    }
+
+    /// Keeps the selection and the viewport on the same items after `count`
+    /// items were removed from the front of a list now `len` rows long. A
+    /// selection that was removed moves to the first row.
+    pub fn remove_front(&mut self, count: usize, len: usize) {
+        self.selected = self.selected.saturating_sub(count);
+        let line = self.viewport.line().saturating_sub(count);
+        self.viewport.set_line(line, len);
     }
 
     /// Returns to the top with nothing pressed and no motion.
@@ -143,7 +148,7 @@ impl ListView {
     /// Lays the list out in `area` for `len` rows: the viewport takes the
     /// area's height, and a pending reveal of the selection happens now that
     /// the height is known.
-    pub fn layout(&mut self, area: Rect, len: usize) {
+    fn layout(&mut self, area: Rect, len: usize) {
         let height = area.height as usize;
         self.viewport.layout(height, len);
         if height == 0 || self.reveal == Reveal::None {
@@ -160,15 +165,6 @@ impl ListView {
         self.reveal = Reveal::None;
     }
 
-    /// The scrollbar column of a list drawn in `area`, while it has one.
-    fn scrollbar(&self, area: Rect, len: usize) -> Option<Rect> {
-        self.viewport.needs_scrollbar(len).then(|| Rect {
-            x: area.right().saturating_sub(1),
-            width: area.width.min(1),
-            ..area
-        })
-    }
-
     /// Handles a press at `(x, y)` on the list drawn in `area`: the
     /// scrollbar starts a scrollbar drag, and a row is selected and becomes
     /// a click if it is released without a drag.
@@ -178,9 +174,9 @@ impl ListView {
         }
         self.reveal = Reveal::None;
         self.interrupt(len);
-        if let Some(line) = self
-            .viewport
-            .press_scrollbar(self.scrollbar(area, len), len, x, y)
+        if let Some(line) =
+            self.viewport
+                .press_scrollbar(self.viewport.scrollbar_column(area, len), len, x, y)
         {
             self.follow(Some(line), len);
             return;
@@ -196,10 +192,9 @@ impl ListView {
     /// press on the list drawn in `area`.
     pub fn drag(&mut self, area: Rect, len: usize, x: u16, y: u16) {
         self.reveal = Reveal::None;
-        let drag = self
-            .viewport
-            .drag(area, self.scrollbar(area, len), len, x, y);
-        self.follow(drag.follow(), len);
+        let column = self.viewport.scrollbar_column(area, len);
+        let line = self.viewport.drag(area, column, len, x, y);
+        self.follow(line, len);
     }
 
     /// Handles the button's release of a list of `len` rows, returning the
@@ -207,11 +202,10 @@ impl ListView {
     pub fn release(&mut self, len: usize) -> Option<usize> {
         match self.viewport.release() {
             Release::Click(index) => Some(index),
-            Release::Settled { center } => {
-                self.follow(Some(center), len);
+            Release::Follow(line) => {
+                self.follow(line, len);
                 None
             }
-            Release::Idle | Release::InertiaStarted => None,
         }
     }
 
@@ -224,14 +218,9 @@ impl ListView {
 
     /// Advances a fling by one tick, returning whether the viewport moved.
     pub fn tick(&mut self, len: usize) -> bool {
-        match self.viewport.tick_inertia(len) {
-            InertiaTick::Moved => true,
-            InertiaTick::Stopped { center } => {
-                self.follow(Some(center), len);
-                false
-            }
-            InertiaTick::Inactive | InertiaTick::Tickless => false,
-        }
+        let tick = self.viewport.tick_inertia(len);
+        self.follow(tick.follow, len);
+        tick.moved
     }
 
     /// Whether a fling is in progress.
@@ -336,7 +325,7 @@ mod tests {
 
     #[test]
     fn a_click_activates_its_row_on_release() {
-        let mut list = ListView::new();
+        let mut list = ListView::default();
         draw(&mut list, None);
         list.press(AREA, LEN, AREA.x + 1, row_y(2));
         assert_eq!(list.selected(), 2);
@@ -349,7 +338,7 @@ mod tests {
     /// under the cursor as it goes.
     #[test]
     fn a_drag_scrolls_and_selects_the_row_under_the_cursor() {
-        let mut list = ListView::new();
+        let mut list = ListView::default();
         list.select(20, LEN);
         draw(&mut list, None);
         let line = list.viewport.line();
@@ -364,7 +353,7 @@ mod tests {
     /// cursor, with the selection at the middle of the viewport.
     #[test]
     fn a_scrollbar_press_jumps_and_drags() {
-        let mut list = ListView::new();
+        let mut list = ListView::default();
         draw(&mut list, None);
         let x = AREA.right() - 1;
         list.press(AREA, LEN, x, AREA.bottom() - 1);
@@ -380,7 +369,7 @@ mod tests {
     /// at its middle, as in the library.
     #[test]
     fn the_wheel_snaps_the_selection_to_the_middle_of_the_viewport() {
-        let mut list = ListView::new();
+        let mut list = ListView::default();
         draw(&mut list, None);
         list.wheel(1, 4, LEN);
         assert_eq!(list.viewport.line(), 4);
@@ -394,7 +383,7 @@ mod tests {
 
     #[test]
     fn keyboard_selection_comes_into_view_when_drawn() {
-        let mut list = ListView::new();
+        let mut list = ListView::default();
         list.navigate(Action::GotoBottom, LEN);
         assert_eq!(list.selected(), LEN - 1);
         let rows = draw(&mut list, None);
@@ -405,7 +394,7 @@ mod tests {
 
     #[test]
     fn only_the_hovered_row_is_underlined() {
-        let mut list = ListView::new();
+        let mut list = ListView::default();
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
         terminal
             .draw(|frame| {

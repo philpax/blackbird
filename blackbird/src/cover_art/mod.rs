@@ -17,7 +17,8 @@ pub use quantize::ArtColorGrid;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    mem,
+    sync::{Arc, mpsc::Receiver},
     time::Duration,
 };
 
@@ -27,14 +28,18 @@ use blackbird_client_shared::{
 };
 use blackbird_core::{CoverArt, Logic, blackbird_state::CoverArtId};
 use image::{
-    DynamicImage, Rgba,
+    DynamicImage, Rgba, RgbaImage,
     imageops::{self, FilterType},
+    load_from_memory,
 };
 use ratatui::layout::Size;
 use ratatui_image::{
     FontSize, Resize,
     picker::{Picker, ProtocolType},
-    protocol::{Protocol, kitty::Kitty},
+    protocol::{
+        Protocol,
+        kitty::{Kitty, delete_image_sequence},
+    },
     sliced::SlicedProtocol,
 };
 
@@ -104,8 +109,9 @@ pub struct CoverArtCache {
     /// thumbnails, and the overlay.
     fixed: ProtocolSet<Protocol>,
     /// Sliced protocols for the library BelowAlbum art (scrollable). The art
-    /// area dimensions derive from the terminal size (`large_art_cols()`), so
-    /// a resize produces new keys and recomputes the art.
+    /// area's width derives from the terminal's cell size
+    /// ([`ArtColumn::large`](crate::ui::layout::ArtColumn::large)), so a
+    /// change of font size produces new keys and recomputes the art.
     sliced: ProtocolSet<SlicedProtocol>,
     /// Monotonic source of kitty image ids, shared by both protocol sets.
     /// Starts at 0 and pre-increments, so ids begin at 1 (id 0 is avoided)
@@ -124,10 +130,7 @@ pub struct CoverArtCache {
 impl CoverArtCache {
     /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`, or
     /// only in memory without one.
-    pub fn new(
-        cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
-        cache_dir: Option<DiskCacheDir>,
-    ) -> Self {
+    pub fn new(cover_art_loaded_rx: Receiver<CoverArt>, cache_dir: Option<DiskCacheDir>) -> Self {
         let pool = ThreadPool::new(POOL_SIZE);
         Self {
             inner: cover_art_cache::CoverArtCache::new(
@@ -198,6 +201,18 @@ impl CoverArtCache {
         changed
     }
 
+    /// Forgets all cached art and everything derived from it, queueing
+    /// deletions of the protocols' terminal images, for when the server
+    /// changes and the same ids may name different art. See
+    /// [`cover_art_cache::CoverArtCache::clear`].
+    pub fn clear(&mut self) {
+        self.inner.clear();
+        self.grids.evict_matching(|_| true);
+        let is_tmux = self.protocol_picker.as_ref().is_some_and(Picker::is_tmux);
+        self.fixed.clear(&mut self.pending_deletes, is_tmux);
+        self.sliced.clear(&mut self.pending_deletes, is_tmux);
+    }
+
     /// Takes the kitty image-deletion escape sequences accumulated since the
     /// last call, for the render loop to write to the terminal. Returns
     /// `None` when there is nothing to delete. Deleting an image the terminal
@@ -205,7 +220,7 @@ impl CoverArtCache {
     /// not matter as long as it follows the frame that stopped drawing the
     /// art (which the render loop guarantees by draining after `update`).
     pub fn take_pending_deletes(&mut self) -> Option<String> {
-        (!self.pending_deletes.is_empty()).then(|| std::mem::take(&mut self.pending_deletes))
+        (!self.pending_deletes.is_empty()).then(|| mem::take(&mut self.pending_deletes))
     }
 
     /// Record a `Nearby` demand for library-resolution art: albums just
@@ -294,18 +309,25 @@ impl CoverArtCache {
     /// art overlay. `resolution` is the source resolution to request from the
     /// server (`Library` for thumbnails, `Full` for the overlay), and `size`
     /// is the render size in character cells. See [`ProtocolSet::get`] for
-    /// how the protocol is built and upgraded. Returns `None` before the
-    /// first decode completes or when no picker is configured, so the caller
-    /// can fall back to half-block rendering.
+    /// how the protocol is built and upgraded. The boolean is `true` while
+    /// better data is loading or a rebuild is in flight. Returns `None`
+    /// before the first decode completes or when no picker is configured,
+    /// so the caller can fall back to half-block rendering.
     pub fn protocol(
         &mut self,
         cover_art_id: Option<&CoverArtId>,
         resolution: Resolution,
         size: Size,
-    ) -> Option<Arc<Protocol>> {
+    ) -> Option<(Arc<Protocol>, bool)> {
         let (picker, key, source) = self.protocol_source(cover_art_id, resolution, size)?;
-        self.fixed
-            .get(&self.pool, picker, &mut self.next_image_id, key, source)
+        self.fixed.get(
+            &self.pool,
+            picker,
+            &mut self.next_image_id,
+            key,
+            resolution,
+            source,
+        )
     }
 
     /// Returns a sliced image protocol for scrollable rendering via
@@ -317,11 +339,17 @@ impl CoverArtCache {
         &mut self,
         cover_art_id: Option<&CoverArtId>,
         size: Size,
-    ) -> Option<Arc<SlicedProtocol>> {
+    ) -> Option<(Arc<SlicedProtocol>, bool)> {
         let (picker, key, source) =
             self.protocol_source(cover_art_id, Resolution::Library, size)?;
-        self.sliced
-            .get(&self.pool, picker, &mut self.next_image_id, key, source)
+        self.sliced.get(
+            &self.pool,
+            picker,
+            &mut self.next_image_id,
+            key,
+            Resolution::Library,
+            source,
+        )
     }
 
     /// Demands art for an image protocol and returns what building it needs:
@@ -348,17 +376,18 @@ trait ProtocolKind: Sized + Send + 'static {
     /// Builds the protocol for the picker's terminal graphics protocol from
     /// an image already sized to the exact pixel area of `size`.
     ///
-    /// For kitty, the protocol is constructed directly with `image_id` (a
-    /// blackbird-managed id) so its terminal image can be reused across
-    /// rebuilds and deleted on eviction — the only protocol with a persistent
-    /// terminal-side image store to manage. Other protocols go through the
-    /// picker, which embeds their image data inline per render and has no id
-    /// to manage.
+    /// `image_id` is a blackbird-managed kitty image id, present exactly
+    /// when the picker's protocol is kitty. The kitty protocol is
+    /// constructed directly with it, so its terminal image can be reused
+    /// across rebuilds and deleted on eviction: kitty is the only protocol
+    /// with a persistent terminal-side image store to manage. Other
+    /// protocols go through the picker, which embeds their image data inline
+    /// per render and has no id to manage.
     fn build(
         picker: &Picker,
         image: DynamicImage,
         size: Size,
-        image_id: u32,
+        image_id: Option<u32>,
     ) -> Result<Self, String>;
 }
 
@@ -367,13 +396,13 @@ impl ProtocolKind for Protocol {
         picker: &Picker,
         image: DynamicImage,
         size: Size,
-        image_id: u32,
+        image_id: Option<u32>,
     ) -> Result<Self, String> {
-        match picker.protocol_type() {
-            ProtocolType::Kitty => Kitty::new(image, size, image_id, picker.is_tmux())
+        match image_id {
+            Some(image_id) => Kitty::new(image, size, image_id, picker.is_tmux())
                 .map(Protocol::Kitty)
                 .map_err(|e| e.to_string()),
-            _ => picker
+            None => picker
                 .new_protocol(image, size, Resize::Fit(None))
                 .map_err(|e| e.to_string()),
         }
@@ -385,13 +414,13 @@ impl ProtocolKind for SlicedProtocol {
         picker: &Picker,
         image: DynamicImage,
         size: Size,
-        image_id: u32,
+        image_id: Option<u32>,
     ) -> Result<Self, String> {
-        match picker.protocol_type() {
-            ProtocolType::Kitty => Kitty::new(image, size, image_id, picker.is_tmux())
+        match image_id {
+            Some(image_id) => Kitty::new(image, size, image_id, picker.is_tmux())
                 .map(SlicedProtocol::Kitty)
                 .map_err(|e| e.to_string()),
-            _ => SlicedProtocol::new_with_resize(picker, image, size, Resize::Fit(None))
+            None => SlicedProtocol::new_with_resize(picker, image, size, Resize::Fit(None))
                 .map_err(|e| e.to_string()),
         }
     }
@@ -418,6 +447,8 @@ struct ProtocolSet<P> {
     /// The kitty image id assigned to each live protocol, so its terminal
     /// image can be deleted on eviction and overwritten (rather than
     /// duplicated) when the same key is rebuilt at a higher resolution.
+    /// Empty unless the picker's protocol is kitty, so no deletions are
+    /// written to terminals that don't speak it.
     ids: HashMap<ProtocolKey, u32>,
 }
 
@@ -434,7 +465,9 @@ impl<P: ProtocolKind> ProtocolSet<P> {
         self.drawn.clear();
     }
 
-    /// Returns the protocol for `key`, marking it drawn this frame. The
+    /// Returns the protocol for `key`, marking it drawn this frame, with
+    /// whether a better one is on its way: `source` is below `resolution`,
+    /// the resolution the caller wants, or a rebuild is in flight. The
     /// protocol is decoded from `source` in a background thread; while
     /// better source data is loading, a protocol from the best
     /// currently-available resolution is served and replaced once the better
@@ -445,20 +478,25 @@ impl<P: ProtocolKind> ProtocolSet<P> {
         picker: Picker,
         next_image_id: &mut u32,
         key: ProtocolKey,
+        resolution: Resolution,
         source: Option<SourceBytes>,
-    ) -> Option<Arc<P>> {
+    ) -> Option<(Arc<P>, bool)> {
         self.drawn.insert(key.clone());
-        let image_id = alloc_id(&mut self.ids, next_image_id, &key);
+        let image_id = (picker.protocol_type() == ProtocolType::Kitty)
+            .then(|| alloc_id(&mut self.ids, next_image_id, &key));
         let size = Size {
             width: key.1,
             height: key.2,
         };
-        self.cache
-            .get_or_compute(pool, &key, source, move |bytes| {
-                let image = decode_centered(&bytes, picker.font_size(), size)?;
-                P::build(&picker, image, size, image_id)
-            })
-            .value
+        let loading = source
+            .as_ref()
+            .is_none_or(|(source_resolution, _)| *source_resolution != resolution);
+        let lookup = self.cache.get_or_compute(pool, &key, source, move |bytes| {
+            let image = decode_centered(&bytes, picker.font_size(), size)?;
+            P::build(&picker, image, size, image_id)
+        });
+        let stale = lookup.stale;
+        lookup.value.map(|protocol| (protocol, stale || loading))
     }
 
     /// Evicts every protocol for the art `id`, queueing deletions of their
@@ -466,6 +504,14 @@ impl<P: ProtocolKind> ProtocolSet<P> {
     fn evict_art(&mut self, id: &CoverArtId, pending: &mut String, is_tmux: bool) {
         let evicted = self.cache.evict_matching(|(key_id, _, _)| key_id == id);
         forget_protocol_images(pending, &mut self.ids, is_tmux, &evicted);
+    }
+
+    /// Evicts every protocol, queueing deletions of their terminal images
+    /// onto `pending`.
+    fn clear(&mut self, pending: &mut String, is_tmux: bool) {
+        let evicted = self.cache.evict_matching(|_| true);
+        forget_protocol_images(pending, &mut self.ids, is_tmux, &evicted);
+        self.drawn.clear();
     }
 
     /// Evicts the protocols not drawn in the most recent frame, so
@@ -500,9 +546,7 @@ fn forget_protocol_images(
 ) {
     for key in evicted_keys {
         if let Some(image_id) = ids.remove(key) {
-            pending.push_str(&ratatui_image::protocol::kitty::delete_image_sequence(
-                image_id, is_tmux,
-            ));
+            pending.push_str(&delete_image_sequence(image_id, is_tmux));
         }
     }
 }
@@ -521,10 +565,10 @@ fn decode_centered(bytes: &[u8], font_size: FontSize, size: Size) -> Result<Dyna
         return Err("the target area is empty".to_string());
     }
 
-    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let image = load_from_memory(bytes).map_err(|e| e.to_string())?;
     let scaled = image.resize(target_width, target_height, FilterType::Triangle);
 
-    let mut canvas = image::RgbaImage::from_pixel(target_width, target_height, Rgba([0, 0, 0, 0]));
+    let mut canvas = RgbaImage::from_pixel(target_width, target_height, Rgba([0, 0, 0, 0]));
     let x = i64::from((target_width - scaled.width()) / 2);
     let y = i64::from((target_height - scaled.height()) / 2);
     imageops::overlay(&mut canvas, &scaled, x, y);
@@ -532,14 +576,39 @@ fn decode_centered(bytes: &[u8], font_size: FontSize, size: Size) -> Result<Dyna
 }
 
 #[cfg(test)]
+impl CoverArtCache {
+    /// Whether a `cols`×`rows` colour grid of `id` has been asked for since
+    /// it was last evicted.
+    pub(crate) fn has_grid(&self, id: &CoverArtId, cols: usize, rows: usize) -> bool {
+        self.grids.contains(&(id.clone(), cols, rows))
+    }
+}
+
+/// Helpers for tests that need cover art.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
+
+    /// Encodes a solid red PNG of the given dimensions.
+    pub(crate) fn red_png(width: u32, height: u32) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(width, height, Rgba([255, 0, 0, 255]));
+        let mut buf = Vec::new();
+        PngEncoder::new(&mut buf)
+            .write_image(img.as_raw(), width, height, ExtendedColorType::Rgba8)
+            .unwrap();
+        buf
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::{fs, slice, sync::mpsc, thread, time::Instant};
 
     use blackbird_core::LogicArgs;
     use blackbird_test_support::{MockServer, TestDir};
-    use image::{ImageBuffer, ImageEncoder, codecs::png::PngEncoder};
 
-    use super::*;
+    use super::{test_support::red_png, *};
 
     fn key(name: &str) -> ProtocolKey {
         (CoverArtId(name.into()), 4, 4)
@@ -570,7 +639,7 @@ mod tests {
         let image_id = alloc_id(&mut ids, &mut next, &k);
 
         let mut pending = String::new();
-        forget_protocol_images(&mut pending, &mut ids, false, std::slice::from_ref(&k));
+        forget_protocol_images(&mut pending, &mut ids, false, slice::from_ref(&k));
         assert!(pending.contains(&format!("i={image_id}")));
         assert!(pending.contains("a=d,d=I"));
         assert!(!ids.contains_key(&k), "the id is released on delete");
@@ -581,34 +650,47 @@ mod tests {
         assert!(pending.is_empty());
     }
 
+    /// A picker for kitty, the protocol whose terminal images are managed.
+    fn kitty_picker() -> Picker {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        picker
+    }
+
+    /// Looks up `keys` in `set` through `picker`, with no source data.
+    fn draw_keys<P: ProtocolKind>(
+        set: &mut ProtocolSet<P>,
+        picker: &Picker,
+        next_image_id: &mut u32,
+        keys: &[&ProtocolKey],
+    ) {
+        let pool = ThreadPool::new(1);
+        for key in keys {
+            set.get(
+                &pool,
+                picker.clone(),
+                next_image_id,
+                (*key).clone(),
+                Resolution::Library,
+                None,
+            );
+        }
+    }
+
     /// A protocol drawn in the most recent frame survives
     /// [`ProtocolSet::evict_undrawn`]; one that wasn't drawn is evicted and
     /// its terminal image deleted. Evicting the art deletes the rest.
     #[test]
     fn test_protocol_set_evicts_undrawn_protocols() {
-        let pool = ThreadPool::new(1);
+        let picker = kitty_picker();
         let mut set = ProtocolSet::<Protocol>::new("test protocol");
         let mut next_image_id = 0;
         let (drawn, undrawn) = (key("drawn"), key("undrawn"));
-        for key in [&drawn, &undrawn] {
-            set.get(
-                &pool,
-                Picker::halfblocks(),
-                &mut next_image_id,
-                key.clone(),
-                None,
-            );
-        }
+        draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn, &undrawn]);
         let undrawn_id = set.ids[&undrawn];
 
         set.begin_frame();
-        set.get(
-            &pool,
-            Picker::halfblocks(),
-            &mut next_image_id,
-            drawn.clone(),
-            None,
-        );
+        draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn]);
         let mut pending = String::new();
         set.evict_undrawn(&mut pending, false);
         assert!(pending.contains(&format!("i={undrawn_id}")));
@@ -621,6 +703,53 @@ mod tests {
         assert!(set.ids.is_empty());
     }
 
+    /// Protocols other than kitty are assigned no image ids, so evicting them
+    /// writes no kitty deletions to a terminal that doesn't speak kitty.
+    #[test]
+    fn test_non_kitty_protocols_queue_no_deletes() {
+        for protocol_type in [
+            ProtocolType::Halfblocks,
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+        ] {
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol_type);
+            let mut set = ProtocolSet::<SlicedProtocol>::new("test protocol");
+            let mut next_image_id = 0;
+            let (drawn, undrawn) = (key("drawn"), key("undrawn"));
+            draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn, &undrawn]);
+            assert!(set.ids.is_empty(), "{protocol_type:?} has no image ids");
+            assert_eq!(next_image_id, 0);
+
+            set.begin_frame();
+            draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn]);
+            let mut pending = String::new();
+            set.evict_undrawn(&mut pending, false);
+            set.evict_art(&drawn.0, &mut pending, false);
+            set.clear(&mut pending, false);
+            assert!(pending.is_empty(), "{protocol_type:?} queued {pending:?}");
+        }
+    }
+
+    /// Clearing the cache drops its protocols and queues deletions of their
+    /// kitty images.
+    #[test]
+    fn test_clear_deletes_protocol_images() {
+        let (_tx, rx) = mpsc::channel::<CoverArt>();
+        let mut cache = CoverArtCache::new(rx, None);
+        cache.set_picker(Some(kitty_picker()));
+        let id = CoverArtId("art".into());
+        cache.protocol(Some(&id), Resolution::Library, Size::new(2, 2));
+        cache.sliced_protocol(Some(&id), Size::new(2, 2));
+
+        cache.clear();
+        let pending = cache.take_pending_deletes().unwrap_or_default();
+        assert!(pending.contains("i=1"));
+        assert!(pending.contains("i=2"));
+        assert!(cache.fixed.ids.is_empty());
+        assert!(cache.sliced.ids.is_empty());
+    }
+
     /// Verifies that the `ratatui-image` dependency can decode images with the
     /// workspace's enabled image formats (jpeg, png, webp, gif) — feature
     /// unification must provide these formats since `image-defaults` is disabled.
@@ -628,7 +757,7 @@ mod tests {
     fn test_dependency_image_format_unification() {
         let picker = Picker::halfblocks();
         let png_bytes = red_png(2, 2);
-        let dyn_img = image::load_from_memory(&png_bytes).expect("failed to decode test PNG");
+        let dyn_img = load_from_memory(&png_bytes).expect("failed to decode test PNG");
         let size = Size::new(2, 2);
         let protocol = picker
             .new_protocol(dyn_img, size, Resize::Fit(None))
@@ -641,7 +770,7 @@ mod tests {
     /// configured (Halfblock mode or before `set_picker` is called).
     #[test]
     fn test_no_picker_disables_protocols() {
-        let (_tx, rx) = std::sync::mpsc::channel::<CoverArt>();
+        let (_tx, rx) = mpsc::channel::<CoverArt>();
         let dir = TestDir::new();
         let cache_dir = cover_art_cache::create_disk_cache_dir(dir.to_path_buf()).unwrap();
         let mut cache = CoverArtCache::new(rx, Some(cache_dir));
@@ -652,17 +781,6 @@ mod tests {
                 .is_none()
         );
         assert!(cache.sliced_protocol(Some(&id), Size::new(2, 2)).is_none());
-    }
-
-    /// Encodes a solid red PNG of the given dimensions.
-    fn red_png(width: u32, height: u32) -> Vec<u8> {
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_pixel(width, height, Rgba([255, 0, 0, 255]));
-        let mut buf = Vec::new();
-        PngEncoder::new(&mut buf)
-            .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8)
-            .unwrap();
-        buf
     }
 
     /// Verifies that non-square art is scaled to fit the slot and centered
@@ -718,9 +836,9 @@ mod tests {
         let dir = TestDir::new();
         let cache_dir = cover_art_cache::create_disk_cache_dir(dir.to_path_buf()).unwrap();
         let id = CoverArtId("corrupt".into());
-        std::fs::write(cache_dir.thumbnail_path(&id), [1, 2, 3, 4]).unwrap();
+        fs::write(cache_dir.thumbnail_path(&id), [1, 2, 3, 4]).unwrap();
 
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let mut cache = CoverArtCache::new(rx, Some(cache_dir));
         let key = (id.clone(), 8, 8);
 
@@ -748,7 +866,7 @@ mod tests {
             if !loading || Instant::now() > deadline {
                 break (grid, loading);
             }
-            std::thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
         };
         assert!(!loading, "the failed compute must not be retried");
         assert!(!cache.grids.has_value(&key));

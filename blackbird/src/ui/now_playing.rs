@@ -196,11 +196,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
 
     let (track_heart, track_heart_style) = heart_to_tui(
         HeartState::from_interaction(tdd.starred, track_heart_hovered),
-        colors.general.dim,
+        &app.palette,
     );
     let (album_heart, album_heart_style) = heart_to_tui(
         HeartState::from_interaction(album_starred, album_heart_hovered),
-        colors.general.dim,
+        &app.palette,
     );
 
     // Line 1: heart, the track artist if it isn't the album's, and the title.
@@ -270,7 +270,7 @@ fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'sta
     let mut title = vec![Span::styled(
         " blackbird",
         Style::default()
-            .fg(colors.library.track_name_playing)
+            .fg(colors.general.accent)
             .add_modifier(Modifier::BOLD),
     )];
     if let Some(loading) = loading {
@@ -323,7 +323,7 @@ fn draw_transport(
     let text = Style::default().fg(colors.now_playing.text);
     let play = Style::default()
         .fg(if is_playing {
-            colors.library.track_name_playing
+            colors.general.accent
         } else {
             colors.library.track_name_hovered
         })
@@ -385,7 +385,7 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, dropdown: Dropd
         let hovered = hovered_target == Some(Target::DropdownItem(i));
 
         let fg = if is_current {
-            colors.library.track_name_playing
+            colors.general.accent
         } else if hovered {
             colors.general.text
         } else {
@@ -403,18 +403,13 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, dropdown: Dropd
 mod tests {
     use std::time::Instant;
 
-    use ratatui::{Terminal, backend::TestBackend};
-
     use super::*;
-    use crate::test_support::test_app;
+    use crate::test_support::{TestApp, test_app};
 
     /// The text of the now-playing bar's rows after drawing `app`.
-    fn bar_text(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        app.begin_render();
-        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    fn bar_text(app: &mut TestApp) -> String {
+        let buffer = app.render(100, 30);
         let area = app.layout.main.now_playing;
-        let buffer = terminal.backend().buffer();
         (area.y..area.bottom())
             .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
             .map(|(x, y)| buffer[(x, y)].symbol().to_string())

@@ -12,6 +12,8 @@ use blackbird_core::{
     blackbird_state::{AlbumId, TrackId},
     util,
 };
+use blackbird_shared::config::{self as shared_config, Server};
+use ratatui::Frame;
 use smallvec::SmallVec;
 
 use crate::{
@@ -20,6 +22,7 @@ use crate::{
     keys::KeyContext,
     log_buffer::LogBuffer,
     ui::{
+        self,
         album_art_overlay::AlbumArtOverlay,
         frame_layout::{FrameLayout, Target},
         library::LibraryState,
@@ -28,7 +31,7 @@ use crate::{
         queue::QueueView,
         search::SearchState,
         settings::SettingsState,
-        sidebar::{self, Sidebar, SidebarView},
+        sidebar::Sidebar,
         view::{View, ViewContext, ViewId, ViewRequest},
     },
 };
@@ -105,6 +108,33 @@ pub enum Drag {
     View(ViewId),
 }
 
+/// A layer over the panels that takes every key while it is open. At most
+/// one is open at a time: opening one closes any other.
+#[derive(Debug, Clone)]
+pub(crate) enum Modal {
+    /// A large view of an album's cover art.
+    Overlay(AlbumArtOverlay),
+    /// The dialog that asks whether to quit.
+    QuitConfirm,
+    /// The playback mode dropdown under the now-playing bar.
+    PlaybackModeDropdown,
+    /// Volume mode, in which the arrow keys set the volume.
+    Volume,
+}
+
+impl Modal {
+    /// The key context of the modal, which its keys are interpreted in and
+    /// the help bar shows.
+    pub fn key_context(&self) -> KeyContext {
+        match self {
+            Modal::Overlay(_) => KeyContext::AlbumArtOverlay,
+            Modal::QuitConfirm => KeyContext::QuitConfirm,
+            Modal::PlaybackModeDropdown => KeyContext::PlaybackModeDropdown,
+            Modal::Volume => KeyContext::Volume,
+        }
+    }
+}
+
 /// The channels the app receives the logic's deliveries on.
 struct Channels {
     playback_to_logic_rx: bc::PlaybackToLogicRx,
@@ -129,19 +159,16 @@ pub struct App {
     config_path: PathBuf,
     /// The server the logic was last given, which a changed config is
     /// compared with to tell whether the library must be reloaded.
-    logic_server: blackbird_shared::config::Server,
+    logic_server: Server,
     pub cover_art_cache: CoverArtCache,
     channels: Channels,
 
     focused_panel: FocusedPanel,
-    pub volume_editing: bool,
-    pub quit_confirming: bool,
+    /// The modal layer open over the panels, if any.
+    modal: Option<Modal>,
     pub should_quit: bool,
     pub needs_redraw: bool,
     pub mouse_position: Option<(u16, u16)>,
-    pub album_art_overlay: Option<AlbumArtOverlay>,
-    /// Whether the playback mode dropdown is open.
-    pub playback_mode_dropdown: bool,
     /// Preview seek ratio while dragging the scrub bar (0.0–1.0).
     pub scrub_preview_ratio: Option<f32>,
     /// The mouse drag in progress, if any.
@@ -170,8 +197,8 @@ pub struct App {
     /// The sidebar components' views.
     pub sidebar: Sidebar,
     pub logs: LogsState,
-    /// The queue panel. The queue sidebar component is the same view, drawn
-    /// in the sidebar.
+    /// The queue panel. The queue sidebar component is another instance of
+    /// the same view, in [`Sidebar`].
     pub queue: QueueView,
     pub settings: SettingsState,
 }
@@ -215,25 +242,22 @@ impl App {
             last_config_reload_error: None,
 
             focused_panel: FocusedPanel::Library,
-            volume_editing: false,
-            quit_confirming: false,
+            modal: None,
             should_quit: false,
             needs_redraw: true,
             mouse_position: None,
-            album_art_overlay: None,
-            playback_mode_dropdown: false,
             scrub_preview_ratio: None,
             drag: None,
             layout: FrameLayout::default(),
             animations: AnimationRequests::default(),
             started_at: Instant::now(),
 
-            library: LibraryState::new(),
-            search: SearchState::new(),
-            lyrics: LyricsState::new(),
-            sidebar: Sidebar::new(),
+            library: LibraryState::default(),
+            search: SearchState::default(),
+            lyrics: LyricsState::default(),
+            sidebar: Sidebar::default(),
             logs: LogsState::new(log_buffer),
-            queue: QueueView::new(),
+            queue: QueueView::panel(),
             settings: SettingsState::new(),
         }
     }
@@ -284,14 +308,15 @@ impl App {
         interval.max(MIN_FRAME_INTERVAL)
     }
 
-    /// Prepares for the render that is about to happen: the redraw flag is
-    /// cleared and the render-side animation requests are dropped, so the
-    /// frame restates both for itself. Called by the event loop immediately
-    /// before drawing, never after — a view that animates requests its next
-    /// frame while drawing.
-    pub fn begin_render(&mut self) {
+    /// Draws a frame: the redraw flag is cleared, the render-side animation
+    /// requests and the cover art demanded by the last frame are dropped, so
+    /// the frame restates them all for itself, and the UI is drawn. A view
+    /// that animates requests its next frame while drawing.
+    pub fn draw(&mut self, frame: &mut Frame) {
         self.needs_redraw = false;
         self.animations.from_render = None;
+        self.cover_art_cache.begin_frame();
+        ui::draw(frame, self);
     }
 
     pub fn tick(&mut self) {
@@ -339,7 +364,6 @@ impl App {
             self.cover_art_cache.populate_prefetch_queue(ids);
         }
 
-        // Errors are shown in the log panel.
         while let Ok(error) = self.channels.error_rx.try_recv() {
             changed = true;
             log_error(&error);
@@ -363,6 +387,8 @@ impl App {
             self.last_config_check = Instant::now();
             changed |= self.reload_config();
         }
+
+        changed |= self.ensure_shown_data();
 
         // The focused panel's view flings, and the sidebar components fling
         // whenever they are shown, not just when focused. A view is only
@@ -409,27 +435,45 @@ impl App {
         self.library.select_track(&track_id)
     }
 
-    /// Resets the per-track views for a newly started track, shows it in
-    /// the library, and fetches its lyrics and similar songs if they will be
-    /// shown.
+    /// Resets the per-track views for a newly started track, and shows it
+    /// in the library.
     fn on_track_started(&mut self, track_id: &TrackId) {
         self.logic.set_scroll_target(track_id);
-        sidebar::on_track_started(self);
+        for view in self.sidebar.views_mut() {
+            view.on_track_started(&self.logic);
+        }
         if self.focused_panel == FocusedPanel::Queue {
             self.queue.reset(&self.logic);
         }
+    }
 
+    /// Fetches the playing track's lyrics and similar songs if they are
+    /// shown and aren't loaded or loading for it, however they came to be
+    /// shown: by a track starting, the sidebar opening or taking focus, or a
+    /// component or inline lyrics being turned on. Returns whether a fetch
+    /// started.
+    fn ensure_shown_data(&mut self) -> bool {
+        let Some(track_id) = self.logic.get_playing_track_id() else {
+            return false;
+        };
         let shown = self.shown_sidebar_components();
         // Inline lyrics show independently of the sidebar.
-        let request_lyrics =
+        let lyrics_shown =
             shown.contains(&SidebarComponent::Lyrics) || self.config.layout().show_inline_lyrics;
-        let request_similar = shown.contains(&SidebarComponent::SimilarSongs);
-        if self.lyrics.on_track_started(track_id, request_lyrics) {
-            self.logic.request_lyrics(track_id);
+        let similar_shown = shown.contains(&SidebarComponent::SimilarSongs);
+
+        let mut fetched = false;
+        if lyrics_shown && self.lyrics.wants_fetch(&track_id) {
+            self.logic.request_lyrics(&track_id);
+            fetched = true;
         }
-        if request_similar {
-            self.request_similar_songs(track_id);
+        if similar_shown && self.sidebar.similar_songs.track_id() != Some(&track_id) {
+            self.sidebar.similar_songs.on_fetch_started(&track_id);
+            self.logic
+                .request_similar_songs(&track_id, self.config.sidebar().similar_songs_count);
+            fetched = true;
         }
+        fetched
     }
 
     /// The sidebar components on screen, in the sidebar column or as the
@@ -450,50 +494,9 @@ impl App {
         components.get(self.sidebar.focused).copied()
     }
 
-    /// What the views draw and act on, for tests that drive a view alone.
-    #[cfg(test)]
-    pub(crate) fn view_context(&self) -> ViewContext<'_> {
-        ViewContext {
-            logic: &self.logic,
-            palette: &self.palette,
-            lyrics: &self.lyrics,
-            mouse: self.panel_mouse_position(),
-            requests: Vec::new(),
-        }
-    }
-
-    /// The sidebar's views and the queue panel's view, with the context
-    /// they are drawn with.
-    pub(crate) fn views(&mut self) -> (&mut Sidebar, &mut QueueView, ViewContext<'_>) {
-        let mouse = self.panel_mouse_position();
-        let cx = ViewContext {
-            logic: &self.logic,
-            palette: &self.palette,
-            lyrics: &self.lyrics,
-            mouse,
-            requests: Vec::new(),
-        };
-        (&mut self.sidebar, &mut self.queue, cx)
-    }
-
-    /// The view of sidebar component `component`, with what it is drawn
-    /// with.
-    pub(crate) fn sidebar_view(
-        &mut self,
-        component: SidebarComponent,
-    ) -> (&mut dyn SidebarView, ViewContext<'_>) {
-        let (sidebar, _, cx) = self.views();
-        (sidebar.view_mut(component), cx)
-    }
-
-    /// The queue panel's view, with what it is drawn with.
-    pub(crate) fn queue_view(&mut self) -> (&mut QueueView, ViewContext<'_>) {
-        let (_, queue, cx) = self.views();
-        (queue, cx)
-    }
-
-    /// Runs `f` on view `id` with what it acts on, then does what the view
-    /// asked of the app. This is the one way input reaches a view.
+    /// Runs `f` on view `id` with what it draws and acts on, then does what
+    /// the view asked of the app. This is the one way drawing and input
+    /// reach a view.
     pub(crate) fn with_view<R>(
         &mut self,
         id: ViewId,
@@ -504,6 +507,9 @@ impl App {
             logic: &self.logic,
             palette: &self.palette,
             lyrics: &self.lyrics,
+            layout: self.config.shared_layout(),
+            cells: self.layout.cells,
+            cover_art: &mut self.cover_art_cache,
             mouse,
             requests: Vec::new(),
         };
@@ -518,7 +524,7 @@ impl App {
         for request in cx.requests {
             match request {
                 ViewRequest::Focus(panel) => self.set_focus(panel),
-                ViewRequest::OpenOverlay(overlay) => self.album_art_overlay = Some(overlay),
+                ViewRequest::OpenOverlay(overlay) => self.open_modal(Modal::Overlay(overlay)),
             }
         }
         result
@@ -542,12 +548,19 @@ impl App {
     /// formatting and comments survive. A malformed file (e.g. one that is
     /// mid-edit) is reported once and left alone: the in-memory config
     /// stays in use, and isn't saved over the user's edits.
+    ///
+    /// The volume in memory is the one last read or saved, not the live
+    /// one, so a volume that differs from it was edited in the file, and
+    /// is applied.
     fn reload_config(&mut self) -> bool {
-        match blackbird_shared::config::load_from::<Config>(&self.config_path) {
+        match shared_config::load_from::<Config>(&self.config_path) {
             Ok(new_config) => {
                 self.last_config_reload_error = None;
                 if new_config == self.config {
                     return false;
+                }
+                if new_config.general.volume != self.config.general.volume {
+                    self.logic.set_volume(new_config.general.volume);
                 }
                 self.config = new_config;
                 self.apply_config_changes();
@@ -573,6 +586,8 @@ impl App {
         if server_changed {
             self.logic_server = self.config.shared.server.clone();
             self.logic.reload_library(self.logic_server.clone());
+            // Another server's cover art IDs may name different art.
+            self.cover_art_cache.clear();
         }
         self.sidebar
             .clamp_focus(self.config.sidebar().components().len());
@@ -588,9 +603,27 @@ impl App {
         self.focused_panel
     }
 
-    /// The key context of the focused panel, ignoring modal layers. The help
-    /// bar shows its bindings.
-    pub fn focus_key_context(&self) -> KeyContext {
+    /// The modal layer open over the panels, if any.
+    pub fn modal(&self) -> Option<&Modal> {
+        self.modal.as_ref()
+    }
+
+    /// Opens `modal`, closing any other.
+    pub fn open_modal(&mut self, modal: Modal) {
+        self.modal = Some(modal);
+    }
+
+    /// Closes the open modal layer.
+    pub fn close_modal(&mut self) {
+        self.modal = None;
+    }
+
+    /// The context keys are interpreted in: the open modal layer's, else
+    /// the focused panel's. The help bar shows its bindings.
+    pub fn key_context(&self) -> KeyContext {
+        if let Some(modal) = &self.modal {
+            return modal.key_context();
+        }
         match self.focused_panel {
             FocusedPanel::Library => KeyContext::Library,
             FocusedPanel::Search => KeyContext::Search,
@@ -638,29 +671,13 @@ impl App {
         }
     }
 
-    /// The enter hook of the sidebar: fetches the lyrics and similar songs
-    /// for the playing track if they aren't loaded or loading.
+    /// The enter hook of the sidebar. The sidebar column keeps the lyrics'
+    /// scroll position, as the user may be reading at a scrolled position;
+    /// the full panel starts afresh.
     fn on_sidebar_focused(&mut self) {
-        // The sidebar column keeps its scroll position, as the user may be
-        // reading at a scrolled position; the full panel starts afresh.
         if !self.config.sidebar().enabled {
             self.sidebar.lyrics.reset();
         }
-        let Some(track_id) = self.logic.get_playing_track_id() else {
-            return;
-        };
-        if self.lyrics.on_panel_opened(&track_id) {
-            self.logic.request_lyrics(&track_id);
-        }
-        if self.sidebar.similar_songs.track_id() != Some(&track_id) {
-            self.request_similar_songs(&track_id);
-        }
-    }
-
-    fn request_similar_songs(&mut self, track_id: &TrackId) {
-        self.sidebar.similar_songs.on_fetch_started(track_id);
-        self.logic
-            .request_similar_songs(track_id, self.config.sidebar().similar_songs_count);
     }
 
     /// Toggle the sidebar's visibility (`sidebar.enabled`), saving the
@@ -766,11 +783,6 @@ impl App {
         }
         title
     }
-
-    pub fn seek_relative(&mut self, seconds: i64) {
-        self.logic
-            .handle(bc::LogicRequestMessage::SeekBy { seconds });
-    }
 }
 
 /// Stars `target`, or unstars it if it is starred.
@@ -811,27 +823,31 @@ fn log_error(error: &bc::LogicError) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{fs, sync::mpsc, time::Duration};
 
-    use blackbird_core::{self as bc, blackbird_state::TrackId};
-    use ratatui::{Terminal, backend::TestBackend};
-    use tracing_subscriber::layer::SubscriberExt as _;
+    use blackbird_client_shared::config::SidebarComponent;
+    use blackbird_core::{self as bc, blackbird_state::TrackId, test_support::raw_library};
+    use tracing::{Level, subscriber};
+    use tracing_subscriber::{layer::SubscriberExt as _, registry};
 
-    use super::{ERROR_LOG_TARGET, MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL};
-    use crate::{config::Config, log_buffer::LogBufferLayer, test_support::test_app};
+    use super::{App, ERROR_LOG_TARGET, MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL, shared_config};
+    use crate::{
+        config::Config,
+        log_buffer::LogBufferLayer,
+        test_support::{TestApp, screen_text, test_app},
+        ui::loading,
+    };
 
     /// Sets whether the library reports itself as fully loaded, which is what
     /// selects the animated loading screen over the track list.
-    fn set_loaded(app: &mut crate::app::App, loaded: bool) {
+    fn set_loaded(app: &mut App, loaded: bool) {
         app.logic.set_library_loaded(loaded);
     }
 
     /// Renders one frame the way the event loop does, and reports whether the
     /// frame asked to be animated again.
-    fn render_frame(app: &mut crate::app::App) -> Option<Duration> {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        app.begin_render();
-        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    fn render_frame(app: &mut TestApp) -> Option<Duration> {
+        app.render(80, 24);
         app.animations.from_render
     }
 
@@ -874,7 +890,7 @@ mod tests {
         app.request_tick_animation(SMOOTH_FRAME_INTERVAL);
 
         // A render leaves the tick-side request standing.
-        app.begin_render();
+        app.render(80, 24);
         assert_eq!(app.animations.interval(), Some(SMOOTH_FRAME_INTERVAL));
 
         // A tick with nothing animating drops it.
@@ -894,10 +910,7 @@ mod tests {
 
         // Drawing the loading screen requests the next frame, which is what
         // keeps it animating while the library loads and nothing else changes.
-        assert_eq!(
-            render_frame(&mut app),
-            Some(crate::ui::loading::FRAME_INTERVAL)
-        );
+        assert_eq!(render_frame(&mut app), Some(loading::FRAME_INTERVAL));
         assert!(app.needs_redraw);
 
         // Once the library has loaded, the request stops and the UI settles.
@@ -909,7 +922,7 @@ mod tests {
     #[test]
     fn reported_errors_appear_in_the_log_panel() {
         let mut app = test_app();
-        let (error_tx, error_rx) = std::sync::mpsc::channel();
+        let (error_tx, error_rx) = mpsc::channel();
         app.channels.error_rx = error_rx;
         error_tx
             .send(bc::LogicError::SetStarredFailed {
@@ -928,14 +941,14 @@ mod tests {
             })
             .unwrap();
 
-        let subscriber =
-            tracing_subscriber::registry().with(LogBufferLayer::new(app.logs.log_buffer.clone()));
-        tracing::subscriber::with_default(subscriber, || app.tick());
+        let subscriber = registry().with(LogBufferLayer::new(app.logs.log_buffer.clone()));
+        subscriber::with_default(subscriber, || app.tick());
 
         let logged: Vec<_> = app
             .logs
             .log_buffer
-            .entries()
+            .lock()
+            .entries
             .iter()
             .filter(|entry| entry.target == ERROR_LOG_TARGET)
             .map(|entry| (entry.level, entry.message.clone()))
@@ -943,12 +956,9 @@ mod tests {
         assert_eq!(
             logged,
             [
+                (Level::ERROR, "Failed to star track `t1`: boom".to_string()),
                 (
-                    tracing::Level::ERROR,
-                    "Failed to star track `t1`: boom".to_string()
-                ),
-                (
-                    tracing::Level::WARN,
+                    Level::WARN,
                     "Failed to fetch cover art `c1`: gone".to_string()
                 ),
             ]
@@ -966,14 +976,35 @@ mod tests {
         edited.save_to(&path);
         let text = format!(
             "# A comment the user wrote.\n{}",
-            std::fs::read_to_string(&path).unwrap()
+            fs::read_to_string(&path).unwrap()
         );
-        std::fs::write(&path, &text).unwrap();
+        fs::write(&path, &text).unwrap();
 
         assert!(app.reload_config());
         assert_eq!(app.config.shared.server.username, "someone else");
         assert!(!app.logic.is_library_loaded());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// A volume edited in the file is applied, rather than overwritten by
+    /// the live volume at the next save; an unedited one leaves the live
+    /// volume alone.
+    #[test]
+    fn an_edited_volume_in_the_file_is_applied() {
+        let mut app = test_app();
+        app.logic.set_volume(0.5);
+        let path = app.config_path().to_path_buf();
+        let mut edited = app.config.clone();
+        edited.shared.server.username = "someone else".into();
+        edited.save_to(&path);
+        assert!(app.reload_config());
+        assert_eq!(app.logic.get_volume(), 0.5);
+
+        let mut edited = app.config.clone();
+        edited.general.volume = 0.25;
+        edited.save_to(&path);
+        assert!(app.reload_config());
+        assert_eq!(app.logic.get_volume(), 0.25);
     }
 
     /// Any save, not just the one at exit, writes the live volume and
@@ -984,11 +1015,94 @@ mod tests {
         app.logic.set_volume(0.25);
         app.logic.set_playback_mode(bc::PlaybackMode::Shuffle);
         app.toggle_sidebar();
-        let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
+        let saved: Config = shared_config::load_from(app.config_path()).unwrap();
         assert_eq!(saved.general.volume, 0.25);
         assert_eq!(
             saved.shared.last_playback.playback_mode,
             bc::PlaybackMode::Shuffle
+        );
+    }
+
+    /// Plays `track` (with the library holding it) with the sidebar hidden.
+    fn playing_with_the_sidebar_hidden(track: &str) -> TestApp {
+        let mut app = test_app();
+        app.logic.replace_library(raw_library(&[("A", &[track])]));
+        app.config.sidebar_mut().set_components(vec![
+            SidebarComponent::Lyrics,
+            SidebarComponent::SimilarSongs,
+        ]);
+        app.logic.set_playing(TrackId(track.into()), Duration::ZERO);
+        app
+    }
+
+    /// Whether a lyrics fetch for `track` is loaded or in flight.
+    fn lyrics_requested(app: &mut App, track: &str) -> bool {
+        !app.lyrics.wants_fetch(&TrackId(track.into()))
+    }
+
+    /// The playing track's lyrics and similar songs are fetched once they
+    /// are shown, however they came to be shown, rather than only when a
+    /// track starts or the sidebar takes focus.
+    #[test]
+    fn shown_sidebar_data_is_fetched_for_the_playing_track() {
+        let mut app = playing_with_the_sidebar_hidden("t1");
+        app.tick();
+        assert_eq!(app.sidebar.similar_songs.track_id(), None);
+
+        // Showing the sidebar (here with its key) fetches on the next tick.
+        app.toggle_sidebar();
+        app.tick();
+        assert_eq!(
+            app.sidebar.similar_songs.track_id(),
+            Some(&TrackId("t1".into()))
+        );
+        assert!(lyrics_requested(&mut app, "t1"));
+    }
+
+    /// Inline lyrics fetch the playing track's lyrics without the sidebar.
+    #[test]
+    fn inline_lyrics_fetch_without_the_sidebar() {
+        let mut app = playing_with_the_sidebar_hidden("t1");
+        app.config.layout_mut().show_inline_lyrics = true;
+        app.tick();
+        assert!(lyrics_requested(&mut app, "t1"));
+        assert_eq!(app.sidebar.similar_songs.track_id(), None);
+    }
+
+    /// A track that starts while the sidebar is hidden never shows the
+    /// previous track's lyrics or similar songs once the sidebar is shown.
+    #[test]
+    fn the_previous_tracks_data_is_not_shown_for_a_new_track() {
+        let mut app = playing_with_the_sidebar_hidden("t1");
+        app.toggle_sidebar();
+        app.tick();
+        app.lyrics.on_lyrics_loaded(&bc::LyricsData {
+            track_id: TrackId("t1".into()),
+            lyrics: Some(bc::Lyrics {
+                synced: false,
+                lines: vec![bc::LyricLine {
+                    start: None,
+                    text: "the first track's words".to_string(),
+                }],
+            }),
+        });
+        let screen = screen_text(&app.render(120, 30));
+        assert!(screen.contains("the first track's words"), "{screen}");
+
+        app.toggle_sidebar();
+        app.logic.set_playing(TrackId("t2".into()), Duration::ZERO);
+        app.toggle_sidebar();
+        let screen = screen_text(&app.render(120, 30));
+        assert!(!screen.contains("the first track's words"), "{screen}");
+        assert!(screen.contains("Loading lyrics..."), "{screen}");
+        assert!(screen.contains("Loading similar songs..."), "{screen}");
+        assert!(!screen.contains("No track is playing."), "{screen}");
+
+        app.tick();
+        assert!(lyrics_requested(&mut app, "t2"));
+        assert_eq!(
+            app.sidebar.similar_songs.track_id(),
+            Some(&TrackId("t2".into()))
         );
     }
 }

@@ -164,8 +164,7 @@ impl SidebarSettings {
     }
 
     /// The proportional height of each component, in the same order as
-    /// [`Self::components`]. The values sum to 1, unless the config file
-    /// stated other proportions.
+    /// [`Self::components`]. The values are positive and sum to 1.
     pub fn heights(&self) -> &[f32] {
         &self.heights
     }
@@ -252,22 +251,22 @@ impl Default for SidebarSettingsFile {
 
 impl From<SidebarSettingsFile> for SidebarSettings {
     fn from(file: SidebarSettingsFile) -> Self {
-        let sum: f32 = file.heights.iter().sum();
         let heights_usable = file.heights.len() == file.components.len()
-            && (file.heights.is_empty() || (sum.is_finite() && sum > 0.0));
+            && file
+                .heights
+                .iter()
+                .all(|height| height.is_finite() && *height > 0.0);
         // A repeated component (as only a hand edit can write) is dropped
         // with its height, so the remaining heights stay with their
-        // components, and are scaled back up to fill the sidebar.
+        // components. The heights are then scaled to fill the sidebar
+        // exactly, whatever proportions the file stated.
         let (components, heights) = if heights_usable {
-            let count = file.components.len();
             let mut pairs: Vec<_> = file.components.into_iter().zip(file.heights).collect();
             dedup_keeping_first(&mut pairs, |&(component, _)| component);
             let (components, mut heights): (Vec<_>, Vec<f32>) = pairs.into_iter().unzip();
-            let kept: f32 = heights.iter().sum();
-            if components.len() != count && kept > 0.0 {
-                for height in &mut heights {
-                    *height *= sum / kept;
-                }
+            let sum: f32 = heights.iter().sum();
+            for height in &mut heights {
+                *height /= sum;
             }
             (components, heights)
         } else {
@@ -560,6 +559,31 @@ heights = [0.7, 0.3]
 "#,
         );
         assert_eq!(settings.heights(), [0.7, 0.3]);
+    }
+
+    /// Hand-edited heights that don't fill the sidebar are scaled to fill
+    /// it, keeping their proportions.
+    #[test]
+    fn config_heights_are_scaled_to_fill_the_sidebar() {
+        let settings = sidebar_from_toml(
+            r#"
+components = ["lyrics", "queue"]
+heights = [3.0, 1.0]
+"#,
+        );
+        assert_eq!(settings.heights(), [0.75, 0.25]);
+    }
+
+    /// A negative or non-finite height can't be drawn, so the heights fall
+    /// back to equal shares rather than giving a component no room.
+    #[test]
+    fn config_heights_that_cannot_be_drawn_are_rebalanced() {
+        for heights in ["[-0.5, 1.5]", "[0.5, nan]", "[0.5, inf]", "[1.0, 0.0]"] {
+            let settings = sidebar_from_toml(&format!(
+                "components = [\"lyrics\", \"queue\"]\nheights = {heights}\n"
+            ));
+            assert_equal_shares(settings.heights(), 2);
+        }
     }
 
     #[test]

@@ -1,20 +1,32 @@
-//! Views: the parts of the screen that take keys, the mouse, and the wheel
-//! when they have focus or are under the cursor. The library, the search
-//! results, the logs, the queue panel, and each sidebar component are all a
-//! [`View`], named by a [`ViewId`], so input reaches every one of them
-//! through the same path (see [`App::view`](crate::app::App::view)).
+//! Views: the parts of the screen that draw themselves into a framed area,
+//! and take keys, the mouse, and the wheel when they have focus or are under
+//! the cursor. The library, the search results, the logs, the queue panel,
+//! and each sidebar component are all a [`View`], named by a [`ViewId`], so
+//! drawing and input reach every one of them through the same path (see
+//! [`App::with_view`](crate::app::App::with_view)), with the same
+//! [`ViewContext`].
 //!
 //! Most views are lists, which only differ in what their rows are and what
 //! activating one does; they implement [`ListBacked`], and the list
 //! plumbing is shared.
 
-use blackbird_client_shared::{config::SidebarComponent, lyrics::LyricsState};
+use std::borrow::Cow;
+
+use blackbird_client_shared::{
+    config::{Layout, SidebarComponent},
+    lyrics::LyricsState,
+};
 use blackbird_core as bc;
-use ratatui::layout::Rect;
+use ratatui::{Frame, layout::Rect, style::Color};
 
-use crate::{app::FocusedPanel, input::Handled, keys::Action};
+use crate::{app::FocusedPanel, cover_art::CoverArtCache, input::Handled, keys::Action};
 
-use super::{album_art_overlay::AlbumArtOverlay, list_view::ListView, palette::Palette};
+use super::{
+    album_art_overlay::AlbumArtOverlay,
+    layout::CellMetrics,
+    list_view::ListView,
+    palette::{Colors, Palette},
+};
 
 /// A view. See the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +34,8 @@ pub(crate) enum ViewId {
     Library,
     Search,
     Logs,
-    /// The queue panel; the queue sidebar component is a view of its own.
+    /// The queue panel. The queue sidebar component is another instance of
+    /// the same view (see [`QueueView`](super::queue::QueueView)).
     Queue,
     Component(SidebarComponent),
 }
@@ -53,6 +66,11 @@ pub(crate) struct ViewContext<'a> {
     pub palette: &'a Palette,
     /// The playing track's lyrics.
     pub lyrics: &'a LyricsState,
+    /// The library layout settings.
+    pub layout: &'a Layout,
+    /// The terminal's cell geometry, measured for this frame.
+    pub cells: CellMetrics,
+    pub cover_art: &'a mut CoverArtCache,
     /// The cursor, for hover underlines; `None` while a modal layer owns it.
     pub mouse: Option<(u16, u16)>,
     /// What the view asks of the app.
@@ -61,7 +79,14 @@ pub(crate) struct ViewContext<'a> {
 
 /// A view. The areas given to a view are the ones it was drawn into, from
 /// the frame layout, so the mouse lands on what was drawn.
+///
+/// A view is drawn inside a frame, which the app draws around it with the
+/// view's [`title`](Self::title) and [`border_color`](Self::border_color).
 pub(crate) trait View {
+    fn title(&self, cx: &ViewContext) -> Cow<'static, str>;
+    fn border_color(&self, colors: &Colors) -> Color;
+    /// Draws the view into `area`; `focused` shows its selection.
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool);
     /// Handles `action` while the view has focus.
     fn handle_action(&mut self, cx: &mut ViewContext, action: Action) -> Handled;
     /// Scrolls by `steps` rows in `direction` (-1 is up).
@@ -84,6 +109,10 @@ pub(crate) trait View {
 
 /// A view that is a [`ListView`] of items. See the module documentation.
 pub(crate) trait ListBacked {
+    fn title(&self, cx: &ViewContext) -> Cow<'static, str>;
+    fn border_color(&self, colors: &Colors) -> Color;
+    /// Draws the list into `area` (see [`View::draw`]).
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool);
     fn list(&self) -> &ListView;
     fn list_mut(&mut self) -> &mut ListView;
     /// The number of items.
@@ -97,6 +126,18 @@ pub(crate) trait ListBacked {
 }
 
 impl<T: ListBacked> View for T {
+    fn title(&self, cx: &ViewContext) -> Cow<'static, str> {
+        ListBacked::title(self, cx)
+    }
+
+    fn border_color(&self, colors: &Colors) -> Color {
+        ListBacked::border_color(self, colors)
+    }
+
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
+        ListBacked::draw(self, frame, cx, area, focused);
+    }
+
     fn handle_action(&mut self, cx: &mut ViewContext, action: Action) -> Handled {
         let len = self.len(cx);
         match action {

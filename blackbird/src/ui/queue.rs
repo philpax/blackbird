@@ -1,13 +1,14 @@
 //! The queue view: the tracks around the playing one, in play order. The
-//! same view is the queue panel and the queue sidebar component.
+//! queue panel and the queue sidebar component are two instances of the
+//! view, which differ only in their frame.
+
+use std::borrow::Cow;
 
 use blackbird_core::{self as bc, PlayPick, QueueWindow};
 use ratatui::{Frame, layout::Rect, style::Color};
 
-use crate::app::App;
-
 use super::{
-    dim_message, framed_block,
+    dim_message,
     list_view::{ListLook, ListView},
     palette::Colors,
     sidebar::SidebarView,
@@ -23,16 +24,38 @@ fn window(logic: &bc::Logic) -> QueueWindow {
     logic.queue_window(QUEUE_RADIUS)
 }
 
+/// Where a queue view is shown, which only changes its frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// The queue panel, titled with the playback mode.
+    Panel,
+    /// The queue sidebar component.
+    Component,
+}
+
 /// A view of the queue: a list of the queue window that plays the track
 /// activated in it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct QueueView {
     pub list: ListView,
+    placement: Placement,
 }
 
 impl QueueView {
-    pub fn new() -> Self {
-        Self::default()
+    /// The view of the queue panel.
+    pub fn panel() -> Self {
+        Self {
+            list: ListView::default(),
+            placement: Placement::Panel,
+        }
+    }
+
+    /// The view of the queue sidebar component.
+    pub fn component() -> Self {
+        Self {
+            list: ListView::default(),
+            placement: Placement::Component,
+        }
     }
 
     /// Selects and centres the playing track, as when the view opens or the
@@ -57,33 +80,21 @@ impl QueueView {
 }
 
 impl ListBacked for QueueView {
-    fn list(&self) -> &ListView {
-        &self.list
-    }
-
-    fn list_mut(&mut self) -> &mut ListView {
-        &mut self.list
-    }
-
-    fn len(&self, cx: &ViewContext) -> usize {
-        window(cx.logic).len()
-    }
-
-    fn activate(&mut self, cx: &mut ViewContext, index: usize) {
-        Self::play(cx.logic, index);
-    }
-}
-
-impl SidebarView for QueueView {
-    fn title(&self) -> &'static str {
-        " Queue "
+    fn title(&self, cx: &ViewContext) -> Cow<'static, str> {
+        match self.placement {
+            Placement::Panel => format!(" Queue [{}] ", cx.logic.get_playback_mode()).into(),
+            Placement::Component => " Queue ".into(),
+        }
     }
 
     fn border_color(&self, colors: &Colors) -> Color {
-        colors.sidebar.queue_border
+        match self.placement {
+            Placement::Panel => colors.panels.border,
+            Placement::Component => colors.sidebar.queue_border,
+        }
     }
 
-    fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
         let window = window(cx.logic);
         let Some(current) = window.current_index() else {
             frame.render_widget(dim_message("No tracks in the queue.", cx.palette), area);
@@ -106,22 +117,25 @@ impl SidebarView for QueueView {
         );
     }
 
-    fn on_track_started(&mut self, cx: &ViewContext) {
-        self.reset(cx.logic);
+    fn list(&self) -> &ListView {
+        &self.list
+    }
+
+    fn list_mut(&mut self) -> &mut ListView {
+        &mut self.list
+    }
+
+    fn len(&self, cx: &ViewContext) -> usize {
+        window(cx.logic).len()
+    }
+
+    fn activate(&mut self, cx: &mut ViewContext, index: usize) {
+        Self::play(cx.logic, index);
     }
 }
 
-/// Draws the queue panel: the queue view in a frame titled with the playback
-/// mode.
-pub(crate) fn draw_panel(frame: &mut Frame, app: &mut App) {
-    let panel = app.layout.panel;
-    let mode = app.logic.get_playback_mode();
-    let block = framed_block(
-        &format!(" Queue [{mode}] "),
-        app.palette.colors.panels.border,
-    );
-    let list = block.inner(panel);
-    frame.render_widget(block, panel);
-    let (queue, cx) = app.queue_view();
-    queue.draw(frame, &cx, list, true);
+impl SidebarView for QueueView {
+    fn on_track_started(&mut self, logic: &bc::Logic) {
+        self.reset(logic);
+    }
 }

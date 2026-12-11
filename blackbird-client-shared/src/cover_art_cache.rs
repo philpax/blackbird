@@ -13,17 +13,33 @@
 //! that load on demand and degrade when no longer demanded.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io,
+    error::Error,
+    fmt::{self, Display, Formatter},
+    fs,
+    io::{self, Cursor},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc::Receiver},
     time::{Duration, Instant},
 };
 
 use blackbird_core::{CoverArt, Logic, blackbird_state::CoverArtId};
+use image::{
+    ImageFormat,
+    imageops::{self, FilterType},
+    load_from_memory,
+};
 
 use crate::thread_pool::ThreadPool;
 
 const LOW_RES_CACHE_SIZE: u32 = 16;
+
+/// How long a resolution's first failed fetch waits before it is retried.
+/// Each further consecutive failure doubles the wait, up to
+/// [`FETCH_RETRY_MAX_DELAY`].
+const FETCH_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(30);
+
+/// The longest a failed fetch waits before it is retried.
+const FETCH_RETRY_MAX_DELAY: Duration = Duration::from_secs(10 * 60);
 
 /// How the cache trades memory and server requests for responsiveness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +77,8 @@ pub struct CacheDirError {
     pub source: io::Error,
 }
 
-impl std::fmt::Display for CacheDirError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for CacheDirError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "create the cover art cache directory {}: {}",
@@ -72,8 +88,8 @@ impl std::fmt::Display for CacheDirError {
     }
 }
 
-impl std::error::Error for CacheDirError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl Error for CacheDirError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.source)
     }
 }
@@ -84,11 +100,6 @@ impl std::error::Error for CacheDirError {
 pub struct DiskCacheDir(PathBuf);
 
 impl DiskCacheDir {
-    /// The directory's path.
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-
     /// The on-disk path for an id's low-res thumbnail, with the id sanitized
     /// into a valid filename.
     pub fn thumbnail_path(&self, cover_art_id: &CoverArtId) -> PathBuf {
@@ -102,7 +113,7 @@ impl DiskCacheDir {
     /// other failure to read it is logged and also treated as a miss.
     fn load_thumbnail(&self, cover_art_id: &CoverArtId) -> Option<Arc<[u8]>> {
         let path = self.thumbnail_path(cover_art_id);
-        match std::fs::read(&path) {
+        match fs::read(&path) {
             Ok(data) => {
                 tracing::debug!("Loaded low-res cover art for {cover_art_id} from disk cache");
                 Some(data.into())
@@ -123,7 +134,7 @@ impl DiskCacheDir {
 /// Creates `path` (normally [`blackbird_shared::paths::album_art_cache_dir`])
 /// for the cache's on-disk thumbnails.
 pub fn create_disk_cache_dir(path: PathBuf) -> Result<DiskCacheDir, CacheDirError> {
-    match std::fs::create_dir_all(&path) {
+    match fs::create_dir_all(&path) {
         Ok(()) => Ok(DiskCacheDir(path)),
         Err(source) => Err(CacheDirError { path, source }),
     }
@@ -327,12 +338,48 @@ struct ImageData<T> {
     last_demanded: Instant,
 }
 
+/// The wait before a resolution whose fetches have failed is fetched again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FetchBackoff {
+    /// The number of consecutive failed fetches.
+    failures: u32,
+    /// The earliest time the fetch may be issued again.
+    retry_after: Instant,
+}
+
+impl FetchBackoff {
+    /// The backoff after a fetch fails at `now`, following `previous`, the
+    /// backoff from the failures before it, if any.
+    fn after_failure(previous: Option<Self>, now: Instant) -> Self {
+        let failures = previous.map_or(1, |previous| previous.failures.saturating_add(1));
+        Self {
+            failures,
+            retry_after: now + retry_delay(failures),
+        }
+    }
+}
+
+/// The wait before retrying after `failures` consecutive failed fetches:
+/// [`FETCH_RETRY_INITIAL_DELAY`], doubled for each failure after the first,
+/// capped at [`FETCH_RETRY_MAX_DELAY`].
+fn retry_delay(failures: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(failures.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    FETCH_RETRY_INITIAL_DELAY
+        .saturating_mul(factor)
+        .min(FETCH_RETRY_MAX_DELAY)
+}
+
 struct CacheEntry<T> {
     low_res: Option<ImageData<T>>,
     library_res: Option<ImageData<T>>,
     full_res: Option<ImageData<T>>,
     /// Resolutions currently being loaded from the network.
     loading: HashSet<Resolution>,
+    /// Resolutions whose most recent fetch failed, with when each may be
+    /// fetched again. Cleared for a resolution once its fetch succeeds.
+    backoff: HashMap<Resolution, FetchBackoff>,
     /// When this id first entered the demand set (or was created for the
     /// prefetcher). Library-res fetches are debounced against this so that
     /// scrolling quickly past an album doesn't fetch its art.
@@ -349,6 +396,7 @@ impl<T> CacheEntry<T> {
             library_res: None,
             full_res: None,
             loading: HashSet::new(),
+            backoff: HashMap::new(),
             first_demanded: now,
             last_demanded: now,
         }
@@ -388,15 +436,21 @@ impl<T> CacheEntry<T> {
     }
 
     /// Requests `fetched` from `source` for this entry's `id`, unless it is
-    /// already loaded or loading.
+    /// already loaded or loading, or a failed fetch of it is still backing
+    /// off at `now`.
     fn request_if_missing(
         &mut self,
         source: &impl CoverArtSource,
         id: &CoverArtId,
         fetched: FetchedResolution,
+        now: Instant,
     ) {
         let resolution = fetched.resolution();
-        if self.slot(resolution).is_some() || !self.loading.insert(resolution) {
+        let backing_off = self
+            .backoff
+            .get(&resolution)
+            .is_some_and(|backoff| now < backoff.retry_after);
+        if self.slot(resolution).is_some() || backing_off || !self.loading.insert(resolution) {
             return;
         }
         source.request_cover_art(id, fetched.request_size());
@@ -405,7 +459,7 @@ impl<T> CacheEntry<T> {
 }
 
 pub struct CoverArtCache<T: ClientData> {
-    cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
+    cover_art_loaded_rx: Receiver<CoverArt>,
     cache: HashMap<CoverArtId, CacheEntry<T>>,
     /// The directory of the on-disk thumbnails, or `None` when it couldn't
     /// be created, which leaves the art cached in memory only.
@@ -432,7 +486,7 @@ impl<T: ClientData> CoverArtCache<T> {
     /// writes them from `pool`. Without a directory, art is cached in memory
     /// only.
     pub fn new(
-        cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
+        cover_art_loaded_rx: Receiver<CoverArt>,
         cache_dir: Option<DiskCacheDir>,
         tunables: Tunables,
         pool: ThreadPool,
@@ -454,6 +508,20 @@ impl<T: ClientData> CoverArtCache<T> {
     /// demand set from what is actually displayed.
     pub fn begin_frame(&mut self) {
         self.frame_demand.clear();
+    }
+
+    /// Forgets every cached entry, the responses that have arrived but not
+    /// been processed, and the background prefetch queue, for when the
+    /// server changes and the same ids may name different art. The current
+    /// frame's demand is kept, so the next update refetches what is on
+    /// screen, and the disk cache is left alone.
+    ///
+    /// A fetch still in flight from before the call can deliver its response
+    /// after an entry for its id has been recreated, and is then accepted.
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.cover_art_loaded_rx.try_iter().for_each(drop);
+        self.prefetcher = BackgroundPrefetcher::new();
     }
 
     /// Record demand for an id at a resolution and priority without
@@ -512,34 +580,44 @@ impl<T: ClientData> CoverArtCache<T> {
 
         // Process incoming cover art into resolution slots.
         for incoming in self.cover_art_loaded_rx.try_iter() {
-            let Some(entry) = self.cache.get_mut(&incoming.cover_art_id) else {
+            let CoverArt {
+                cover_art_id,
+                cover_art,
+                requested_size,
+            } = incoming;
+            let Some(entry) = self.cache.get_mut(&cover_art_id) else {
                 tracing::debug!(
-                    "Cache entry for {} not found when receiving cover art",
-                    incoming.cover_art_id
+                    "Cache entry for {cover_art_id} not found when receiving cover art"
                 );
                 continue;
             };
 
-            let Some(fetched) = FetchedResolution::from_request_size(incoming.requested_size)
-            else {
+            let Some(fetched) = FetchedResolution::from_request_size(requested_size) else {
                 tracing::warn!(
-                    "Ignoring cover art for {} at a size that was never requested: {:?}",
-                    incoming.cover_art_id,
-                    incoming.requested_size
+                    "Ignoring cover art for {cover_art_id} at a size that was never requested: {requested_size:?}"
                 );
                 continue;
             };
             let resolution = fetched.resolution();
-
-            // A failed fetch stays marked as loading, so that it isn't
-            // requested again on every frame.
-            let Some(cover_art) = &incoming.cover_art else {
-                continue;
-            };
             entry.loading.remove(&resolution);
 
-            let data: Arc<[u8]> = cover_art.as_slice().into();
-            let mut client_data = T::from_image_data(&data, &incoming.cover_art_id, resolution);
+            // A failed fetch backs off before it is requested again, so that
+            // demanded art isn't refetched on every update.
+            let Some(cover_art) = cover_art else {
+                let backoff =
+                    FetchBackoff::after_failure(entry.backoff.get(&resolution).copied(), now);
+                tracing::debug!(
+                    "Fetching {resolution:?} cover art for {cover_art_id} failed {} time(s) in a row; retrying in {:?}",
+                    backoff.failures,
+                    backoff.retry_after.saturating_duration_since(now)
+                );
+                entry.backoff.insert(resolution, backoff);
+                continue;
+            };
+            entry.backoff.remove(&resolution);
+
+            let data: Arc<[u8]> = cover_art.into();
+            let mut client_data = T::from_image_data(&data, &cover_art_id, resolution);
 
             // Carry over state from the next lower resolution if available.
             let lower = match resolution {
@@ -552,32 +630,23 @@ impl<T: ClientData> CoverArtCache<T> {
             }
 
             *entry.slot_mut(resolution) = Some(ImageData {
-                data,
+                data: Arc::clone(&data),
                 client_data,
                 last_demanded: now,
             });
 
-            tracing::debug!(
-                "Loaded {:?} cover art for {}",
-                resolution,
-                incoming.cover_art_id
-            );
+            tracing::debug!("Loaded {resolution:?} cover art for {cover_art_id}");
 
-            upgraded.push((incoming.cover_art_id.clone(), resolution));
+            upgraded.push((cover_art_id.clone(), resolution));
 
             // Save a low-res version to disk cache for future use.
             let Some(cache_dir) = &self.cache_dir else {
                 continue;
             };
-            let cache_path = cache_dir.thumbnail_path(&incoming.cover_art_id);
-            if !cache_path.exists()
-                && self
-                    .disk_writes_issued
-                    .insert(incoming.cover_art_id.clone())
-            {
-                let cover_art = cover_art.clone();
+            let cache_path = cache_dir.thumbnail_path(&cover_art_id);
+            if !cache_path.exists() && self.disk_writes_issued.insert(cover_art_id) {
                 self.pool.spawn(move || {
-                    save_to_disk_cache(&cache_path, &cover_art);
+                    save_to_disk_cache(&cache_path, &data);
                 });
             }
         }
@@ -648,26 +717,23 @@ impl<T: ClientData> CoverArtCache<T> {
                 && now.saturating_duration_since(entry.first_demanded)
                     >= self.tunables.load_debounce
             {
-                entry.request_if_missing(source, id, FetchedResolution::Library);
+                entry.request_if_missing(source, id, FetchedResolution::Library, now);
             }
             if demand.resolutions.contains(Resolution::Full) {
-                entry.request_if_missing(source, id, FetchedResolution::Full);
+                entry.request_if_missing(source, id, FetchedResolution::Full, now);
             }
         }
 
         // Degrade higher-resolution slots whose demand has lapsed.
+        let stale_timeout = self.tunables.resolution_stale_timeout;
         for entry in self.cache.values_mut() {
-            if let Some(ref slot) = entry.full_res
-                && now.saturating_duration_since(slot.last_demanded)
-                    > self.tunables.resolution_stale_timeout
-            {
-                entry.full_res = None;
-            }
-            if let Some(ref slot) = entry.library_res
-                && now.saturating_duration_since(slot.last_demanded)
-                    > self.tunables.resolution_stale_timeout
-            {
-                entry.library_res = None;
+            for resolution in [Resolution::Library, Resolution::Full] {
+                let slot = entry.slot_mut(resolution);
+                if slot.as_ref().is_some_and(|slot| {
+                    now.saturating_duration_since(slot.last_demanded) > stale_timeout
+                }) {
+                    *slot = None;
+                }
             }
         }
 
@@ -757,7 +823,7 @@ impl<T: ClientData> CoverArtCache<T> {
             self.cache
                 .entry(id.clone())
                 .or_insert_with(|| CacheEntry::new(now))
-                .request_if_missing(source, &id, FetchedResolution::Library);
+                .request_if_missing(source, &id, FetchedResolution::Library, now);
         }
 
         UpdateResult {
@@ -861,24 +927,20 @@ impl BackgroundPrefetcher {
 
 fn save_to_disk_cache(cache_path: &Path, image_data: &[u8]) {
     // Decode the image.
-    let Ok(img) = image::load_from_memory(image_data) else {
+    let Ok(img) = load_from_memory(image_data) else {
         tracing::warn!("Failed to decode image for {}", cache_path.display());
         return;
     };
 
     // Resize to low-res size.
-    let resized = img.resize_exact(
-        LOW_RES_CACHE_SIZE,
-        LOW_RES_CACHE_SIZE,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized = img.resize_exact(LOW_RES_CACHE_SIZE, LOW_RES_CACHE_SIZE, FilterType::Triangle);
 
     // Apply explicit blur to destroy high-level detail.
-    let blurred = image::imageops::fast_blur(&resized.into_rgb8(), 1.0);
+    let blurred = imageops::fast_blur(&resized.into_rgb8(), 1.0);
 
     // Encode as PNG.
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    if let Err(e) = blurred.write_to(&mut buffer, image::ImageFormat::Png) {
+    let mut buffer = Cursor::new(Vec::new());
+    if let Err(e) = blurred.write_to(&mut buffer, ImageFormat::Png) {
         tracing::warn!(
             "Failed to encode resized image for {}: {}",
             cache_path.display(),
@@ -888,7 +950,7 @@ fn save_to_disk_cache(cache_path: &Path, image_data: &[u8]) {
     }
 
     // Save to disk.
-    if let Err(e) = std::fs::write(cache_path, buffer.into_inner()) {
+    if let Err(e) = fs::write(cache_path, buffer.into_inner()) {
         tracing::warn!(
             "Failed to save low-res cover art for {} to disk: {}",
             cache_path.display(),
@@ -950,6 +1012,14 @@ mod tests {
         CoverArt {
             cover_art_id: cover_art_id.clone(),
             cover_art: Some(vec![1, 2, 3, 4]),
+            requested_size,
+        }
+    }
+
+    fn failed_response(cover_art_id: &CoverArtId, requested_size: Option<usize>) -> CoverArt {
+        CoverArt {
+            cover_art_id: cover_art_id.clone(),
+            cover_art: None,
             requested_size,
         }
     }
@@ -1340,7 +1410,7 @@ mod tests {
         let (mut cache, _tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
-        std::fs::write(
+        fs::write(
             cache.cache_dir.as_ref().unwrap().thumbnail_path(&a),
             [9, 9, 9],
         )
@@ -1378,5 +1448,118 @@ mod tests {
 
         assert!(result.upgraded.is_empty());
         assert!(!is_loaded(&cache, &a, Resolution::Library));
+    }
+
+    /// A failed fetch isn't requested again until its backoff has passed,
+    /// and is then requested again while the art is still demanded.
+    #[test]
+    fn test_failed_fetch_retried_after_backoff() {
+        let start = Instant::now();
+        let (mut cache, tx, _dir) = test_cache(10, LONG);
+        let source = MockSource::default();
+        let a = id("a");
+
+        cache.begin_frame();
+        cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
+        cache.update_at(&source, start);
+        assert_eq!(source.requests.borrow().len(), 1);
+
+        tx.send(failed_response(&a, Some(LIBRARY_ART_SIZE)))
+            .unwrap();
+        cache.update_at(&source, start);
+        assert_eq!(
+            source.requests.borrow().len(),
+            1,
+            "the failed fetch must not be requested again immediately"
+        );
+
+        let before_retry = start + FETCH_RETRY_INITIAL_DELAY - Duration::from_millis(1);
+        cache.update_at(&source, before_retry);
+        assert_eq!(source.requests.borrow().len(), 1);
+
+        let retry = start + FETCH_RETRY_INITIAL_DELAY;
+        cache.update_at(&source, retry);
+        assert_eq!(source.requests.borrow().len(), 2);
+
+        // The retry is in flight, so it isn't requested a third time.
+        cache.update_at(&source, retry);
+        assert_eq!(source.requests.borrow().len(), 2);
+    }
+
+    /// Each consecutive failure doubles the backoff, and a successful fetch
+    /// resets it.
+    #[test]
+    fn test_failed_fetch_backoff_doubles_and_resets() {
+        let mut now = Instant::now();
+        let (mut cache, tx, _dir) = test_cache(10, LONG);
+        let source = MockSource::default();
+        let a = id("a");
+
+        cache.begin_frame();
+        cache.get(Some(&a), Resolution::Full, CachePriority::Visible);
+        cache.update_at(&source, now);
+
+        tx.send(failed_response(&a, None)).unwrap();
+        cache.update_at(&source, now);
+        now += FETCH_RETRY_INITIAL_DELAY;
+        cache.update_at(&source, now);
+        assert_eq!(source.requests.borrow().len(), 2);
+
+        // The second failure waits twice as long.
+        tx.send(failed_response(&a, None)).unwrap();
+        cache.update_at(&source, now);
+        cache.update_at(&source, now + FETCH_RETRY_INITIAL_DELAY);
+        assert_eq!(source.requests.borrow().len(), 2);
+        now += FETCH_RETRY_INITIAL_DELAY * 2;
+        cache.update_at(&source, now);
+        assert_eq!(source.requests.borrow().len(), 3);
+
+        tx.send(response(&a, None)).unwrap();
+        cache.update_at(&source, now);
+        assert!(is_loaded(&cache, &a, Resolution::Full));
+        assert!(
+            cache.cache[&a].backoff.is_empty(),
+            "a successful fetch resets the backoff"
+        );
+    }
+
+    /// The retry delay starts at the initial delay, doubles per consecutive
+    /// failure, and is capped.
+    #[test]
+    fn test_retry_delay() {
+        assert_eq!(retry_delay(1), FETCH_RETRY_INITIAL_DELAY);
+        assert_eq!(retry_delay(2), FETCH_RETRY_INITIAL_DELAY * 2);
+        assert_eq!(retry_delay(3), FETCH_RETRY_INITIAL_DELAY * 4);
+        assert_eq!(retry_delay(6), FETCH_RETRY_MAX_DELAY);
+        assert_eq!(retry_delay(u32::MAX), FETCH_RETRY_MAX_DELAY);
+    }
+
+    /// Clearing the cache forgets its entries and the responses waiting to be
+    /// processed, and the still-demanded art is requested again.
+    #[test]
+    fn test_clear_forgets_entries_and_pending_responses() {
+        let now = Instant::now();
+        let (mut cache, tx, _dir) = test_cache(10, LONG);
+        let source = MockSource::default();
+        let a = id("a");
+
+        cache.begin_frame();
+        cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
+        cache.update_at(&source, now);
+        tx.send(response(&a, Some(LIBRARY_ART_SIZE))).unwrap();
+        cache.update_at(&source, now);
+        assert!(is_loaded(&cache, &a, Resolution::Library));
+
+        tx.send(response(&a, None)).unwrap();
+        cache.clear();
+        assert!(cache.cache.is_empty());
+
+        cache.update_at(&source, now);
+        assert!(!is_loaded(&cache, &a, Resolution::Library));
+        assert!(
+            !is_loaded(&cache, &a, Resolution::Full),
+            "the response that arrived before the clear is dropped"
+        );
+        assert_eq!(source.requests.borrow().len(), 2);
     }
 }
