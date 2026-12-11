@@ -399,7 +399,7 @@ impl Logic {
                     };
                     tracing::debug!(
                         "Scrobble state reset for track: {}",
-                        track_and_position.track_id.0
+                        track_and_position.track_id
                     );
                 }
                 PlaybackToLogicMessage::PositionChanged(track_and_duration) => {
@@ -496,7 +496,7 @@ impl Logic {
                 };
 
                 if !already_appended && let Some(data) = audio_data {
-                    tracing::debug!("Appending next track for gapless playback: {}", next_id.0);
+                    tracing::debug!("Appending next track for gapless playback: {}", next_id);
                     self.send_to_playback(LogicToPlaybackMessage::AppendNextTrack(TrackPlayback {
                         track_id: next_id.clone(),
                         data,
@@ -674,9 +674,13 @@ impl Logic {
             let _ = track_updated_tx.send(());
 
             let operation = if starred {
-                client.star([track_id.0.to_string()], [], []).await
+                client
+                    .star([bs::StarTarget::Track(track_id.0.to_string())])
+                    .await
             } else {
-                client.unstar([track_id.0.to_string()], [], []).await
+                client
+                    .unstar([bs::StarTarget::Track(track_id.0.to_string())])
+                    .await
             };
 
             let Err(e) = operation else {
@@ -733,9 +737,13 @@ impl Logic {
             let _ = track_updated_tx.send(());
 
             let operation = if starred {
-                client.star([], [album_id.0.to_string()], []).await
+                client
+                    .star([bs::StarTarget::Album(album_id.0.to_string())])
+                    .await
             } else {
-                client.unstar([], [album_id.0.to_string()], []).await
+                client
+                    .unstar([bs::StarTarget::Album(album_id.0.to_string())])
+                    .await
             };
 
             let Err(e) = operation else {
@@ -802,7 +810,7 @@ impl Logic {
                         .unwrap();
                 }
                 Err(e) => {
-                    tracing::debug!("Failed to fetch lyrics for track {}: {}", track_id.0, e);
+                    tracing::debug!("Failed to fetch lyrics for track {}: {}", track_id, e);
                     // Send None to indicate no lyrics available
                     lyrics_loaded_tx
                         .send(LyricsData {
@@ -875,7 +883,7 @@ impl Logic {
                 Err(e) => {
                     tracing::warn!(
                         "Failed to fetch similar songs for track {}: {}",
-                        track_id.0,
+                        track_id,
                         e
                     );
                     // Deliver an empty list so the UI clears stale results.
@@ -1218,7 +1226,7 @@ impl Logic {
             tracing::debug!(
                 "Scrobble state track mismatch: expected {:?}, got {}",
                 scrobble_state.track_id,
-                track_and_position.track_id.0
+                track_and_position.track_id
             );
             return;
         }
@@ -1289,7 +1297,7 @@ impl Logic {
 
             tracing::info!(
                 "Scrobbling track: {} (listened: {:.1}s / {:.1}s)",
-                track_and_position.track_id.0,
+                track_and_position.track_id,
                 accumulated_time.as_secs_f32(),
                 track_duration.as_secs_f32()
             );
@@ -1306,7 +1314,7 @@ impl Logic {
                         .scrobble(track_id.0.as_str(), Some(timestamp), Some(true))
                         .await
                     {
-                        tracing::error!("Failed to scrobble track {}: {}", track_id.0, e);
+                        tracing::error!("Failed to scrobble track {}: {}", track_id, e);
                         // Note: We don't update the UI error state for scrobble failures
                         // as they're not critical to the user experience
                     }
@@ -1319,7 +1327,7 @@ impl Logic {
                                 state.library.update_track(updated_track);
                                 tracing::debug!(
                                     "Updated track {} from API after scrobble",
-                                    track_id.0
+                                    track_id
                                 );
                             }
                             let _ = track_updated_tx.send(());
@@ -1327,7 +1335,7 @@ impl Logic {
                         Err(e) => {
                             tracing::warn!(
                                 "Failed to reload track {} to update play count: {}",
-                                track_id.0,
+                                track_id,
                                 e
                             );
                         }
@@ -1611,7 +1619,7 @@ mod tests {
     fn extension(name: &str) -> bs::OpenSubsonicExtension {
         bs::OpenSubsonicExtension {
             name: name.to_string(),
-            version: "1.0.0".to_string(),
+            versions: vec![1],
         }
     }
 

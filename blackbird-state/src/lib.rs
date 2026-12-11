@@ -80,7 +80,7 @@ impl AlphabeticalOrder {
                 if self.is_various_artists(a) {
                     std::cmp::Ordering::Equal
                 } else {
-                    compare_years(a.year, b.year)
+                    compare_years(a.year, b.year, YearOrder::OldestFirst)
                 }
             })
             .then_with(|| self.collator.compare(&a.album, &b.album))
@@ -92,14 +92,30 @@ impl AlphabeticalOrder {
     /// equally (e.g. differing only in accents), which would make
     /// [`Self::compare`] inconsistent.
     fn is_various_artists(&self, group: &Group) -> bool {
-        self.collator.compare(&group.sort_artist, "various artists") == std::cmp::Ordering::Equal
+        self.collator.compare(&group.sort_artist, VARIOUS_ARTISTS) == std::cmp::Ordering::Equal
     }
 }
 
-/// Compares years in ascending order, with a missing year last.
-fn compare_years(a: Option<i32>, b: Option<i32>) -> std::cmp::Ordering {
+/// The sort artist of compilations, compared with the collator.
+const VARIOUS_ARTISTS: &str = "various artists";
+
+/// The direction in which [`compare_years`] orders years.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YearOrder {
+    /// Ascending: the oldest year first.
+    OldestFirst,
+    /// Descending: the newest year first.
+    NewestFirst,
+}
+
+/// Compares two optional years in the given direction. A missing year sorts
+/// last in either direction.
+pub fn compare_years(a: Option<i32>, b: Option<i32>, order: YearOrder) -> std::cmp::Ordering {
     match (a, b) {
-        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(a), Some(b)) => match order {
+            YearOrder::OldestFirst => a.cmp(&b),
+            YearOrder::NewestFirst => b.cmp(&a),
+        },
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
@@ -259,14 +275,25 @@ fn build_library(
                     .then_with(|| a.cmp(b))
             });
 
-            // The group takes its details from the album of its first track.
+            // A group can span several album entries, so its duration is the
+            // sum of theirs.
+            let mut album_ids: Vec<&AlbumId> = members
+                .iter()
+                .filter_map(|id| tracks[*id].album_id.as_ref())
+                .collect();
+            album_ids.sort_unstable();
+            album_ids.dedup();
+            let duration = album_ids.iter().map(|id| albums[*id].duration).sum();
+
+            // Otherwise, the group takes its details from the album of its
+            // first track.
             let (album, sort_artist) = album_of(&tracks[members[0]]);
             Arc::new(Group {
                 artist: album.artist.clone(),
                 sort_artist: sort_artist.clone(),
                 album: album.name.clone(),
                 year: album.year,
-                duration: album.duration,
+                duration,
                 tracks: members.into_iter().cloned().collect(),
                 cover_art_id: album.cover_art_id.clone(),
                 album_id: album.id.clone(),
@@ -290,6 +317,12 @@ fn build_library(
     }
 }
 
+/// Leading articles that are kept in front of an artist's sort name when the
+/// album artist starts with them, so that e.g. "The Beatles" sorts under "the"
+/// rather than under the server's article-less sort name. Each prefix includes
+/// its trailing space.
+const ARTICLE_PREFIXES: [&str; 7] = ["the ", "an ", "a ", "el ", "los ", "las ", "les "];
+
 fn normalized_artist_sort_name(album: &Album, artists: &BTreeMap<ArtistId, SmolStr>) -> SmolStr {
     let album_artist = album.artist.to_lowercase();
     album
@@ -297,60 +330,49 @@ fn normalized_artist_sort_name(album: &Album, artists: &BTreeMap<ArtistId, SmolS
         .as_ref()
         .and_then(|id| {
             let raw_artist_sort_name = artists.get(id)?;
-            Some(if album_artist.starts_with("the ") {
-                format_smolstr!("the {raw_artist_sort_name}")
-            } else if album_artist.starts_with("an ") {
-                format_smolstr!("an {raw_artist_sort_name}")
-            } else if album_artist.starts_with("a ") {
-                format_smolstr!("a {raw_artist_sort_name}")
-            } else if album_artist.starts_with("el ") {
-                format_smolstr!("el {raw_artist_sort_name}")
-            } else if album_artist.starts_with("los ") {
-                format_smolstr!("los {raw_artist_sort_name}")
-            } else if album_artist.starts_with("las ") {
-                format_smolstr!("las {raw_artist_sort_name}")
-            } else if album_artist.starts_with("les ") {
-                format_smolstr!("les {raw_artist_sort_name}")
-            } else {
-                raw_artist_sort_name.clone()
-            })
+            Some(
+                match ARTICLE_PREFIXES
+                    .iter()
+                    .find(|prefix| album_artist.starts_with(*prefix))
+                {
+                    Some(prefix) => format_smolstr!("{prefix}{raw_artist_sort_name}"),
+                    None => raw_artist_sort_name.clone(),
+                },
+            )
         })
         .unwrap_or_else(|| album_artist.into())
 }
+
+/// The number of items requested per `search3` page.
+const SEARCH_PAGE_SIZE: u32 = 10_000;
 
 /// Fetches all tracks from the server by paging through an empty `search3` query.
 async fn fetch_all_tracks(
     client: &bs::Client,
     on_tracks_fetched: impl Fn(u32, u32),
 ) -> bs::ClientResult<BTreeMap<TrackId, Track>> {
-    let mut offset = 0;
     let mut tracks = BTreeMap::new();
-    loop {
-        let response = client
-            .search3(&bs::Search3Request {
-                query: "".to_string(),
-                artist_count: Some(0),
-                album_count: Some(0),
-                song_count: Some(10000),
-                song_offset: Some(offset),
-                ..Default::default()
-            })
-            .await?;
-
-        if response.song.is_empty() {
-            break;
-        }
-
-        let track_count = response.song.len();
-        tracks.extend(
-            response
-                .song
-                .into_iter()
-                .map(|s| (TrackId(s.id.as_str().into()), Track::from(s))),
-        );
-        offset += track_count as u32;
-        on_tracks_fetched(track_count as u32, offset);
-    }
+    page_search3(
+        client,
+        |offset| bs::Search3Request {
+            artist_count: Some(0),
+            album_count: Some(0),
+            song_count: Some(SEARCH_PAGE_SIZE),
+            song_offset: Some(offset),
+            ..Default::default()
+        },
+        |response| response.song,
+        |songs, total| {
+            let count = songs.len() as u32;
+            tracks.extend(
+                songs
+                    .into_iter()
+                    .map(|s| (TrackId(s.id.as_str().into()), Track::from(s))),
+            );
+            on_tracks_fetched(count, total);
+        },
+    )
+    .await?;
     Ok(tracks)
 }
 
@@ -359,31 +381,50 @@ async fn fetch_all_tracks(
 async fn fetch_all_artist_sort_names(
     client: &bs::Client,
 ) -> bs::ClientResult<BTreeMap<ArtistId, SmolStr>> {
-    let mut offset = 0;
     let mut artists = BTreeMap::new();
-    loop {
-        let response = client
-            .search3(&bs::Search3Request {
-                query: "".to_string(),
-                artist_count: Some(10000),
-                artist_offset: Some(offset),
-                ..Default::default()
-            })
-            .await?;
-
-        if response.artist.is_empty() {
-            break;
-        }
-
-        let artist_count = response.artist.len();
-        artists.extend(response.artist.into_iter().filter_map(|a| {
-            let sort_name = a.sort_name?;
-            Some((ArtistId(a.id.into()), SmolStr::from(sort_name)))
-        }));
-
-        offset += artist_count as u32;
-    }
+    page_search3(
+        client,
+        |offset| bs::Search3Request {
+            artist_count: Some(SEARCH_PAGE_SIZE),
+            artist_offset: Some(offset),
+            album_count: Some(0),
+            song_count: Some(0),
+            ..Default::default()
+        },
+        |response| response.artist,
+        |page, _| {
+            artists.extend(page.into_iter().filter_map(|a| {
+                let sort_name = a.sort_name?;
+                Some((ArtistId(a.id.into()), SmolStr::from(sort_name)))
+            }));
+        },
+    )
+    .await?;
     Ok(artists)
+}
+
+/// Pages through an empty `search3` query until a page comes back empty.
+///
+/// `request` builds the request for the given offset, `items` extracts the
+/// paged results from a response, and `on_page` receives each non-empty page
+/// along with the number of items fetched so far. An empty page, rather than
+/// a short one, ends the walk, as servers may cap the page size below
+/// [`SEARCH_PAGE_SIZE`].
+async fn page_search3<T>(
+    client: &bs::Client,
+    request: impl Fn(u32) -> bs::Search3Request,
+    items: impl Fn(bs::Search3Response) -> Vec<T>,
+    mut on_page: impl FnMut(Vec<T>, u32),
+) -> bs::ClientResult<()> {
+    let mut offset = 0;
+    loop {
+        let page = items(client.search3(&request(offset)).await?);
+        if page.is_empty() {
+            return Ok(());
+        }
+        offset += page.len() as u32;
+        on_page(page, offset);
+    }
 }
 
 #[cfg(test)]
@@ -587,8 +628,27 @@ mod tests {
             .map(|g| g.tracks.iter().map(|t| t.0.as_str()).collect())
             .collect();
         assert_eq!(groups, [vec!["d1t1", "d1t2", "d2t1"], vec!["b1"]]);
+        let durations: Vec<u32> = output.groups.iter().map(|g| g.duration).collect();
+        assert_eq!(durations, [360, 180]);
         let flat: Vec<&str> = output.track_ids.iter().map(|t| t.0.as_str()).collect();
         assert_eq!(flat, ["d1t1", "d1t2", "d2t1", "b1"]);
+    }
+
+    #[test]
+    fn tracks_with_the_same_position_but_different_ids_are_distinct() {
+        let first = track("t1", Some("a1"), 1);
+        let second = track("t2", Some("a1"), 1);
+        assert_ne!(first, second);
+        assert!(first < second);
+        assert_eq!(first, first.clone());
+    }
+
+    #[test]
+    fn albums_with_the_same_details_but_different_ids_are_distinct() {
+        let first = album("a1", "Album");
+        let second = album("a2", "Album");
+        assert_ne!(first, second);
+        assert!(first < second);
     }
 
     #[test]

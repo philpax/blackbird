@@ -1025,10 +1025,7 @@ mod render_tests {
             80,
         );
         assert_eq!(line.spans.len(), 1);
-        assert_eq!(
-            line.spans[0].content.to_string(),
-            "[TrackId(\"nonexistent\")]"
-        );
+        assert_eq!(line.spans[0].content.to_string(), "[nonexistent]");
 
         // Verify Playing indicator still produces fallback.
         let line_playing = render_track_line(
@@ -1041,10 +1038,7 @@ mod render_tests {
             80,
         );
         assert_eq!(line_playing.spans.len(), 1);
-        assert_eq!(
-            line_playing.spans[0].content.to_string(),
-            "[TrackId(\"nonexistent\")]"
-        );
+        assert_eq!(line_playing.spans[0].content.to_string(), "[nonexistent]");
 
         // Verify Selected indicator still produces fallback.
         let line_selected = render_track_line(
@@ -1057,10 +1051,7 @@ mod render_tests {
             80,
         );
         assert_eq!(line_selected.spans.len(), 1);
-        assert_eq!(
-            line_selected.spans[0].content.to_string(),
-            "[TrackId(\"nonexistent\")]"
-        );
+        assert_eq!(line_selected.spans[0].content.to_string(), "[nonexistent]");
     }
 
     /// Verifies that `truncate_to_width` respects display-width limits,

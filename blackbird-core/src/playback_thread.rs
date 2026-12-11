@@ -303,12 +303,12 @@ impl PlaybackThread {
                         let track_id = track.track_id.clone();
                         match controller.append_next(track) {
                             Ok(()) => {
-                                tracing::debug!("Appended next track {}", track_id.0);
+                                tracing::debug!("Appended next track {}", track_id);
                             }
                             Err(e) => {
                                 tracing::warn!(
                                     "Failed to decode next track {}: {}",
-                                    track_id.0,
+                                    track_id,
                                     e.error
                                 );
                                 let _ = logic_tx

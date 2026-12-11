@@ -5,14 +5,19 @@ use crate::{AlbumId, bs};
 
 /// A track ID
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct TrackId(pub SmolStr);
 impl std::fmt::Display for TrackId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        write!(f, "{}", self.0)
     }
 }
 
-/// A track, as `blackbird` cares about it
+/// A track, as `blackbird` cares about it.
+///
+/// Tracks are ordered by year, disc number, and track number, with the track
+/// ID as the final tiebreak. Equality agrees with that order, so two tracks
+/// are only equal if they have the same ID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     /// The track ID
@@ -61,9 +66,14 @@ impl From<bs::Child> for Track {
         }
     }
 }
+impl Track {
+    fn sort_key(&self) -> (Option<i32>, Option<u32>, Option<u32>, &TrackId) {
+        (self.year, self.disc_number, self.track, &self.id)
+    }
+}
 impl PartialEq for Track {
     fn eq(&self, other: &Self) -> bool {
-        (self.year, self.disc_number, self.track) == (other.year, other.disc_number, other.track)
+        self.cmp(other).is_eq()
     }
 }
 impl Eq for Track {}
@@ -74,6 +84,6 @@ impl PartialOrd for Track {
 }
 impl Ord for Track {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.year, self.disc_number, self.track).cmp(&(other.year, other.disc_number, other.track))
+        self.sort_key().cmp(&other.sort_key())
     }
 }

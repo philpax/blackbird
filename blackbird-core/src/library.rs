@@ -6,7 +6,10 @@ use std::{
     sync::Arc,
 };
 
-use blackbird_state::{Album, AlbumId, AlphabeticalOrder, FetchAllOutput, Group, Track, TrackId};
+use blackbird_state::{
+    Album, AlbumId, AlphabeticalOrder, FetchAllOutput, Group, Track, TrackId, YearOrder,
+    compare_years,
+};
 use icu_normalizer::DecomposingNormalizer;
 use icu_properties::{CodePointMapData, props::CanonicalCombiningClass};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -332,16 +335,6 @@ impl Library {
     /// Resorts the library groups based on the given sort order and rebuilds
     /// the structures that depend on the order.
     pub fn resort(&mut self, order: SortOrder) {
-        /// Compare by year (descending, newest first; None values sort last).
-        fn cmp_year_desc(a: &Group, b: &Group) -> Ordering {
-            match (a.year, b.year) {
-                (Some(y1), Some(y2)) => y2.cmp(&y1),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            }
-        }
-
         // Sort a permutation of the groups rather than the groups themselves,
         // so that the comparators can use per-group data computed once up
         // front instead of on every comparison.
@@ -357,7 +350,8 @@ impl Library {
             SortOrder::NewestFirst => {
                 // Sort by year descending, then alphabetically.
                 permutation.sort_by(|&a, &b| {
-                    cmp_year_desc(&groups[a], &groups[b]).then_with(|| cmp_alphabetical(a, b))
+                    compare_years(groups[a].year, groups[b].year, YearOrder::NewestFirst)
+                        .then_with(|| cmp_alphabetical(a, b))
                 });
             }
             SortOrder::RecentlyAdded => {

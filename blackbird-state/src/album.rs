@@ -3,6 +3,10 @@ use smol_str::SmolStr;
 
 use crate::{ArtistId, CoverArtId, bs};
 
+/// The number of albums requested per `getAlbumList2` page, which is the
+/// maximum the endpoint allows.
+const ALBUM_LIST_PAGE_SIZE: usize = 500;
+
 /// An album ID
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -13,7 +17,11 @@ impl std::fmt::Display for AlbumId {
     }
 }
 
-/// An album, as `blackbird` cares about it
+/// An album, as `blackbird` cares about it.
+///
+/// Albums are ordered by artist and then name (both ignoring case), with the
+/// year between them and the album ID as the final tiebreak. Equality agrees
+/// with that order, so two albums are only equal if they have the same ID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Album {
     /// The album ID
@@ -61,8 +69,7 @@ impl From<bs::AlbumID3> for Album {
 }
 impl PartialEq for Album {
     fn eq(&self, other: &Self) -> bool {
-        (self.artist.as_str(), self.year, self.name.as_str())
-            == (other.artist.as_str(), other.year, other.name.as_str())
+        self.cmp(other).is_eq()
     }
 }
 impl Eq for Album {}
@@ -77,11 +84,13 @@ impl Ord for Album {
             self.artist.to_lowercase(),
             self.year,
             self.name.to_lowercase(),
+            &self.id,
         )
             .cmp(&(
                 other.artist.to_lowercase(),
                 other.year,
                 other.name.to_lowercase(),
+                &other.id,
             ))
     }
 }
@@ -94,7 +103,7 @@ impl Album {
             let albums = client
                 .get_album_list_2(
                     bs::AlbumListType::AlphabeticalByArtist,
-                    Some(500),
+                    Some(ALBUM_LIST_PAGE_SIZE),
                     Some(offset),
                 )
                 .await?;
@@ -102,7 +111,7 @@ impl Album {
 
             offset += album_count;
             all_albums.extend(albums.into_iter().map(|a| a.into()));
-            if album_count < 500 {
+            if album_count < ALBUM_LIST_PAGE_SIZE {
                 break;
             }
         }

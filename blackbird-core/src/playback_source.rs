@@ -423,7 +423,7 @@ impl std::fmt::Display for DecodeError {
         write!(
             f,
             "failed to decode track {}: {}",
-            self.track_id.0, self.error
+            self.track_id, self.error
         )
     }
 }

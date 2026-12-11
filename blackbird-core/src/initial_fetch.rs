@@ -392,7 +392,7 @@ async fn restore_last_track(
                     .insert(track_id.clone(), request_id);
             }
             Err(e) => {
-                tracing::warn!("Not restoring last track {}: {e}", track_id.0);
+                tracing::warn!("Not restoring last track {}: {e}", track_id);
                 queue::release_target(&mut st, &track_id, request_id);
                 return;
             }
@@ -401,7 +401,7 @@ async fn restore_last_track(
 
     tracing::info!(
         "Restoring last track {} at {:.1}s",
-        track_id.0,
+        track_id,
         position.as_secs_f64()
     );
     let response = client

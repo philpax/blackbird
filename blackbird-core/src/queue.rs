@@ -236,7 +236,7 @@ impl Logic {
             // Reset gapless playback state since we're manually changing tracks.
             st.queue.next_track_appended = None;
 
-            tracing::debug!("Scheduling track {} (req_id={})", track_id.0, req_id);
+            tracing::debug!("Scheduling track {} (req_id={})", track_id, req_id);
             req_id
         };
 
@@ -253,13 +253,13 @@ impl Logic {
             })
         };
         if let Some(track) = cached {
-            tracing::debug!("Playing from cache: {}", track_id.0);
+            tracing::debug!("Playing from cache: {}", track_id);
             self.send_to_playback(LogicToPlaybackMessage::LoadTrack {
                 track,
                 mode: TrackLoadMode::Play,
             });
         } else {
-            tracing::debug!("Loading track {} (req_id={})", track_id.0, req_id);
+            tracing::debug!("Loading track {} (req_id={})", track_id, req_id);
             self.load_track_internal(track_id.clone(), req_id, TrackLoadBehavior::Play);
         }
 
@@ -317,7 +317,7 @@ impl Logic {
         self.tokio_thread.spawn(async move {
             tracing::debug!(
                 "Starting load request for {} (req_id={})",
-                track_id.0,
+                track_id,
                 request_id
             );
             let response = client
@@ -349,7 +349,7 @@ impl Logic {
 
     fn play_group_target(&self, direction: &str, target: Option<(usize, TrackId)>) {
         if let Some((idx, track_id)) = target {
-            tracing::debug!("Advancing to {direction} group, track {}", track_id.0);
+            tracing::debug!("Advancing to {direction} group, track {}", track_id);
             self.write_state().queue.current_index = idx;
             self.schedule_play_track(&track_id);
         }
@@ -485,7 +485,7 @@ pub(crate) fn handle_load_response(
                 TrackLoadBehavior::Play if is_current_target => {
                     tracing::debug!(
                         "Load complete and current: playing {} (req_id={})",
-                        track_id.0,
+                        track_id,
                         request_id
                     );
                     playback_tx.send(LogicToPlaybackMessage::LoadTrack {
@@ -500,7 +500,7 @@ pub(crate) fn handle_load_response(
                 TrackLoadBehavior::Paused(position) if is_current_target => {
                     tracing::debug!(
                         "Load complete and current: loading paused {} (req_id={})",
-                        track_id.0,
+                        track_id,
                         request_id
                     );
                     playback_tx.send(LogicToPlaybackMessage::LoadTrack {
