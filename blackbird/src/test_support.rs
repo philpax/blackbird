@@ -2,6 +2,7 @@
 
 use std::ops::{Deref, DerefMut};
 
+use blackbird_client_shared::cover_art_cache;
 use blackbird_core as bc;
 use blackbird_test_support::{MockServer, TestDir};
 
@@ -47,7 +48,7 @@ pub(crate) fn test_app() -> TestApp {
         dir.join("config.toml"),
         logic,
         receivers,
-        Some(dir.join("album-art-cache")),
+        Some(cover_art_cache::create_disk_cache_dir(dir.join("album-art-cache")).unwrap()),
         LogBuffer::new(),
     );
     app.logic.set_has_loaded_all_tracks(true);

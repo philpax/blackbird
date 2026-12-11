@@ -4,23 +4,23 @@
 //!
 //! Each component is a [`SidebarView`], found by its config
 //! [`SidebarComponent`] through [`Sidebar::view_mut`]. Every event goes
-//! through the trait, so adding a component means adding its config variant
-//! and its view, and nothing else.
+//! through the trait, so adding a component means adding its config
+//! variant, its view, and the view's field in [`Sidebar`] with its arms in
+//! [`Sidebar::view_mut`] and `views_mut`.
 
 use blackbird_client_shared::config::SidebarComponent;
-use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{Frame, layout::Rect, style::Color, widgets::Block};
 use smallvec::SmallVec;
 
-use crate::{app::App, input::Handled, keys::Action};
+use crate::app::App;
 
 use super::{
-    ViewContext, dim_message,
-    list_view::{ListLook, ListView},
+    dim_message,
     lyrics::LyricsView,
     palette::Colors,
     queue::QueueView,
-    track_line::TrackRows,
+    similar_songs::SimilarSongsView,
+    view::{View, ViewContext},
 };
 
 /// A view that can be a sidebar component.
@@ -28,29 +28,11 @@ use super::{
 /// The areas given to a view are the inside of the component's frame, which
 /// the sidebar draws with the view's [`title`](Self::title) and
 /// [`border_color`](Self::border_color).
-pub(crate) trait SidebarView {
+pub(crate) trait SidebarView: View {
     fn title(&self) -> &'static str;
     fn border_color(&self, colors: &Colors) -> Color;
     /// Draws the view into `area`; `focused` shows its selection.
     fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool);
-    /// Handles `action` while the view has focus.
-    fn handle_action(&mut self, cx: &ViewContext, action: Action) -> Handled;
-    /// Scrolls by `steps` rows in `direction` (-1 is up).
-    fn wheel(&mut self, cx: &ViewContext, direction: i32, steps: usize);
-    /// Handles a press at `(x, y)` on the view drawn in `area`. Returns
-    /// whether the press starts a drag, which the view then follows with
-    /// [`drag`](Self::drag) until the [`release`](Self::release).
-    fn press(&mut self, cx: &ViewContext, area: Rect, x: u16, y: u16) -> bool;
-    fn drag(&mut self, _cx: &ViewContext, _area: Rect, _x: u16, _y: u16) {}
-    fn release(&mut self, _cx: &ViewContext) {}
-    /// Advances any animation by a tick, returning whether the view changed.
-    fn tick(&mut self, _cx: &ViewContext) -> bool {
-        false
-    }
-    /// Whether the view is animating, so it needs smooth frames.
-    fn inertia_active(&self) -> bool {
-        false
-    }
     /// Resets the view for a newly started track.
     fn on_track_started(&mut self, cx: &ViewContext);
 }
@@ -96,138 +78,6 @@ impl Sidebar {
     /// Keeps the focus on one of `count` components.
     pub fn clamp_focus(&mut self, count: usize) {
         self.focused = self.focused.min(count.saturating_sub(1));
-    }
-}
-
-/// The similar songs to the playing track.
-pub(crate) struct SimilarSongsView {
-    pub results: Vec<TrackId>,
-    /// The track the results are for, or are being fetched for. `None`
-    /// before the first fetch, or when the server doesn't support similar
-    /// songs.
-    pub track_id: Option<TrackId>,
-    pub loading: bool,
-    pub list: ListView,
-}
-
-impl SimilarSongsView {
-    pub fn new() -> Self {
-        Self {
-            results: Vec::new(),
-            track_id: None,
-            loading: false,
-            list: ListView::new(),
-        }
-    }
-
-    /// Marks a fetch for `track_id` as in flight.
-    pub fn on_fetch_started(&mut self, track_id: &TrackId) {
-        self.track_id = Some(track_id.clone());
-        self.loading = true;
-        self.results.clear();
-        self.list.reset();
-    }
-
-    /// Takes the results of a fetch. The caller only passes results for the
-    /// track the view is for, so stale responses are already filtered.
-    pub fn on_loaded(&mut self, data: &bc::SimilarSongsData) {
-        self.track_id = Some(data.track_id.clone());
-        self.loading = false;
-        self.results = data.similar.iter().map(|track| track.id.clone()).collect();
-        self.list.reset();
-    }
-
-    /// Plays result `index`, a fresh pick from outside the queue, so it
-    /// re-anchors the queue.
-    fn play(&self, logic: &bc::Logic, index: usize) {
-        if let Some(track_id) = self.results.get(index) {
-            logic.request_play_track(track_id, bc::PlayPick::Anchor);
-        }
-    }
-}
-
-impl SidebarView for SimilarSongsView {
-    fn title(&self) -> &'static str {
-        " Similar songs "
-    }
-
-    fn border_color(&self, colors: &Colors) -> Color {
-        colors.sidebar.similar_border
-    }
-
-    fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
-        let message = if self.loading {
-            Some("Loading similar songs...")
-        } else if self.results.is_empty() && self.track_id.is_some() {
-            Some("No similar songs available for this track.")
-        } else if self.results.is_empty() {
-            Some("Not supported by server.")
-        } else {
-            None
-        };
-        if let Some(message) = message {
-            frame.render_widget(dim_message(message, cx.palette), area);
-            return;
-        }
-        let library = cx.logic.library();
-        let rows = TrackRows {
-            tracks: &self.results,
-            current: None,
-            library: &library,
-            palette: cx.palette,
-            title: |colors| colors.sidebar.similar_text,
-        };
-        self.list.draw(
-            frame,
-            area,
-            self.results.len(),
-            ListLook::new(cx.palette, cx.mouse, focused),
-            |row| rows.line(row),
-        );
-    }
-
-    fn handle_action(&mut self, cx: &ViewContext, action: Action) -> Handled {
-        match action {
-            Action::Select => self.play(cx.logic, self.list.selected()),
-            _ if self.list.navigate(action, self.results.len()) => {}
-            _ => return Handled::No,
-        }
-        Handled::Yes
-    }
-
-    fn wheel(&mut self, _cx: &ViewContext, direction: i32, steps: usize) {
-        self.list.wheel(direction, steps, self.results.len());
-    }
-
-    fn press(&mut self, _cx: &ViewContext, area: Rect, x: u16, y: u16) -> bool {
-        self.list.press(area, self.results.len(), x, y);
-        true
-    }
-
-    fn drag(&mut self, _cx: &ViewContext, area: Rect, x: u16, y: u16) {
-        self.list.drag(area, self.results.len(), x, y);
-    }
-
-    /// A click plays the result clicked.
-    fn release(&mut self, cx: &ViewContext) {
-        if let Some(index) = self.list.release() {
-            self.play(cx.logic, index);
-        }
-    }
-
-    fn tick(&mut self, _cx: &ViewContext) -> bool {
-        self.list.tick(self.results.len())
-    }
-
-    fn inertia_active(&self) -> bool {
-        self.list.inertia_active()
-    }
-
-    fn on_track_started(&mut self, _cx: &ViewContext) {
-        self.results.clear();
-        self.track_id = None;
-        self.loading = false;
-        self.list.reset();
     }
 }
 
@@ -295,70 +145,6 @@ pub fn draw_components(frame: &mut Frame, app: &mut App, focused: bool) {
     }
 }
 
-/// Handles `action` with the sidebar focused, in its focused component.
-pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
-    let Some(component) = app.focused_sidebar_component() else {
-        return Handled::No;
-    };
-    let (view, cx) = app.sidebar_view(component);
-    view.handle_action(&cx, action)
-}
-
-/// Scrolls the sidebar component in slot `index`, which takes focus.
-pub(crate) fn wheel(app: &mut App, index: usize, direction: i32, steps: usize) {
-    let Some(slot) = app.layout.sidebar_components.get(index).copied() else {
-        return;
-    };
-    app.sidebar.focused = index;
-    let (view, cx) = app.sidebar_view(slot.component);
-    view.wheel(&cx, direction, steps);
-}
-
-/// Scrolls the focused sidebar component.
-pub(crate) fn wheel_focused(app: &mut App, direction: i32, steps: usize) {
-    if let Some(component) = app.focused_sidebar_component() {
-        let (view, cx) = app.sidebar_view(component);
-        view.wheel(&cx, direction, steps);
-    }
-}
-
-/// Handles a press on the sidebar component in slot `index`, which takes
-/// focus. Returns the component if the press starts a drag.
-pub(crate) fn press(app: &mut App, index: usize, x: u16, y: u16) -> Option<SidebarComponent> {
-    let slot = app.layout.sidebar_components.get(index).copied()?;
-    app.sidebar.focused = index;
-    let (view, cx) = app.sidebar_view(slot.component);
-    view.press(&cx, slot.inner, x, y).then_some(slot.component)
-}
-
-/// Continues a drag that started on `component`.
-pub(crate) fn drag(app: &mut App, component: SidebarComponent, x: u16, y: u16) {
-    let Some(slot) = app.layout.sidebar_slot(component) else {
-        return;
-    };
-    let (view, cx) = app.sidebar_view(component);
-    view.drag(&cx, slot.inner, x, y);
-}
-
-/// Ends a drag that started on `component`.
-pub(crate) fn release(app: &mut App, component: SidebarComponent) {
-    let (view, cx) = app.sidebar_view(component);
-    view.release(&cx);
-}
-
-/// Advances the shown components' animations by a tick. Returns whether any
-/// changed, and whether any is still animating.
-pub(crate) fn tick(app: &mut App) -> (bool, bool) {
-    let mut changed = false;
-    let mut animating = false;
-    for component in app.shown_sidebar_components().to_vec() {
-        let (view, cx) = app.sidebar_view(component);
-        changed |= view.tick(&cx);
-        animating |= view.inertia_active();
-    }
-    (changed, animating)
-}
-
 /// Resets every component's view for a newly started track.
 pub(crate) fn on_track_started(app: &mut App) {
     let (sidebar, _, cx) = app.views();
@@ -369,10 +155,7 @@ pub(crate) fn on_track_started(app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use blackbird_core::test_support::track;
-
     use super::*;
-    use crate::test_support::test_app;
 
     fn assert_tiles(area: Rect, rects: &[Rect]) {
         assert_eq!(rects[0].y, area.y);
@@ -403,33 +186,5 @@ mod tests {
         let rects = sidebar_layout(area, &[0.95, 0.95, 0.95]);
         assert_eq!(rects.len(), 3);
         assert_tiles(area, &rects);
-    }
-
-    fn data(track_id: &str, similar: &[&str]) -> bc::SimilarSongsData {
-        bc::SimilarSongsData {
-            track_id: TrackId(track_id.into()),
-            similar: similar.iter().map(|id| track(id)).collect(),
-        }
-    }
-
-    #[test]
-    fn similar_songs_are_kept_until_the_next_track() {
-        let app = test_app();
-        let cx = ViewContext {
-            logic: &app.logic,
-            palette: &app.palette,
-            lyrics: &app.lyrics,
-            mouse: None,
-        };
-        let mut view = SimilarSongsView::new();
-        view.on_fetch_started(&TrackId("current".into()));
-        assert!(view.loading);
-        view.on_loaded(&data("current", &["a"]));
-        assert_eq!(view.track_id, Some(TrackId("current".into())));
-        assert_eq!(view.results.len(), 1);
-
-        view.on_track_started(&cx);
-        assert_eq!(view.track_id, None);
-        assert!(view.results.is_empty());
     }
 }

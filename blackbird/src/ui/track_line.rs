@@ -8,12 +8,19 @@
 //! truncated, or dropped if it may be. One segment can be right-aligned by
 //! putting the line's padding before it.
 
-use blackbird_core::{self as bc, blackbird_state::TrackId, util::seconds_to_hms_string};
+use std::time::Duration;
+
+use blackbird_core::{
+    self as bc,
+    blackbird_state::{Track, TrackId},
+    util::seconds_to_hms_string,
+};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
 use smallvec::SmallVec;
+use smol_str::SmolStr;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
@@ -27,9 +34,9 @@ use super::{
 pub(crate) struct Segment {
     /// Lower numbers are given their width first.
     pub priority: u8,
-    /// The narrowest the segment may be; a segment with a minimum of 0 is
-    /// dropped when there's no room for it.
-    pub min_width: usize,
+    /// Whether the segment is dropped when there's no room for it, rather
+    /// than truncated.
+    pub droppable: bool,
     /// The spaces before the segment, which are only drawn with it.
     pub separator: usize,
     pub content: String,
@@ -45,7 +52,7 @@ impl Segment {
     pub fn kept(priority: u8, separator: usize, content: String, style: Style) -> Self {
         Self {
             priority,
-            min_width: 1,
+            droppable: false,
             separator,
             content,
             style,
@@ -56,7 +63,7 @@ impl Segment {
     /// A segment that is dropped when there's no room for it.
     pub fn droppable(priority: u8, separator: usize, content: String, style: Style) -> Self {
         Self {
-            min_width: 0,
+            droppable: true,
             ..Self::kept(priority, separator, content, style)
         }
     }
@@ -119,7 +126,7 @@ impl<'a> TrackLine<'a> {
 /// Allocates `budget` columns across `segments` by priority.
 ///
 /// In priority order, each segment claims as much of what is left as it can
-/// use, up to its content's width. A droppable segment (a minimum of 0)
+/// use, up to its content's width. A droppable segment
 /// gets nothing once the budget can't pay for its separator; a kept segment
 /// is truncated to whatever remains. A segment that gets no width costs
 /// nothing, its separator included.
@@ -135,7 +142,7 @@ pub(crate) fn allocate_segments(segments: &[Segment], budget: usize) -> (Vec<usi
 
     for index in by_priority {
         let segment = &segments[index];
-        if remaining < segment.separator + segment.min_width && segment.min_width == 0 {
+        if segment.droppable && remaining < segment.separator {
             continue;
         }
         let width = segment
@@ -156,22 +163,60 @@ pub(crate) fn duration(seconds: u32) -> String {
     seconds_to_hms_string(seconds, false)
 }
 
-/// The indicator before a track in a list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrackIndicator {
-    /// The playing track (▶).
-    Playing,
-    /// The keyboard selection (>).
-    Selected,
-    None,
+/// The indicator before the playing track.
+pub(crate) const PLAYING_INDICATOR: &str = "\u{25B6} ";
+
+/// The tracks of a [`TrackRows`].
+#[derive(Clone, Copy)]
+pub(crate) enum RowSource<'a> {
+    /// Tracks in the library.
+    Library(&'a [TrackId]),
+    /// Tracks fetched from the server, which need not be in the library.
+    /// One that is is shown as the library has it.
+    Fetched(&'a [Track]),
 }
+
+/// What a row shows of its track.
+struct RowDetails {
+    artist: SmolStr,
+    title: SmolStr,
+    play_count: Option<u64>,
+    duration: Option<Duration>,
+}
+
+impl RowDetails {
+    fn of_library_track(track_id: &TrackId, library: &bc::Library) -> Option<Self> {
+        let details = bc::TrackDisplayDetails::from_track_id(track_id, library)?;
+        Some(Self {
+            artist: details.artist().into(),
+            title: details.track_title,
+            play_count: details.play_count,
+            duration: Some(details.track_duration),
+        })
+    }
+
+    fn of_track(track: &Track) -> Self {
+        Self {
+            artist: track
+                .artist
+                .clone()
+                .unwrap_or_else(|| UNKNOWN_ARTIST.into()),
+            title: track.title.clone(),
+            play_count: track.play_count,
+            duration: track.duration.map(|secs| Duration::from_secs(secs.into())),
+        }
+    }
+}
+
+/// The artist shown for a track from outside the library without one.
+const UNKNOWN_ARTIST: &str = "Unknown artist";
 
 /// Tracks drawn as the rows of a [`ListView`](super::list_view::ListView):
 /// the indicator, the artist, the title, and the play count, with the
 /// duration at the right edge.
 #[derive(Clone, Copy)]
 pub(crate) struct TrackRows<'a> {
-    pub tracks: &'a [TrackId],
+    pub tracks: RowSource<'a>,
     /// The playing track, which is marked; the tracks before it are drawn
     /// as disabled.
     pub current: Option<usize>,
@@ -184,33 +229,36 @@ pub(crate) struct TrackRows<'a> {
 impl TrackRows<'_> {
     /// The line for `row`. The caller underlines a hovered row.
     pub fn line(&self, row: Row) -> Line<'static> {
-        let track_id = &self.tracks[row.index];
-        let indicator = if self.current == Some(row.index) {
-            TrackIndicator::Playing
-        } else if row.selected {
-            TrackIndicator::Selected
-        } else {
-            TrackIndicator::None
-        };
         let dimmed = self.current.is_some_and(|current| row.index < current);
         let colors = self.palette.row(dimmed);
 
-        let Some(details) = bc::TrackDisplayDetails::from_track_id(track_id, self.library) else {
-            return Line::from(Span::styled(
-                format!("[{track_id}]"),
-                Style::default().fg(self.palette.colors.general.dim),
-            ));
+        let details = match self.tracks {
+            RowSource::Library(tracks) => {
+                RowDetails::of_library_track(&tracks[row.index], self.library)
+            }
+            RowSource::Fetched(tracks) => {
+                let track = &tracks[row.index];
+                Some(
+                    RowDetails::of_library_track(&track.id, self.library)
+                        .unwrap_or_else(|| RowDetails::of_track(track)),
+                )
+            }
+        };
+        // A library track is only missing while the library reloads.
+        let Some(details) = details else {
+            return Line::default();
         };
 
-        let lead = match indicator {
-            TrackIndicator::Playing => Span::styled(
-                "\u{25B6} ",
+        // The playing track is marked, and the keyboard selection otherwise.
+        let lead = if self.current == Some(row.index) {
+            Span::styled(
+                PLAYING_INDICATOR,
                 Style::default().fg(colors.library.track_name_playing),
-            ),
-            TrackIndicator::Selected => {
-                Span::styled("> ", Style::default().fg(colors.library.track_name_hovered))
-            }
-            TrackIndicator::None => Span::raw("  "),
+            )
+        } else if row.selected {
+            Span::styled("> ", Style::default().fg(colors.library.track_name_hovered))
+        } else {
+            Span::raw("  ")
         };
         let (title, length) = if row.selected {
             let hovered = colors.library.track_name_hovered;
@@ -219,18 +267,17 @@ impl TrackRows<'_> {
             ((self.title)(colors), colors.library.track_length)
         };
 
-        let artist = details.artist();
         let mut segments = SmallVec::new();
         segments.push(Segment::kept(
             1,
             0,
-            artist.to_string(),
-            Style::default().fg(Palette::artist(artist, dimmed)),
+            details.artist.to_string(),
+            Style::default().fg(Palette::artist(&details.artist, dimmed)),
         ));
         segments.push(Segment::droppable(
             2,
             1,
-            details.track_title.to_string(),
+            details.title.to_string(),
             Style::default().fg(title),
         ));
         if let Some(play_count) = details.play_count {
@@ -247,7 +294,10 @@ impl TrackRows<'_> {
             trail: vec![
                 Span::raw(" "),
                 Span::styled(
-                    duration(details.track_duration.as_secs() as u32),
+                    details
+                        .duration
+                        .map(|d| duration(d.as_secs() as u32))
+                        .unwrap_or_default(),
                     Style::default().fg(length),
                 ),
                 Span::raw(" "),
@@ -264,10 +314,10 @@ mod tests {
     use super::*;
     use crate::test_support::test_app;
 
-    fn seg(priority: u8, max_width: usize, min_width: usize, separator: usize) -> Segment {
+    fn seg(priority: u8, max_width: usize, droppable: bool, separator: usize) -> Segment {
         Segment {
             priority,
-            min_width,
+            droppable,
             separator,
             content: "x".repeat(max_width),
             style: Style::default(),
@@ -278,7 +328,11 @@ mod tests {
     /// When budget is generous, all segments get their full width.
     #[test]
     fn a_wide_budget_fits_every_segment() {
-        let segments = [seg(1, 10, 1, 0), seg(2, 3, 0, 0), seg(3, 12, 0, 1)];
+        let segments = [
+            seg(1, 10, false, 0),
+            seg(2, 3, true, 0),
+            seg(3, 12, true, 1),
+        ];
         let (allocs, padding) = allocate_segments(&segments, 50);
         assert_eq!(allocs, vec![10, 3, 12]);
         assert_eq!(padding, 50 - (10 + 3 + 1 + 12));
@@ -287,19 +341,23 @@ mod tests {
     /// The lowest priority is dropped first.
     #[test]
     fn the_lowest_priority_is_dropped_first() {
-        let segments = [seg(1, 5, 1, 0), seg(2, 3, 0, 0), seg(3, 18, 0, 1)];
+        let segments = [seg(1, 5, false, 0), seg(2, 3, true, 0), seg(3, 18, true, 1)];
         let (allocs, padding) = allocate_segments(&segments, 8);
         assert_eq!(allocs, vec![5, 3, 0]);
         assert_eq!(padding, 0);
 
-        let segments = [seg(1, 7, 1, 0), seg(2, 3, 0, 0), seg(3, 10, 0, 1)];
+        let segments = [seg(1, 7, false, 0), seg(2, 3, true, 0), seg(3, 10, true, 1)];
         assert_eq!(allocate_segments(&segments, 7), (vec![7, 0, 0], 0));
     }
 
     /// A kept segment is truncated to what is left.
     #[test]
     fn a_kept_segment_is_truncated() {
-        let segments = [seg(1, 10, 1, 0), seg(2, 3, 0, 0), seg(3, 12, 0, 1)];
+        let segments = [
+            seg(1, 10, false, 0),
+            seg(2, 3, true, 0),
+            seg(3, 12, true, 1),
+        ];
         assert_eq!(allocate_segments(&segments, 4), (vec![4, 0, 0], 0));
         assert_eq!(allocate_segments(&segments, 0).0, vec![0, 0, 0]);
     }
@@ -307,7 +365,7 @@ mod tests {
     /// A droppable segment with room for part of itself is truncated.
     #[test]
     fn a_droppable_segment_takes_what_fits() {
-        let segments = [seg(1, 5, 1, 0), seg(2, 3, 0, 0), seg(3, 18, 0, 1)];
+        let segments = [seg(1, 5, false, 0), seg(2, 3, true, 0), seg(3, 18, true, 1)];
         assert_eq!(allocate_segments(&segments, 15), (vec![5, 3, 6], 0));
     }
 
@@ -320,7 +378,7 @@ mod tests {
     /// padding fills the line.
     #[test]
     fn a_dropped_segment_does_not_pay_for_its_separator() {
-        let segments = [seg(1, 6, 1, 0), seg(3, 12, 0, 1)];
+        let segments = [seg(1, 6, false, 0), seg(3, 12, true, 1)];
         assert_eq!(allocate_segments(&segments, 6), (vec![6, 0], 0));
         assert_eq!(allocate_segments(&segments, 7), (vec![6, 0], 1));
     }
@@ -328,7 +386,11 @@ mod tests {
     /// Priority decides, not the order of the segments.
     #[test]
     fn priority_is_independent_of_order() {
-        let segments = [seg(3, 12, 0, 1), seg(2, 3, 0, 0), seg(1, 10, 1, 0)];
+        let segments = [
+            seg(3, 12, true, 1),
+            seg(2, 3, true, 0),
+            seg(1, 10, false, 0),
+        ];
         assert_eq!(allocate_segments(&segments, 8).0, vec![0, 0, 8]);
     }
 
@@ -338,10 +400,10 @@ mod tests {
 
     #[test]
     fn the_padding_right_aligns_the_flex_segment() {
-        let mut artist = seg(2, 3, 0, 1);
+        let mut artist = seg(2, 3, true, 1);
         artist.content = "art".into();
         artist.flex_before = true;
-        let mut title = seg(1, 5, 1, 0);
+        let mut title = seg(1, 5, false, 0);
         title.content = "title".into();
         let line = TrackLine {
             lead: vec![Span::raw("> ")],
@@ -360,7 +422,7 @@ mod tests {
         let palette = Palette::default();
         let tracks = [TrackId("a1".into())];
         let rows = TrackRows {
-            tracks: &tracks,
+            tracks: RowSource::Library(&tracks),
             current: None,
             library: &library,
             palette: &palette,
@@ -377,25 +439,31 @@ mod tests {
         }
     }
 
-    /// A track the library doesn't have is shown by its ID.
+    /// A fetched track the library doesn't have, such as a similar song, is
+    /// shown with its own details.
     #[test]
-    fn an_unknown_track_shows_its_id() {
+    fn a_fetched_track_outside_the_library_shows_its_details() {
         let app = test_app();
         let library = app.logic.library();
         let palette = Palette::default();
-        let tracks = [TrackId("nonexistent".into())];
+        let tracks = [Track {
+            artist: Some("Someone".into()),
+            ..bc::test_support::track("elsewhere")
+        }];
         let rows = TrackRows {
-            tracks: &tracks,
-            current: Some(0),
+            tracks: RowSource::Fetched(&tracks),
+            current: None,
             library: &library,
             palette: &palette,
             title: |colors| colors.library.track_name,
         };
         let line = rows.line(Row {
             index: 0,
-            selected: true,
-            width: 80,
+            selected: false,
+            width: 40,
         });
-        assert_eq!(text(&line.spans), "[nonexistent]");
+        let text = text(&line.spans);
+        assert!(text.starts_with("  Someone Track elsewhere"), "{text}");
+        assert!(text.ends_with(" 3:00 "), "{text}");
     }
 }

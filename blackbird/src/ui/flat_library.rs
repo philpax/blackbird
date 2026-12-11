@@ -19,6 +19,8 @@ use blackbird_core::{
     self as bc, LibraryGeneration, SortOrder,
     blackbird_state::{AlbumId, CoverArtId, TrackId},
 };
+use smol_str::SmolStr;
+use unicode_width::UnicodeWidthStr;
 
 use super::layout::LARGE_ART_TERM_ROWS;
 
@@ -26,11 +28,11 @@ use super::layout::LARGE_ART_TERM_ROWS;
 #[derive(Debug, Clone)]
 pub enum LibraryEntry {
     GroupHeader {
-        artist: String,
-        album: String,
+        artist: SmolStr,
+        album: SmolStr,
         year: Option<i32>,
-        /// The date the album was added to the library (ISO 8601 format).
-        created: Option<String>,
+        /// The date the album was added to the library (YYYY-MM-DD).
+        added: Option<String>,
         duration: u32,
         starred: bool,
         album_id: AlbumId,
@@ -38,9 +40,10 @@ pub enum LibraryEntry {
     },
     Track {
         id: TrackId,
-        title: String,
-        artist: Option<String>,
-        album_artist: String,
+        title: SmolStr,
+        /// The track artist, when it isn't the album artist (see
+        /// [`bc::distinct_artist`]).
+        artist: Option<SmolStr>,
         track_number: Option<u32>,
         disc_number: Option<u32>,
         duration: Option<u32>,
@@ -168,9 +171,9 @@ pub(crate) struct FlatLibrary {
     /// The scroll indicator label of each group, with the lines the group
     /// takes, for [`library_scroll::compute_positions`].
     scroll_labels: Vec<(String, usize)>,
-    /// The position of the playing track as a fraction of the lines, cached
-    /// for the track it was computed for.
-    track_position: Option<(TrackId, Option<f32>)>,
+    /// The columns of the scroll indicator: the widest label, and at least
+    /// the scrollbar's column.
+    indicator_width: u16,
     key: Option<BuildKey>,
 }
 
@@ -180,12 +183,12 @@ impl FlatLibrary {
         let library = logic.library();
         let groups = library.groups().iter().map(|group| {
             let header = LibraryEntry::GroupHeader {
-                artist: group.artist.to_string(),
-                album: group.album.to_string(),
+                artist: group.artist.clone(),
+                album: group.album.clone(),
                 year: group.year,
-                created: library
+                added: library
                     .album(&group.album_id)
-                    .map(|a| a.created.to_string()),
+                    .and_then(|a| a.created.get(..10).map(str::to_string)),
                 duration: group.duration,
                 starred: group.starred,
                 album_id: group.album_id.clone(),
@@ -199,9 +202,9 @@ impl FlatLibrary {
                     let track = library.track(track_id)?;
                     Some(LibraryEntry::Track {
                         id: track.id.clone(),
-                        title: track.title.to_string(),
-                        artist: track.artist.as_ref().map(|a| a.to_string()),
-                        album_artist: group.artist.to_string(),
+                        title: track.title.clone(),
+                        artist: bc::distinct_artist(track.artist.as_deref(), &group.artist)
+                            .map(SmolStr::from),
                         track_number: track.track,
                         disc_number: track.disc_number,
                         duration: track.duration,
@@ -242,12 +245,18 @@ impl FlatLibrary {
                 }
             }
         }
+        let indicator_width = scroll_labels
+            .iter()
+            .map(|(label, _)| label.width() as u16)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         Self {
             entries,
             lines,
             track_entries,
             scroll_labels,
-            track_position: None,
+            indicator_width,
             key,
         }
     }
@@ -362,21 +371,15 @@ impl FlatLibrary {
         )
     }
 
+    /// The columns of the scroll indicator, labels included.
+    pub fn indicator_width(&self) -> u16 {
+        self.indicator_width
+    }
+
     /// Where `track_id` is in the library, as a fraction of its lines, or
     /// `None` if it isn't in the library.
-    pub fn track_position(&mut self, track_id: &TrackId) -> Option<f32> {
-        if let Some((cached, position)) = &self.track_position
-            && cached == track_id
-        {
-            return *position;
-        }
-        let position = library_scroll::compute_item_position(
-            self.entries
-                .iter()
-                .map(|entry| (entry.track_id() == Some(track_id), entry.height())),
-        );
-        self.track_position = Some((track_id.clone(), position));
-        position
+    pub fn track_position(&self, track_id: &TrackId) -> Option<f32> {
+        self.lines.fraction_of(self.find_track(track_id)?)
     }
 }
 
@@ -386,7 +389,7 @@ fn scroll_label(header: &LibraryEntry, sort_order: SortOrder) -> String {
     let LibraryEntry::GroupHeader {
         artist,
         year,
-        created,
+        added,
         ..
     } = header
     else {
@@ -395,7 +398,7 @@ fn scroll_label(header: &LibraryEntry, sort_order: SortOrder) -> String {
     match sort_order {
         SortOrder::Alphabetical => artist.chars().next().unwrap_or('?').to_string(),
         SortOrder::NewestFirst => year.map_or_else(|| "?".to_string(), |y| y.to_string()),
-        SortOrder::RecentlyAdded => created
+        SortOrder::RecentlyAdded => added
             .as_ref()
             .map(|c| c.chars().take(4).collect::<String>())
             .filter(|s| !s.is_empty())
@@ -421,7 +424,7 @@ pub(crate) mod tests {
             artist: "artist".into(),
             album: album.into(),
             year: None,
-            created: None,
+            added: None,
             duration: 0,
             starred: false,
             album_id: AlbumId(album.into()),
@@ -434,7 +437,6 @@ pub(crate) mod tests {
             id: TrackId(id.into()),
             title: id.into(),
             artist: None,
-            album_artist: "artist".into(),
             track_number: None,
             disc_number: None,
             duration: None,
@@ -483,7 +485,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_track_position_is_a_fraction_of_the_lines() {
-        let mut flat = sample();
+        let flat = sample();
         assert_eq!(flat.track_position(&TrackId("b1".into())), Some(7.0 / 8.0));
         assert_eq!(flat.track_position(&TrackId("missing".into())), None);
     }

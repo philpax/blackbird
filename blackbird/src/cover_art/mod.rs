@@ -17,13 +17,12 @@ pub use quantize::ArtColorGrid;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 use blackbird_client_shared::{
-    cover_art_cache::{self, CachePriority, ClientData, Resolution, Tunables},
+    cover_art_cache::{self, CachePriority, ClientData, DiskCacheDir, Resolution, Tunables},
     thread_pool::ThreadPool,
 };
 use blackbird_core::{CoverArt, Logic, blackbird_state::CoverArtId};
@@ -127,7 +126,7 @@ impl CoverArtCache {
     /// only in memory without one.
     pub fn new(
         cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
-        cache_dir: Option<PathBuf>,
+        cache_dir: Option<DiskCacheDir>,
     ) -> Self {
         let pool = ThreadPool::new(POOL_SIZE);
         Self {
@@ -152,11 +151,6 @@ impl CoverArtCache {
     /// protocol-based rendering (used when `AlbumArtProtocol::Halfblock`).
     pub fn set_picker(&mut self, picker: Option<Picker>) {
         self.protocol_picker = picker;
-    }
-
-    /// Returns `true` if a graphics-protocol picker is available.
-    pub fn has_picker(&self) -> bool {
-        self.protocol_picker.is_some()
     }
 
     /// Start a new demand frame in the underlying cache, and reset the set
@@ -260,14 +254,10 @@ impl CoverArtCache {
 
         // Seed the cache synchronously from the low-res image (16×16 pixels,
         // sub-millisecond) so the first frame shows colors instead of gray.
-        if !self.grids.has_value(&key)
-            && let Some(low_res) = self.inner.best_up_to(id, Resolution::Low)
-        {
-            self.grids.insert(
-                key.clone(),
-                Resolution::Low,
-                Arc::new(compute_art_grid(low_res.bytes, cols, rows)),
-            );
+        if let Some(low_res) = self.inner.best_up_to(id, Resolution::Low) {
+            self.grids.seed(&key, Resolution::Low, || {
+                compute_art_grid(low_res.bytes, cols, rows)
+            });
         }
 
         let loading = source
@@ -276,7 +266,7 @@ impl CoverArtCache {
         let lookup = self
             .grids
             .get_or_compute(&self.pool, &key, source, move |bytes| {
-                Ok(compute_art_grid(&bytes, cols, rows))
+                compute_art_grid(&bytes, cols, rows)
             });
         let grid = lookup
             .value
@@ -543,7 +533,10 @@ fn decode_centered(bytes: &[u8], font_size: FontSize, size: Size) -> Result<Dyna
 
 #[cfg(test)]
 mod tests {
-    use blackbird_test_support::TestDir;
+    use std::time::Instant;
+
+    use blackbird_core::LogicArgs;
+    use blackbird_test_support::{MockServer, TestDir};
     use image::{ImageBuffer, ImageEncoder, codecs::png::PngEncoder};
 
     use super::*;
@@ -650,10 +643,15 @@ mod tests {
     fn test_no_picker_disables_protocols() {
         let (_tx, rx) = std::sync::mpsc::channel::<CoverArt>();
         let dir = TestDir::new();
-        let cache = CoverArtCache::new(rx, Some(dir.to_path_buf()));
-        // No picker set — has_picker() returns false, which is the guard
-        // the protocol getters check first before touching Logic.
-        assert!(!cache.has_picker());
+        let cache_dir = cover_art_cache::create_disk_cache_dir(dir.to_path_buf()).unwrap();
+        let mut cache = CoverArtCache::new(rx, Some(cache_dir));
+        let id = CoverArtId("art".into());
+        assert!(
+            cache
+                .protocol(Some(&id), Resolution::Library, Size::new(2, 2))
+                .is_none()
+        );
+        assert!(cache.sliced_protocol(Some(&id), Size::new(2, 2)).is_none());
     }
 
     /// Encodes a solid red PNG of the given dimensions.
@@ -707,5 +705,53 @@ mod tests {
         let small = small.to_rgba8();
         assert_eq!((small.width(), small.height()), (40, 40));
         assert_eq!(small.get_pixel(0, 0)[3], 255, "small sources are upscaled");
+    }
+
+    /// Undecodable art, whether disk-cached at low resolution or delivered at
+    /// library resolution, is recorded as a failed compute: no grid is cached
+    /// for it, and the placeholder returned in its place isn't marked as
+    /// loading, so the failing compute isn't retried every frame.
+    #[test]
+    fn test_undecodable_art_records_a_failure() {
+        let server = MockServer::never_responding();
+        let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
+        let dir = TestDir::new();
+        let cache_dir = cover_art_cache::create_disk_cache_dir(dir.to_path_buf()).unwrap();
+        let id = CoverArtId("corrupt".into());
+        std::fs::write(cache_dir.thumbnail_path(&id), [1, 2, 3, 4]).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cache = CoverArtCache::new(rx, Some(cache_dir));
+        let key = (id.clone(), 8, 8);
+
+        // The demand creates the entry, which loads the corrupt thumbnail;
+        // the next frame's synchronous seed from it fails.
+        cache.begin_frame();
+        cache.art_grid(Some(&id), 8, 8, Resolution::Library);
+        cache.update(&logic);
+        cache.begin_frame();
+        cache.art_grid(Some(&id), 8, 8, Resolution::Library);
+        assert!(!cache.grids.has_value(&key));
+
+        // Corrupt library-resolution art fails in the background.
+        tx.send(CoverArt {
+            cover_art_id: id.clone(),
+            cover_art: vec![5, 6, 7, 8],
+            requested_size: Some(cover_art_cache::LIBRARY_ART_SIZE),
+        })
+        .unwrap();
+        cache.update(&logic);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (grid, loading) = loop {
+            cache.update(&logic);
+            let (grid, loading) = cache.art_grid(Some(&id), 8, 8, Resolution::Library);
+            if !loading || Instant::now() > deadline {
+                break (grid, loading);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!loading, "the failed compute must not be retried");
+        assert!(!cache.grids.has_value(&key));
+        assert_eq!(grid.colors, ArtColorGrid::empty(8, 8).colors);
     }
 }

@@ -143,15 +143,16 @@ impl InitialFetch {
         let Some(mut st) = self.tasks.write_state() else {
             return;
         };
-        match result {
-            Ok(extensions) => st.open_subsonic_extensions = extensions,
-            Err(e) => self
-                .tasks
+        // A server that can't list its extensions is taken to have none, so
+        // extension endpoints aren't tried against it.
+        st.open_subsonic_extensions = Some(result.unwrap_or_else(|e| {
+            self.tasks
                 .errors
                 .report(LogicError::OpenSubsonicExtensionsFetchFailed {
                     error: e.to_string(),
-                }),
-        }
+                });
+            Vec::new()
+        }));
     }
 
     /// Fetches the library from the server and, if it differs from

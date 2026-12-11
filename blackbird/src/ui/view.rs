@@ -1,0 +1,150 @@
+//! Views: the parts of the screen that take keys, the mouse, and the wheel
+//! when they have focus or are under the cursor. The library, the search
+//! results, the logs, the queue panel, and each sidebar component are all a
+//! [`View`], named by a [`ViewId`], so input reaches every one of them
+//! through the same path (see [`App::view`](crate::app::App::view)).
+//!
+//! Most views are lists, which only differ in what their rows are and what
+//! activating one does; they implement [`ListBacked`], and the list
+//! plumbing is shared.
+
+use blackbird_client_shared::{config::SidebarComponent, lyrics::LyricsState};
+use blackbird_core as bc;
+use ratatui::layout::Rect;
+
+use crate::{app::FocusedPanel, input::Handled, keys::Action};
+
+use super::{album_art_overlay::AlbumArtOverlay, list_view::ListView, palette::Palette};
+
+/// A view. See the module documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewId {
+    Library,
+    Search,
+    Logs,
+    /// The queue panel; the queue sidebar component is a view of its own.
+    Queue,
+    Component(SidebarComponent),
+}
+
+impl ViewId {
+    /// The panel that has focus while the view does.
+    pub fn panel(self) -> FocusedPanel {
+        match self {
+            ViewId::Library => FocusedPanel::Library,
+            ViewId::Search => FocusedPanel::Search,
+            ViewId::Logs => FocusedPanel::Logs,
+            ViewId::Queue => FocusedPanel::Queue,
+            ViewId::Component(_) => FocusedPanel::Sidebar,
+        }
+    }
+}
+
+/// What a view asks of the app beyond itself, applied once the view is done.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewRequest {
+    Focus(FocusedPanel),
+    OpenOverlay(AlbumArtOverlay),
+}
+
+/// What a view draws and acts on.
+pub(crate) struct ViewContext<'a> {
+    pub logic: &'a bc::Logic,
+    pub palette: &'a Palette,
+    /// The playing track's lyrics.
+    pub lyrics: &'a LyricsState,
+    /// The cursor, for hover underlines; `None` while a modal layer owns it.
+    pub mouse: Option<(u16, u16)>,
+    /// What the view asks of the app.
+    pub requests: Vec<ViewRequest>,
+}
+
+/// A view. The areas given to a view are the ones it was drawn into, from
+/// the frame layout, so the mouse lands on what was drawn.
+pub(crate) trait View {
+    /// Handles `action` while the view has focus.
+    fn handle_action(&mut self, cx: &mut ViewContext, action: Action) -> Handled;
+    /// Scrolls by `steps` rows in `direction` (-1 is up).
+    fn wheel(&mut self, cx: &mut ViewContext, direction: i32, steps: usize);
+    /// Handles a press at `(x, y)` on the view drawn in `area`. Returns
+    /// whether the press starts a drag, which the view then follows with
+    /// [`drag`](Self::drag) until the [`release`](Self::release).
+    fn press(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) -> bool;
+    fn drag(&mut self, _cx: &mut ViewContext, _area: Rect, _x: u16, _y: u16) {}
+    fn release(&mut self, _cx: &mut ViewContext) {}
+    /// Advances any animation by a tick, returning whether the view changed.
+    fn tick(&mut self, _cx: &mut ViewContext) -> bool {
+        false
+    }
+    /// Whether the view is animating, so it needs smooth frames.
+    fn inertia_active(&self) -> bool {
+        false
+    }
+}
+
+/// A view that is a [`ListView`] of items. See the module documentation.
+pub(crate) trait ListBacked {
+    fn list(&self) -> &ListView;
+    fn list_mut(&mut self) -> &mut ListView;
+    /// The number of items.
+    fn len(&self, cx: &ViewContext) -> usize;
+    /// Activates item `index`, as a click on it or `Select` on it does.
+    fn activate(&mut self, cx: &mut ViewContext, index: usize);
+    /// Handles an action other than activating or navigating.
+    fn handle_other(&mut self, _cx: &mut ViewContext, _action: Action) -> Handled {
+        Handled::No
+    }
+}
+
+impl<T: ListBacked> View for T {
+    fn handle_action(&mut self, cx: &mut ViewContext, action: Action) -> Handled {
+        let len = self.len(cx);
+        match action {
+            Action::Select if len > 0 => {
+                let index = self.list().selected();
+                self.activate(cx, index);
+                Handled::Yes
+            }
+            _ if self.list_mut().navigate(action, len) => Handled::Yes,
+            _ => self.handle_other(cx, action),
+        }
+    }
+
+    fn wheel(&mut self, cx: &mut ViewContext, direction: i32, steps: usize) {
+        let len = self.len(cx);
+        self.list_mut().wheel(direction, steps, len);
+    }
+
+    fn press(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) -> bool {
+        let len = self.len(cx);
+        self.list_mut().press(area, len, x, y);
+        true
+    }
+
+    fn drag(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) {
+        let len = self.len(cx);
+        self.list_mut().drag(area, len, x, y);
+    }
+
+    /// A click activates the item clicked.
+    fn release(&mut self, cx: &mut ViewContext) {
+        let len = self.len(cx);
+        if let Some(index) = self.list_mut().release(len) {
+            self.activate(cx, index);
+        }
+    }
+
+    fn tick(&mut self, cx: &mut ViewContext) -> bool {
+        // An idle list has nothing to tick, and its length can take work to
+        // find (the queue builds its window).
+        if !self.list().inertia_active() {
+            return false;
+        }
+        let len = self.len(cx);
+        self.list_mut().tick(len)
+    }
+
+    fn inertia_active(&self) -> bool {
+        self.list().inertia_active()
+    }
+}

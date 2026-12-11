@@ -9,15 +9,21 @@ mod test_support;
 mod ui;
 
 use std::io::Write as _;
+#[cfg(unix)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use app::App;
 use blackbird_client_shared::cover_art_cache;
 use blackbird_core as bc;
-use config::Config;
+use config::{AlbumArtProtocol, Config};
 use log_buffer::{LogBuffer, LogBufferLayer};
 
 use crossterm::{
+    cursor::Show,
     event::{self, DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{
@@ -26,10 +32,15 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
+#[cfg(unix)]
+use signal_hook::{
+    consts::{SIGHUP, SIGINT, SIGTERM},
+    flag,
+};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 fn main() -> anyhow::Result<()> {
-    // Create log buffer for TUI display instead of stdout.
+    // Logs go to a buffer the log panel shows, rather than to stdout.
     let log_buffer = LogBuffer::new();
 
     // Also log to a file for debugging (especially shutdown issues).
@@ -55,7 +66,7 @@ fn main() -> anyhow::Result<()> {
 
     let (logic, receivers) = bc::Logic::new(bc::LogicArgs {
         server: config.shared.server.clone(),
-        audio: config.audio_settings(),
+        audio: config.shared.audio_settings(config.general.volume),
         sort_order: config.shared.last_playback.sort_order,
         playback_mode: config.shared.last_playback.playback_mode,
         last_playback: config.shared.last_playback.as_track_and_position(),
@@ -68,7 +79,7 @@ fn main() -> anyhow::Result<()> {
         logic.subscribe_to_playback_events(),
         logic.request_handle(),
     )
-    .map_err(|e| tracing::warn!("Failed to initialize media controls: {e}"))
+    .map_err(|e| tracing::warn!("failed to initialize media controls: {e}"))
     .ok();
 
     // Without a disk cache, cover art is still shown; it is just fetched
@@ -86,97 +97,26 @@ fn main() -> anyhow::Result<()> {
         log_buffer,
     );
 
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let _terminal_guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    let quit_signal = QuitSignal::register();
 
-    // Query the terminal for graphics protocol support (Kitty/iTerm2/Sixel).
-    // This must happen after entering the alternate screen but before reading
-    // terminal events. `from_query_stdio()` writes escape sequences to stdout
-    // and reads the terminal response from stdin with an internal timeout.
-    //
-    // When `AlbumArtProtocol::Halfblock` is configured, skip the query entirely
-    // and leave the picker unset — all three art sites use the existing
-    // hand-rolled half-block rendering.
-    let picker = match app.config.layout().album_art_protocol {
-        config::AlbumArtProtocol::Halfblock => {
-            tracing::info!("album_art_protocol = halfblock, skipping graphics protocol query");
-            None
-        }
-        config::AlbumArtProtocol::Auto => {
-            // Only enable protocol rendering when a real graphics protocol is
-            // detected. If detection falls back to halfblocks, leave the picker
-            // unset so callers use the existing hand-rolled half-block rendering.
-            match Picker::from_query_stdio() {
-                Ok(p) if p.protocol_type() != ProtocolType::Halfblocks => {
-                    tracing::info!(
-                        "detected terminal graphics protocol: {:?}",
-                        p.protocol_type()
-                    );
-                    Some(p)
-                }
-                Ok(_) => {
-                    tracing::info!(
-                        "terminal supports only halfblocks, using existing half-block rendering"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::info!(
-                        "no terminal graphics protocol detected ({e}), using half-blocks"
-                    );
-                    None
-                }
-            }
-        }
-        config::AlbumArtProtocol::Image => {
-            // Always use ratatui-image. If no real protocol is detected, fall
-            // back to the halfblocks backend (higher fidelity than the quantized
-            // 4×4 / 16-row grids).
-            match Picker::from_query_stdio() {
-                Ok(p) => {
-                    tracing::info!(
-                        "detected terminal graphics protocol: {:?}",
-                        p.protocol_type()
-                    );
-                    Some(p)
-                }
-                Err(e) => {
-                    tracing::info!(
-                        "no terminal graphics protocol detected ({e}), using halfblocks backend"
-                    );
-                    Some(Picker::halfblocks())
-                }
-            }
-        }
-    };
+    // The query writes escape sequences to stdout and reads the terminal's
+    // response from stdin, so it must happen on the alternate screen and
+    // before terminal events are read.
+    let picker = detect_picker(app.config.layout().album_art_protocol);
     app.cover_art_cache
         .set_picker(picker.map(correct_picker_font_size));
-
-    // Set the initial terminal title on startup.
-    execute!(terminal.backend_mut(), SetTitle(app.terminal_title()))?;
 
     let result = run_app(
         &mut terminal,
         &mut app,
+        &quit_signal,
         #[cfg(feature = "media-controls")]
         &mut media_controls,
     );
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
-    // Save state on exit.
-    app.save_state();
+    app.save();
 
     // Drop app first to shut down playback before media controls cleanup.
     drop(app);
@@ -187,6 +127,130 @@ fn main() -> anyhow::Result<()> {
     std::mem::forget(media_controls);
 
     result
+}
+
+/// The terminal in raw mode on the alternate screen with mouse capture,
+/// restored when the guard is dropped: on a normal exit, an early return
+/// with an error, or a panic unwinding out of `main`. A panic on the main
+/// thread also restores the terminal before the panic message is printed,
+/// so the message is readable.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> std::io::Result<Self> {
+        enable_raw_mode()?;
+        // Created before anything else can fail, so a failure below still
+        // leaves raw mode.
+        let guard = Self;
+        let main_thread = std::thread::current().id();
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // A panic on another thread doesn't end the session, so the
+            // terminal stays as the UI needs it.
+            if std::thread::current().id() == main_thread {
+                restore_terminal();
+            }
+            previous_hook(info);
+        }));
+        execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Leaves raw mode, the alternate screen, and mouse capture, and shows the
+/// cursor. Each step is attempted whether or not the ones before it failed,
+/// and restoring twice is harmless.
+fn restore_terminal() {
+    if let Err(e) = disable_raw_mode() {
+        tracing::error!("failed to leave raw mode: {e}");
+    }
+    if let Err(e) = execute!(
+        std::io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        Show
+    ) {
+        tracing::error!("failed to restore the terminal: {e}");
+    }
+}
+
+/// Whether the process was asked to quit by a signal (`SIGINT`, `SIGTERM`,
+/// or `SIGHUP`), which the event loop answers by quitting as the quit key
+/// does: the state is saved and the terminal restored. In raw mode Ctrl-C
+/// is a key press rather than a signal, so this covers signals sent from
+/// elsewhere, such as `kill` or a closed terminal.
+struct QuitSignal {
+    #[cfg(unix)]
+    requested: Arc<AtomicBool>,
+}
+
+impl QuitSignal {
+    #[cfg(unix)]
+    fn register() -> Self {
+        let requested = Arc::new(AtomicBool::new(false));
+        for signal in [SIGINT, SIGTERM, SIGHUP] {
+            // A second signal, sent while the first is still being handled
+            // (as when quitting hangs), ends the process at once. It is
+            // registered first, so it sees the flag the first signal set.
+            let registered = flag::register_conditional_shutdown(signal, 1, Arc::clone(&requested))
+                .and_then(|_| flag::register(signal, Arc::clone(&requested)));
+            if let Err(e) = registered {
+                tracing::warn!("failed to handle signal {signal}: {e}");
+            }
+        }
+        Self { requested }
+    }
+
+    /// Windows has no signals to quit on; a closed console ends the process.
+    #[cfg(not(unix))]
+    fn register() -> Self {
+        Self {}
+    }
+
+    #[cfg(unix)]
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Relaxed)
+    }
+
+    #[cfg(not(unix))]
+    fn requested(&self) -> bool {
+        false
+    }
+}
+
+/// Queries the terminal for a graphics protocol (Kitty, iTerm2, or Sixel)
+/// as `protocol` asks, returning the picker that draws cover art through
+/// it. Without a picker, art is drawn as blackbird's half blocks of each
+/// image's colour grid.
+fn detect_picker(protocol: AlbumArtProtocol) -> Option<Picker> {
+    if protocol == AlbumArtProtocol::Halfblock {
+        tracing::info!("album_art_protocol = halfblock, skipping the graphics protocol query");
+        return None;
+    }
+    let queried = Picker::from_query_stdio();
+    match &queried {
+        Ok(picker) => tracing::info!(
+            "detected terminal graphics protocol: {:?}",
+            picker.protocol_type()
+        ),
+        Err(e) => tracing::info!("no terminal graphics protocol detected ({e})"),
+    }
+    match protocol {
+        // Only a real graphics protocol replaces blackbird's half blocks.
+        AlbumArtProtocol::Auto => queried
+            .ok()
+            .filter(|p| p.protocol_type() != ProtocolType::Halfblocks),
+        // ratatui-image always draws the art, in its own half blocks (from
+        // the full image rather than a colour grid) without a protocol.
+        AlbumArtProtocol::Image => Some(queried.unwrap_or_else(|_| Picker::halfblocks())),
+        AlbumArtProtocol::Halfblock => None,
+    }
 }
 
 /// Corrects the picker's font size using the terminal's reported window size
@@ -203,7 +267,7 @@ fn correct_picker_font_size(picker: Picker) -> Picker {
     if cell_size_queried {
         return picker;
     }
-    let Some((cell_width, cell_height)) = ui::layout::cell_pixel_size() else {
+    let Some((cell_width, cell_height)) = ui::layout::CellMetrics::measure().cell_pixel_size else {
         tracing::warn!(
             "the terminal did not report a cell size; album art may render at the wrong scale \
              with the guessed font size {:?}",
@@ -229,12 +293,15 @@ fn correct_picker_font_size(picker: Picker) -> Picker {
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
+    quit_signal: &QuitSignal,
     #[cfg(feature = "media-controls")] media_controls: &mut Option<
         blackbird_client_shared::controls::Controls,
     >,
 ) -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
     let mut last_full_redraw = Instant::now();
+    // The title the terminal shows, which is only rewritten when it changes.
+    let mut title = None;
 
     /// Interval between full terminal redraws to repair damage from
     /// rogue library output (e.g. glib warnings written to stderr).
@@ -246,13 +313,10 @@ fn run_app(
             // rewrites every cell, repairing any terminal corruption
             // caused by external library output (e.g. glib warnings).
             // Unlike `terminal.clear()`, this doesn't send a clear
-            // escape sequence, so there's no visible flicker.
-            //
-            // When using the terminal's native background, swap every frame
-            // to force full redraws. Without this, ratatui's diff skips cells
-            // that haven't changed from the default state, causing artifacts
-            // during rapid scrolling.
-            if app.config.layout().use_terminal_background
+            // escape sequence, so there's no visible flicker. Some
+            // configurations need every frame redrawn in full (see
+            // `ui::needs_full_redraw`).
+            if ui::needs_full_redraw(&app.config)
                 || last_full_redraw.elapsed() >= FULL_REDRAW_INTERVAL
             {
                 terminal.swap_buffers();
@@ -262,17 +326,20 @@ fn run_app(
             app.begin_render();
             terminal.draw(|frame| ui::draw(frame, app))?;
 
-            // Update the terminal window title with the currently playing track.
-            // Placed after draw() and before the next event poll keeps the OSC
-            // escape sequence out of the input stream.
-            execute!(terminal.backend_mut(), SetTitle(app.terminal_title()))?;
+            // Written after the draw and before the next event poll, which
+            // keeps the OSC escape sequence out of the input stream.
+            let new_title = app.terminal_title();
+            if title.as_ref() != Some(&new_title) {
+                execute!(terminal.backend_mut(), SetTitle(&new_title))?;
+                title = Some(new_title);
+            }
         }
         // Run at the shortest interval anything currently animating asked for,
         // falling back to the configured tick rate when nothing is animating.
         let frame_interval = app.frame_interval();
         let timeout = frame_interval.saturating_sub(last_tick.elapsed());
         let mut input_arrived = false;
-        if event::poll(timeout)? {
+        if poll(timeout)? {
             input_arrived = true;
             // Drain the queued events in one go, coalescing runs of wheel
             // events so a fast spin scrolls once rather than per notch.
@@ -288,7 +355,7 @@ fn run_app(
                     _ => wheel.flush(app),
                 }
                 app.needs_redraw = true;
-                next = if event::poll(Duration::ZERO)? {
+                next = if poll(Duration::ZERO)? {
                     Some(event::read()?)
                 } else {
                     None
@@ -326,8 +393,18 @@ fn run_app(
             last_tick = Instant::now();
         }
 
-        if app.should_quit {
+        if app.should_quit || quit_signal.requested() {
             return Ok(());
         }
+    }
+}
+
+/// Waits up to `timeout` for an input event, returning whether one is
+/// ready. A wait cut short by a signal is a wait with no event, so the loop
+/// goes on to notice the signal.
+fn poll(timeout: Duration) -> std::io::Result<bool> {
+    match event::poll(timeout) {
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+        result => result,
     }
 }

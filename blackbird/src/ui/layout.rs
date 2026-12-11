@@ -3,11 +3,10 @@
 //! The per-frame plan built from these lives in
 //! [`frame_layout`](super::frame_layout).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use blackbird_client_shared::config::SidebarPosition;
-use crossterm::terminal::WindowSize;
 use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
+
+use crate::cover_art::THUMBNAIL_GRID_SIZE;
 
 // ── Main vertical layout ────────────────────────────────────────────────────
 
@@ -76,8 +75,8 @@ pub fn split_inline_lyrics(content: Rect) -> (Rect, Option<Rect>) {
 pub const SIDEBAR_MIN_WIDTH: u16 = 10;
 /// Width of the separator border between the sidebar and main content.
 pub const SIDEBAR_BORDER_WIDTH: u16 = 1;
-/// Extra columns on each side of the border that count as drag handles, so
-/// the 1-column border is easier to grab between the scrollbar and content.
+/// Extra columns beside the border, on the sidebar's side, that count as a
+/// drag handle, so the 1-column border is easier to grab.
 pub const SIDEBAR_DRAG_TOLERANCE: u16 = 2;
 
 /// The result of splitting the content area with an optional sidebar.
@@ -157,7 +156,6 @@ pub fn split_content_with_sidebar(
                 border: Some(border),
             }
         }
-        // Left/Right are the only positions.
         SidebarPosition::Right => {
             let main_width = content.width - total_sidebar;
             let main = Rect::new(content.x, content.y, main_width, content.height);
@@ -203,23 +201,66 @@ pub(crate) fn settings_width(area_width: u16, configured: u16) -> u16 {
     )
 }
 
-// ── Album art (now-playing & library) ───────────────────────────────────────
+// ── Cell metrics ────────────────────────────────────────────────────────────
 
-const ART_PIXEL_ROWS: u16 = 4;
-pub const ART_TERM_ROWS: u16 = 2;
-pub const ART_LEFT_MARGIN: u16 = 1;
+/// Default half-block pixel aspect ratio (width / height) used when the
+/// terminal does not report pixel dimensions. Empirically tuned for Windows
+/// Terminal with Iosevka.
+const DEFAULT_HALF_BLOCK_RATIO: f64 = 10.0 / 13.0;
 
-/// Returns the number of display columns for the 4x4 art grid, corrected for
-/// non-square terminal character cells via nearest-neighbor stretching.
-pub(crate) fn art_cols() -> u16 {
-    (ART_PIXEL_ROWS as f64 / half_block_correction())
-        .round()
-        .clamp(ART_PIXEL_ROWS as f64, 8.0) as u16
+/// The terminal's cell geometry, which the art geometry follows so that art
+/// keeps its proportions whatever the font. The draw measures it once per
+/// frame into the [`FrameLayout`](super::frame_layout::FrameLayout), so the
+/// art follows font and window changes without querying the terminal for
+/// every use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CellMetrics {
+    /// The aspect ratio (width / height) of a half-block pixel. A half-block
+    /// pixel occupies one column and half a row, so it is `cell_width ×
+    /// (cell_height / 2)`; this converts between column counts and
+    /// half-block row counts.
+    pub half_block_ratio: f64,
+    /// The size of a cell in pixels, when the terminal reports it.
+    pub cell_pixel_size: Option<(u16, u16)>,
 }
 
-/// Returns the first column past the album art (margin + display columns).
-pub(crate) fn art_end_col() -> u16 {
-    ART_LEFT_MARGIN + art_cols()
+impl Default for CellMetrics {
+    /// The metrics of a terminal that reports no pixel dimensions.
+    fn default() -> Self {
+        Self {
+            half_block_ratio: DEFAULT_HALF_BLOCK_RATIO,
+            cell_pixel_size: None,
+        }
+    }
+}
+
+impl CellMetrics {
+    /// Measures the terminal's cells from its reported window size.
+    pub fn measure() -> Self {
+        let Some(ws) = crossterm::terminal::window_size()
+            .ok()
+            .filter(|ws| ws.width != 0 && ws.height != 0 && ws.columns != 0 && ws.rows != 0)
+        else {
+            return Self::default();
+        };
+        let char_width = f64::from(ws.width) / f64::from(ws.columns);
+        let char_height = f64::from(ws.height) / f64::from(ws.rows);
+        let (cell_width, cell_height) = (ws.width / ws.columns, ws.height / ws.rows);
+        Self {
+            half_block_ratio: 2.0 * char_width / char_height,
+            cell_pixel_size: (cell_width != 0 && cell_height != 0)
+                .then_some((cell_width, cell_height)),
+        }
+    }
+
+    /// The columns that show `pixel_rows` rows of a square image in half
+    /// blocks with correct proportions, at least `pixel_rows` and at most
+    /// twice that.
+    fn square_art_cols(self, pixel_rows: u16) -> u16 {
+        (f64::from(pixel_rows) / self.half_block_ratio)
+            .round()
+            .clamp(f64::from(pixel_rows), f64::from(pixel_rows) * 2.0) as u16
+    }
 }
 
 // ── Album art overlay ───────────────────────────────────────────────────────
@@ -227,84 +268,28 @@ pub(crate) fn art_end_col() -> u16 {
 /// Fraction of the terminal width used for the album art overlay.
 pub const OVERLAY_WIDTH_FRACTION: f32 = 0.9;
 pub const OVERLAY_MIN_WIDTH: u16 = 10;
+/// The columns, and the rows, the overlay's border takes around the art.
 pub const OVERLAY_BORDER_OVERHEAD: u16 = 2;
 pub const OVERLAY_X_BUTTON_OFFSET: u16 = 4;
 
-/// Default half-block pixel aspect ratio (width / height) used when the
-/// terminal does not report pixel dimensions. Empirically tuned for Windows
-/// Terminal with Iosevka.
-const DEFAULT_HALF_BLOCK_RATIO: f64 = 10.0 / 13.0;
-
-/// The half-block ratio measured by the last [`refresh_cell_metrics`], as
-/// `f64` bits; zero until the first measurement.
-static HALF_BLOCK_RATIO_BITS: AtomicU64 = AtomicU64::new(0);
-
-/// The terminal's window size, when it reports its pixel dimensions.
-fn reported_window_size() -> Option<WindowSize> {
-    let ws = crossterm::terminal::window_size().ok()?;
-    (ws.width != 0 && ws.height != 0 && ws.columns != 0 && ws.rows != 0).then_some(ws)
-}
-
-/// Measures the terminal's cell geometry for [`half_block_correction`]. The
-/// draw calls this once per frame, so the art geometry follows font and
-/// window changes without querying the terminal for every use.
-pub(crate) fn refresh_cell_metrics() {
-    let ratio = reported_window_size().map_or(DEFAULT_HALF_BLOCK_RATIO, |ws| {
-        let char_width = ws.width as f64 / ws.columns as f64;
-        let char_height = ws.height as f64 / ws.rows as f64;
-        // Each half-block pixel is char_width wide and char_height/2 tall.
-        2.0 * char_width / char_height
-    });
-    HALF_BLOCK_RATIO_BITS.store(ratio.to_bits(), Ordering::Relaxed);
-}
-
-/// Aspect ratio of a single half-block pixel (width / height) for the current
-/// terminal, as of the last [`refresh_cell_metrics`]. A half-block pixel
-/// occupies one column and half a character cell row, so its dimensions are
-/// `char_width × (char_height / 2)`. This ratio is used to convert between
-/// column counts and half-block row counts so that art appears with correct
-/// proportions regardless of the terminal font.
-pub(crate) fn half_block_correction() -> f64 {
-    match HALF_BLOCK_RATIO_BITS.load(Ordering::Relaxed) {
-        0 => DEFAULT_HALF_BLOCK_RATIO,
-        bits => f64::from_bits(bits),
-    }
-}
-
-/// Returns the pixel dimensions of a single terminal cell, derived from the
-/// terminal's reported window size. Returns `None` when the terminal does not
-/// report pixel dimensions.
-pub(crate) fn cell_pixel_size() -> Option<(u16, u16)> {
-    let ws = reported_window_size()?;
-    let cell_width = ws.width / ws.columns;
-    let cell_height = ws.height / ws.rows;
-    if cell_width == 0 || cell_height == 0 {
-        return None;
-    }
-    Some((cell_width, cell_height))
-}
-
-/// Computes the overlay rectangle, preserving the source image's aspect ratio
-/// and ensuring the overlay never covers the now-playing bar or scrub bar.
+/// Computes the overlay rectangle within `area` (the area the overlay may
+/// cover), preserving the source image's aspect ratio.
 ///
 /// `aspect_ratio` is the source image's height / width (1.0 for square).
-pub fn overlay_rect(size: Rect, aspect_ratio: f64) -> Rect {
-    // The overlay must sit below the now-playing bar and scrub bar.
-    let min_y = NOW_PLAYING_HEIGHT + SCRUB_BAR_HEIGHT;
-    let max_height = size.height.saturating_sub(min_y);
-
-    if max_height < OVERLAY_BORDER_OVERHEAD + 1 || size.width < OVERLAY_MIN_WIDTH {
-        return Rect::new(0, min_y, OVERLAY_MIN_WIDTH.min(size.width), 0);
+pub fn overlay_rect(area: Rect, aspect_ratio: f64, cells: CellMetrics) -> Rect {
+    let max_height = area.height;
+    if max_height < OVERLAY_BORDER_OVERHEAD + 1 || area.width < OVERLAY_MIN_WIDTH {
+        return Rect::new(area.x, area.y, OVERLAY_MIN_WIDTH.min(area.width), 0);
     }
 
     // Combine image aspect ratio with the half-block correction so the art
     // appears with correct proportions regardless of the terminal font.
-    let corrected_ratio = aspect_ratio * half_block_correction();
+    let corrected_ratio = aspect_ratio * cells.half_block_ratio;
 
     // Start with the width-based sizing.
-    let mut overlay_width = ((size.width as f32) * OVERLAY_WIDTH_FRACTION) as u16;
-    overlay_width = overlay_width.max(OVERLAY_MIN_WIDTH).min(size.width);
-    let art_cols = (overlay_width.saturating_sub(2)) as usize;
+    let mut overlay_width = ((area.width as f32) * OVERLAY_WIDTH_FRACTION) as u16;
+    overlay_width = overlay_width.max(OVERLAY_MIN_WIDTH).min(area.width);
+    let art_cols = overlay_width.saturating_sub(OVERLAY_BORDER_OVERHEAD) as usize;
 
     // Derive art height from the corrected aspect ratio.
     let art_pixel_rows = ((art_cols as f64) * corrected_ratio).ceil() as usize;
@@ -318,36 +303,21 @@ pub fn overlay_rect(size: Rect, aspect_ratio: f64) -> Rect {
         let art_term_rows = overlay_height.saturating_sub(OVERLAY_BORDER_OVERHEAD) as usize;
         let art_pixel_rows = art_term_rows * 2;
         let art_cols = ((art_pixel_rows as f64) / corrected_ratio).floor() as usize;
-        overlay_width = (art_cols as u16 + 2).max(OVERLAY_MIN_WIDTH).min(size.width);
+        overlay_width = (art_cols as u16 + OVERLAY_BORDER_OVERHEAD)
+            .max(OVERLAY_MIN_WIDTH)
+            .min(area.width);
     }
 
-    let overlay_x = (size.width.saturating_sub(overlay_width)) / 2;
-    let overlay_y = min_y + (max_height.saturating_sub(overlay_height)) / 2;
+    let overlay_x = area.x + (area.width.saturating_sub(overlay_width)) / 2;
+    let overlay_y = area.y + (max_height.saturating_sub(overlay_height)) / 2;
     Rect::new(overlay_x, overlay_y, overlay_width, overlay_height)
 }
 
-// ── Large album art (BelowAlbum mode) ────────────────────────────────────────
+// ── Art column geometry ─────────────────────────────────────────────────────
 
 /// Number of terminal rows for the large art displayed beside tracks in
 /// `BelowAlbum` mode. Each terminal row encodes 2 pixel rows via half-blocks.
 pub const LARGE_ART_TERM_ROWS: usize = 8;
-
-/// Number of display columns for the large art grid, corrected for
-/// non-square terminal character cells (same approach as [`art_cols`]).
-pub(crate) fn large_art_cols() -> u16 {
-    let pixel_rows = (LARGE_ART_TERM_ROWS * 2) as u16;
-    (pixel_rows as f64 / half_block_correction())
-        .round()
-        .clamp(pixel_rows as f64, (pixel_rows * 2) as f64) as u16
-}
-
-/// Left margin before the large art grid in `BelowAlbum` mode.
-pub const LARGE_ART_LEFT_MARGIN: usize = 1;
-
-/// Gap between the large art and the track text.
-pub const LARGE_ART_RIGHT_MARGIN: usize = 1;
-
-// ── Art column geometry ─────────────────────────────────────────────────────
 
 /// Horizontal and vertical geometry of an art column: a left margin, the art
 /// cells themselves, a right margin, and the art height in terminal rows.
@@ -370,22 +340,24 @@ pub struct ArtColumn {
 
 impl ArtColumn {
     /// The thumbnail art column, used by the now-playing bar and
-    /// `LeftOfAlbum` group headers.
-    pub fn thumbnail() -> Self {
+    /// `LeftOfAlbum` group headers: the thumbnail's colour grid, two pixel
+    /// rows to a terminal row.
+    pub fn thumbnail(cells: CellMetrics) -> Self {
+        let pixel_rows = THUMBNAIL_GRID_SIZE as u16;
         Self {
-            left_margin: ART_LEFT_MARGIN,
-            cols: art_cols(),
+            left_margin: 1,
+            cols: cells.square_art_cols(pixel_rows),
             right_margin: 1,
-            rows: ART_TERM_ROWS,
+            rows: pixel_rows / 2,
         }
     }
 
     /// The large art column beside tracks in `BelowAlbum` mode.
-    pub fn large() -> Self {
+    pub fn large(cells: CellMetrics) -> Self {
         Self {
-            left_margin: LARGE_ART_LEFT_MARGIN as u16,
-            cols: large_art_cols(),
-            right_margin: LARGE_ART_RIGHT_MARGIN as u16,
+            left_margin: 1,
+            cols: cells.square_art_cols(LARGE_ART_TERM_ROWS as u16 * 2),
+            right_margin: 1,
             rows: LARGE_ART_TERM_ROWS as u16,
         }
     }
@@ -410,33 +382,6 @@ impl ArtColumn {
 // ── Library geometry ────────────────────────────────────────────────────────
 
 pub const TRACK_INDENT: usize = 5;
-pub const HEART_COL_OFFSET: usize = 2;
-
-pub struct LibraryGeometry {
-    pub list_width: usize,
-    pub heart_col: usize,
-}
-
-/// Computes library geometry with the given scroll indicator width.
-///
-/// The `scroll_indicator_width` is the number of columns reserved for scroll
-/// indicator labels (1 for single letters, 4 for full years).
-pub fn library_geometry(
-    area: Rect,
-    total_lines: usize,
-    scroll_indicator_width: usize,
-) -> LibraryGeometry {
-    let visible_height = area.height as usize;
-    let has_scrollbar = total_lines > visible_height;
-    // Reserve space for scroll indicator labels plus scrollbar track.
-    let reserved = scroll_indicator_width + if has_scrollbar { 1 } else { 0 };
-    let list_width = (area.width as usize).saturating_sub(reserved);
-    let heart_col = area.x as usize + list_width.saturating_sub(HEART_COL_OFFSET);
-    LibraryGeometry {
-        list_width,
-        heart_col,
-    }
-}
 
 // ── Interaction constants ───────────────────────────────────────────────────
 

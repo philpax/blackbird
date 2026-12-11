@@ -1,3 +1,5 @@
+//! The logs panel: the log entries of this session, newest last.
+
 use ratatui::{
     Frame,
     layout::Rect,
@@ -6,12 +8,13 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{app::App, input::Handled, keys::Action, log_buffer::LogBuffer};
+use crate::log_buffer::LogBuffer;
 
 use super::{
     dim_message, framed_block,
     list_view::{ListLook, ListView},
     palette::Palette,
+    view::{ListBacked, ViewContext},
 };
 
 /// The display width of the log target column.
@@ -39,18 +42,19 @@ impl LogsState {
     }
 }
 
+/// Draws the logs panel at `area`, with the entries inside its frame.
 pub fn draw(
     frame: &mut Frame,
     logs: &mut LogsState,
     palette: &Palette,
     mouse: Option<(u16, u16)>,
     area: Rect,
-    list: Rect,
 ) {
     let entries = logs.log_buffer.entries();
 
     let colors = &palette.colors;
     let block = framed_block(&format!(" Logs ({}) ", entries.len()), colors.panels.border);
+    let list = block.inner(area);
     frame.render_widget(block, area);
 
     if entries.is_empty() {
@@ -83,7 +87,7 @@ pub fn draw(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(shorten_target(&entry.target), Style::default().fg(dim)),
+            Span::styled(shorten_target(entry.target), Style::default().fg(dim)),
             Span::raw(" "),
             Span::styled(entry.message.clone(), Style::default().fg(text_color)),
         ]);
@@ -118,14 +122,21 @@ fn shorten_target(target: &str) -> String {
     format!("{LOG_TARGET_ELLIPSIS}{tail}{}", " ".repeat(pad))
 }
 
-/// Handles `action` with the logs panel focused.
-pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
-    let len = app.logs.log_buffer.len();
-    if app.logs.list.navigate(action, len) {
-        Handled::Yes
-    } else {
-        Handled::No
+impl ListBacked for LogsState {
+    fn list(&self) -> &ListView {
+        &self.list
     }
+
+    fn list_mut(&mut self) -> &mut ListView {
+        &mut self.list
+    }
+
+    fn len(&self, _cx: &ViewContext) -> usize {
+        self.log_buffer.len()
+    }
+
+    /// Log entries do nothing when activated; they are only read.
+    fn activate(&mut self, _cx: &mut ViewContext, _index: usize) {}
 }
 
 #[cfg(test)]

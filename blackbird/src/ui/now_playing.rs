@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 
-use super::{art::Thumbnail, frame_layout::Target, heart_to_tui, palette::Palette};
+use super::{art::Art, frame_layout::Target, heart_to_tui, layout::ArtColumn, palette::Palette};
 
 /// The frames of the loading spinner.
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -63,32 +63,46 @@ impl TransportButton {
     }
 }
 
-/// The geometry of the now-playing bar while a track is playing.
+/// The geometry of the now-playing bar while a track is playing, which the
+/// bar is drawn into and clicks on it are tested against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NowPlayingLayout {
     pub album_art: Rect,
-    pub track_info: Rect,
-    pub transport: Rect,
+    /// The track line: its heart, then the track.
+    pub track_row: Rect,
+    /// The album line: its heart, then the album.
+    pub album_row: Rect,
     /// The cells of the transport buttons, which are right-aligned on the
-    /// first row of `transport`.
+    /// first row of the transport area.
     pub buttons: [(Rect, TransportButton); 4],
     /// The playback mode label row, which opens the mode dropdown.
     pub mode_label: Rect,
+    /// The playback mode dropdown below the bar, whether open or not.
+    pub dropdown: Dropdown,
 }
 
 impl NowPlayingLayout {
-    /// Lays out the bar in `area`. The play button's glyph depends on
-    /// `is_playing`, so the button cells do too.
-    pub fn new(area: Rect, is_playing: bool) -> Self {
+    /// Lays out the bar in `area`, with the thumbnail in `thumbnail`. The
+    /// play button's glyph depends on `is_playing`, so the button cells do
+    /// too.
+    pub fn new(area: Rect, thumbnail: ArtColumn, is_playing: bool) -> Self {
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Length(super::layout::art_cols() + 2),
+                Constraint::Length(thumbnail.total_width()),
                 Constraint::Min(TRACK_INFO_MIN_WIDTH),
                 Constraint::Length(TRANSPORT_WIDTH),
             ])
             .split(area);
-        let transport = chunks[2];
+        let (info, transport) = (chunks[1], chunks[2]);
+        let row = |rect: Rect, offset: u16| {
+            Rect {
+                y: rect.y + offset,
+                height: 1,
+                ..rect
+            }
+            .intersection(rect)
+        };
 
         let widths = TRANSPORT_BUTTONS.map(|b| b.glyph(is_playing).width() as u16);
         let gaps = TRANSPORT_GAP.width() as u16 * (TRANSPORT_BUTTONS.len() as u16 - 1);
@@ -104,20 +118,53 @@ impl NowPlayingLayout {
             x += widths[i];
             (rect, TRANSPORT_BUTTONS[i])
         });
-        let mode_label = Rect {
-            y: transport.y + 1,
-            height: 1,
-            ..transport
-        }
-        .intersection(transport);
 
         Self {
             album_art: chunks[0],
-            track_info: chunks[1],
-            transport,
+            track_row: row(info, 0),
+            album_row: row(info, 1),
             buttons,
-            mode_label,
+            mode_label: row(transport, 1),
+            dropdown: Dropdown::new(transport, area),
         }
+    }
+
+    /// The heart at the start of `row` (the track or album row).
+    pub fn heart(row: Rect) -> Rect {
+        Rect { width: 1, ..row }.intersection(row)
+    }
+}
+
+/// The playback mode dropdown: a bordered list of the modes, anchored below
+/// the now-playing bar and right-aligned to the transport area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dropdown {
+    pub rect: Rect,
+}
+
+impl Dropdown {
+    fn new(transport: Rect, now_playing: Rect) -> Self {
+        let marker_width = DROPDOWN_MARKER_CURRENT.width() as u16;
+        // Width: marker + widest mode label + 1 trailing space + border (2).
+        let max_label_width = PlaybackMode::ALL
+            .iter()
+            .map(|m| m.as_str().width())
+            .max()
+            .unwrap_or(0) as u16;
+        let width = marker_width + max_label_width + 1 + 2;
+        // Height: one row per mode + border (2).
+        let height = PlaybackMode::ALL.len() as u16 + 2;
+        let x = transport.right().saturating_sub(width);
+        Self {
+            rect: Rect::new(x, now_playing.bottom(), width, height),
+        }
+    }
+
+    /// The row of each mode that fits, in [`PlaybackMode::ALL`] order.
+    pub fn rows(self) -> impl Iterator<Item = (usize, Rect)> {
+        let inner = Block::bordered().inner(self.rect);
+        (0..PlaybackMode::ALL.len().min(usize::from(inner.height)))
+            .map(move |i| (i, Rect::new(inner.x, inner.y + i as u16, inner.width, 1)))
     }
 }
 
@@ -158,11 +205,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
 
     // Line 1: heart, the track artist if it isn't the album's, and the title.
     let mut track_spans = vec![Span::styled(track_heart, track_heart_style), Span::raw(" ")];
-    if let Some(track_artist) = tdd
-        .track_artist
-        .as_ref()
-        .filter(|artist| artist.as_str() != tdd.album_artist.as_str())
-    {
+    if let Some(track_artist) = tdd.distinct_track_artist() {
         track_spans.push(Span::styled(
             format!("{track_artist} "),
             Style::default().fg(Palette::artist(track_artist, false)),
@@ -182,7 +225,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
         ));
     }
 
-    // Line 2: heart album by artist
+    // Line 2: the heart, then the album by its artist.
     let album_spans = vec![
         Span::styled(album_heart, album_heart_style),
         Span::raw(" "),
@@ -197,10 +240,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
         ),
     ];
 
-    let info_lines = vec![Line::from(track_spans), Line::from(album_spans)];
-
-    let info = Paragraph::new(info_lines);
-    frame.render_widget(info, np.track_info);
+    frame.render_widget(Line::from(track_spans), np.track_row);
+    frame.render_widget(Line::from(album_spans), np.album_row);
 
     draw_transport(frame, app, np, loading);
 }
@@ -255,12 +296,12 @@ fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'sta
 }
 
 fn draw_album_art(frame: &mut Frame, app: &mut App, area: Rect, cover_art_id: Option<&CoverArtId>) {
-    let thumbnail = super::layout::ArtColumn::thumbnail();
+    let thumbnail = ArtColumn::thumbnail(app.layout.cells);
     if area.height < 1 || area.width < 6 {
         return;
     }
     let top_y = area.y + (area.height.saturating_sub(thumbnail.rows)) / 2;
-    Thumbnail::new(&mut app.cover_art_cache, cover_art_id).draw(
+    Art::thumbnail(&mut app.cover_art_cache, cover_art_id, thumbnail).draw(
         frame,
         thumbnail.rect(area, top_y),
         0,
@@ -288,17 +329,13 @@ fn draw_transport(
         })
         .add_modifier(Modifier::BOLD);
 
-    let mut spans = Vec::with_capacity(TRANSPORT_BUTTONS.len() * 2);
-    for (i, button) in TRANSPORT_BUTTONS.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::raw(TRANSPORT_GAP));
-        }
-        let style = if *button == TransportButton::PlayPause {
+    for (rect, button) in np.buttons {
+        let style = if button == TransportButton::PlayPause {
             play
         } else {
             text
         };
-        spans.push(Span::styled(button.glyph(is_playing), style));
+        frame.render_widget(Span::styled(button.glyph(is_playing), style), rect);
     }
     let mut mode_spans = Vec::with_capacity(3);
     if let Some(loading) = loading {
@@ -309,10 +346,10 @@ fn draw_transport(
         format!("[{mode}]"),
         Style::default().fg(colors.general.dim),
     ));
-    let mode_line = Line::from(mode_spans);
-
-    let widget = Paragraph::new(vec![Line::from(spans), mode_line]).alignment(Alignment::Right);
-    frame.render_widget(widget, np.transport);
+    frame.render_widget(
+        Paragraph::new(Line::from(mode_spans)).alignment(Alignment::Right),
+        np.mode_label,
+    );
 }
 
 /// The marker prefix for the current mode in the dropdown (" > ").
@@ -320,31 +357,9 @@ const DROPDOWN_MARKER_CURRENT: &str = " > ";
 /// The marker prefix for non-current modes in the dropdown ("   ").
 const DROPDOWN_MARKER_OTHER: &str = "   ";
 
-/// Computes the dropdown rect for the playback mode selector, anchored below
-/// the now-playing bar and right-aligned to the transport area.
-pub fn playback_mode_dropdown_rect(transport: Rect, now_playing: Rect) -> Rect {
-    let marker_width = DROPDOWN_MARKER_CURRENT.width() as u16;
-
-    // Width: marker + widest mode label + 1 trailing space + border (2).
-    let max_label_width = PlaybackMode::ALL
-        .iter()
-        .map(|m| m.as_str().width())
-        .max()
-        .unwrap_or(0) as u16;
-    let width = marker_width + max_label_width + 1 + 2;
-
-    // Height: one row per mode + border (2).
-    let height = PlaybackMode::ALL.len() as u16 + 2;
-
-    // Anchor: right-aligned to transport area, just below the now-playing row.
-    let x = transport.right().saturating_sub(width);
-    let y = now_playing.bottom();
-
-    Rect::new(x, y, width, height)
-}
-
 /// Draws the playback mode dropdown overlay.
-pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
+pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, dropdown: Dropdown) {
+    let rect = dropdown.rect;
     let colors = &app.palette.colors;
     let background = colors.general.background;
     let hovered_target = app.hovered_target();
@@ -353,14 +368,11 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
     frame.render_widget(Clear, rect);
 
     let block = Block::bordered().style(Style::default().fg(colors.general.text).bg(background));
-    let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    for (i, mode) in PlaybackMode::ALL.iter().enumerate() {
-        if i as u16 >= inner.height {
-            break;
-        }
-        let is_current = *mode == current_mode;
+    for (i, row_rect) in dropdown.rows() {
+        let mode = PlaybackMode::ALL[i];
+        let is_current = mode == current_mode;
         let marker = if is_current {
             DROPDOWN_MARKER_CURRENT
         } else {
@@ -368,9 +380,8 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
         };
         let label = format!("{marker}{}", mode.as_str());
 
-        // Determine row color: current mode is highlighted, hovered rows
-        // turn white (text color), others use the subdued duration color.
-        let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        // The current mode is highlighted, a hovered row is drawn in the
+        // text colour, and the others are dim.
         let hovered = hovered_target == Some(Target::DropdownItem(i));
 
         let fg = if is_current {
@@ -392,7 +403,7 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
 mod tests {
     use std::time::Instant;
 
-    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, widgets::Widget};
+    use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
     use crate::test_support::test_app;
@@ -424,33 +435,5 @@ mod tests {
 
         app.logic.set_started_loading_track(None);
         assert!(!bar_text(&mut app).contains("loading"));
-    }
-
-    /// The button rects are where the drawn line puts each glyph.
-    #[test]
-    fn transport_buttons_match_the_drawn_glyphs() {
-        for is_playing in [false, true] {
-            let area = Rect::new(0, 0, 80, 2);
-            let np = NowPlayingLayout::new(area, is_playing);
-            let mut buf = Buffer::empty(area);
-            let mut spans = Vec::new();
-            for (i, button) in TRANSPORT_BUTTONS.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::raw(TRANSPORT_GAP));
-                }
-                spans.push(Span::raw(button.glyph(is_playing)));
-            }
-            Paragraph::new(Line::from(spans))
-                .alignment(Alignment::Right)
-                .render(np.transport, &mut buf);
-            for (rect, button) in np.buttons {
-                assert_eq!(rect.width, 1);
-                assert_eq!(
-                    buf[(rect.x, rect.y)].symbol(),
-                    button.glyph(is_playing),
-                    "{button:?} while playing={is_playing}"
-                );
-            }
-        }
     }
 }

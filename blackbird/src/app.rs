@@ -4,12 +4,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blackbird_client_shared::{Direction, config::SidebarComponent, lyrics::LyricsState};
+use blackbird_client_shared::{
+    Direction, config::SidebarComponent, cover_art_cache::DiskCacheDir, lyrics::LyricsState,
+};
 use blackbird_core::{
     self as bc, PlaybackToLogicMessage,
     blackbird_state::{AlbumId, TrackId},
     util,
 };
+use smallvec::SmallVec;
 
 use crate::{
     config::Config,
@@ -17,7 +20,6 @@ use crate::{
     keys::KeyContext,
     log_buffer::LogBuffer,
     ui::{
-        ViewContext,
         album_art_overlay::AlbumArtOverlay,
         frame_layout::{FrameLayout, Target},
         library::LibraryState,
@@ -27,6 +29,7 @@ use crate::{
         search::SearchState,
         settings::SettingsState,
         sidebar::{self, Sidebar, SidebarView},
+        view::{View, ViewContext, ViewId, ViewRequest},
     },
 };
 
@@ -98,19 +101,8 @@ pub enum Drag {
     SettingsBorder,
     /// Moving the boundary between sidebar components `i` and `i + 1`.
     SidebarBoundary(usize),
-    /// Clicking, scrolling, or scrollbar-dragging a list in the main panel.
-    List(ListId),
-    /// A drag that started on a sidebar component, which follows it.
-    SidebarComponent(SidebarComponent),
-}
-
-/// The main panel's lists, which take mouse drags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListId {
-    Library,
-    Search,
-    Queue,
-    Logs,
+    /// A press on a view, which follows the drag until the release.
+    View(ViewId),
 }
 
 /// The channels the app receives the logic's deliveries on.
@@ -135,6 +127,9 @@ pub struct App {
     /// The file the config was loaded from, which it is saved to and
     /// reloaded from.
     config_path: PathBuf,
+    /// The server the logic was last given, which a changed config is
+    /// compared with to tell whether the library must be reloaded.
+    logic_server: blackbird_shared::config::Server,
     pub cover_art_cache: CoverArtCache,
     channels: Channels,
 
@@ -190,7 +185,7 @@ impl App {
         config_path: PathBuf,
         logic: bc::Logic,
         receivers: bc::LogicReceivers,
-        cover_art_cache_dir: Option<PathBuf>,
+        cover_art_cache_dir: Option<DiskCacheDir>,
         log_buffer: LogBuffer,
     ) -> Self {
         let bc::LogicReceivers {
@@ -209,6 +204,7 @@ impl App {
         };
         Self {
             palette: Palette::new(&config),
+            logic_server: config.shared.server.clone(),
             logic,
             config,
             config_path,
@@ -325,10 +321,7 @@ impl App {
         // response from a previous track is ignored.
         while let Ok(similar_data) = self.channels.similar_songs_loaded_rx.try_recv() {
             changed = true;
-            let similar_songs = &mut self.sidebar.similar_songs;
-            if similar_songs.track_id.as_ref() == Some(&similar_data.track_id) {
-                similar_songs.on_loaded(&similar_data);
-            }
+            self.sidebar.similar_songs.on_loaded(&similar_data);
         }
 
         while let Ok(()) = self.channels.library_populated_rx.try_recv() {
@@ -372,35 +365,26 @@ impl App {
             changed |= self.reload_config();
         }
 
-        // A viewport is only polled for its inertia in the same branch that
-        // ticks it, so a viewport left mid-inertia by a focus change can't
-        // hold the event loop at the fast frame rate.
+        // The focused panel's view flings, and the sidebar components fling
+        // whenever they are shown, not just when focused. A view is only
+        // polled for its inertia when it is ticked, so a view left
+        // mid-fling by a focus change can't hold the event loop at the fast
+        // frame rate.
         let mut inertia_active = false;
-        match self.focused_panel {
-            FocusedPanel::Library => {
-                changed |= self.library.tick_inertia();
-                inertia_active |= self.library.inertia_active();
-            }
-            FocusedPanel::Search => {
-                changed |= self.search.list.tick(self.search.results.len());
-                inertia_active |= self.search.list.inertia_active();
-            }
-            FocusedPanel::Logs => {
-                changed |= self.logs.list.tick(self.logs.log_buffer.len());
-                inertia_active |= self.logs.list.inertia_active();
-            }
-            FocusedPanel::Queue => {
-                let (queue, cx) = self.queue_view();
-                changed |= queue.tick(&cx);
-                inertia_active |= queue.inertia_active();
-            }
-            FocusedPanel::Sidebar | FocusedPanel::Settings => {}
+        let panel_view = self
+            .focused_view()
+            .filter(|id| id.panel() != FocusedPanel::Sidebar);
+        let components = self.shown_sidebar_components().iter().copied();
+        let ticked: SmallVec<[ViewId; 4]> = panel_view
+            .into_iter()
+            .chain(components.map(ViewId::Component))
+            .collect();
+        for id in ticked {
+            let (view_changed, animating) =
+                self.with_view(id, |view, cx| (view.tick(cx), view.inertia_active()));
+            changed |= view_changed;
+            inertia_active |= animating;
         }
-        // The sidebar components fling whenever they are shown, not just
-        // when focused.
-        let (sidebar_changed, sidebar_animating) = sidebar::tick(self);
-        changed |= sidebar_changed;
-        inertia_active |= sidebar_animating;
         if inertia_active {
             self.request_tick_animation(SMOOTH_FRAME_INTERVAL);
         }
@@ -415,18 +399,15 @@ impl App {
         }
     }
 
-    /// Selects the logic's scroll target in the library, once the library
-    /// has it. A target the fully loaded library doesn't have is dropped.
-    /// Returns whether the selection moved.
+    /// Selects the logic's scroll target in the library, which has loaded.
+    /// A target the library doesn't have is dropped. Returns whether the
+    /// selection moved.
     fn resolve_scroll_target(&mut self) -> bool {
         let Some(track_id) = self.logic.scroll_target() else {
             return false;
         };
-        let found = self.library.select_track(&track_id);
-        if found || self.logic.has_loaded_all_tracks() {
-            self.logic.clear_scroll_target(&track_id);
-        }
-        found
+        self.logic.clear_scroll_target(&track_id);
+        self.library.select_track(&track_id)
     }
 
     /// Resets the per-track views for a newly started track, shows it in
@@ -470,8 +451,20 @@ impl App {
         components.get(self.sidebar.focused).copied()
     }
 
+    /// What the views draw and act on, for tests that drive a view alone.
+    #[cfg(test)]
+    pub(crate) fn view_context(&self) -> ViewContext<'_> {
+        ViewContext {
+            logic: &self.logic,
+            palette: &self.palette,
+            lyrics: &self.lyrics,
+            mouse: self.panel_mouse_position(),
+            requests: Vec::new(),
+        }
+    }
+
     /// The sidebar's views and the queue panel's view, with the context
-    /// they act on.
+    /// they are drawn with.
     pub(crate) fn views(&mut self) -> (&mut Sidebar, &mut QueueView, ViewContext<'_>) {
         let mouse = self.panel_mouse_position();
         let cx = ViewContext {
@@ -479,11 +472,13 @@ impl App {
             palette: &self.palette,
             lyrics: &self.lyrics,
             mouse,
+            requests: Vec::new(),
         };
         (&mut self.sidebar, &mut self.queue, cx)
     }
 
-    /// The view of sidebar component `component`, with what it acts on.
+    /// The view of sidebar component `component`, with what it is drawn
+    /// with.
     pub(crate) fn sidebar_view(
         &mut self,
         component: SidebarComponent,
@@ -492,16 +487,62 @@ impl App {
         (sidebar.view_mut(component), cx)
     }
 
-    /// The queue panel's view, with what it acts on.
+    /// The queue panel's view, with what it is drawn with.
     pub(crate) fn queue_view(&mut self) -> (&mut QueueView, ViewContext<'_>) {
         let (_, queue, cx) = self.views();
         (queue, cx)
     }
 
+    /// Runs `f` on view `id` with what it acts on, then does what the view
+    /// asked of the app. This is the one way input reaches a view.
+    pub(crate) fn with_view<R>(
+        &mut self,
+        id: ViewId,
+        f: impl FnOnce(&mut dyn View, &mut ViewContext) -> R,
+    ) -> R {
+        let mouse = self.panel_mouse_position();
+        let mut cx = ViewContext {
+            logic: &self.logic,
+            palette: &self.palette,
+            lyrics: &self.lyrics,
+            mouse,
+            requests: Vec::new(),
+        };
+        let view: &mut dyn View = match id {
+            ViewId::Library => &mut self.library,
+            ViewId::Search => &mut self.search,
+            ViewId::Logs => &mut self.logs,
+            ViewId::Queue => &mut self.queue,
+            ViewId::Component(component) => self.sidebar.view_mut(component),
+        };
+        let result = f(view, &mut cx);
+        for request in cx.requests {
+            match request {
+                ViewRequest::Focus(panel) => self.set_focus(panel),
+                ViewRequest::OpenOverlay(overlay) => self.album_art_overlay = Some(overlay),
+            }
+        }
+        result
+    }
+
+    /// The view with keyboard focus: the focused panel's, or the focused
+    /// sidebar component's. The settings panel isn't a view.
+    pub(crate) fn focused_view(&self) -> Option<ViewId> {
+        match self.focused_panel {
+            FocusedPanel::Library => Some(ViewId::Library),
+            FocusedPanel::Search => Some(ViewId::Search),
+            FocusedPanel::Logs => Some(ViewId::Logs),
+            FocusedPanel::Queue => Some(ViewId::Queue),
+            FocusedPanel::Sidebar => self.focused_sidebar_component().map(ViewId::Component),
+            FocusedPanel::Settings => None,
+        }
+    }
+
     /// Reloads the config from disk, applying it if it changed. Returns
-    /// whether it changed. A malformed file (e.g. one that is mid-edit) is
-    /// reported once and left alone: the in-memory config stays in use, and
-    /// isn't saved over the user's edits.
+    /// whether it changed. The file isn't written back, so the user's
+    /// formatting and comments survive. A malformed file (e.g. one that is
+    /// mid-edit) is reported once and left alone: the in-memory config
+    /// stays in use, and isn't saved over the user's edits.
     fn reload_config(&mut self) -> bool {
         match blackbird_shared::config::load_from::<Config>(&self.config_path) {
             Ok(new_config) => {
@@ -510,8 +551,7 @@ impl App {
                     return false;
                 }
                 self.config = new_config;
-                self.save_config();
-                self.apply_config_changes(false);
+                self.apply_config_changes();
                 true
             }
             Err(e) => {
@@ -526,12 +566,14 @@ impl App {
     }
 
     /// Pushes config-derived state to where it is used, after the config
-    /// changed in memory. A changed server is saved and the library
-    /// reloaded from it.
-    pub fn apply_config_changes(&mut self, server_changed: bool) {
+    /// changed in memory, from the settings panel or the file. A server
+    /// that differs from the one the logic has reloads the library from it.
+    /// Returns whether it did.
+    pub fn apply_config_changes(&mut self) -> bool {
+        let server_changed = self.config.shared.server != self.logic_server;
         if server_changed {
-            self.save_config();
-            self.logic.reload_library(self.config.shared.server.clone());
+            self.logic_server = self.config.shared.server.clone();
+            self.logic.reload_library(self.logic_server.clone());
         }
         self.sidebar
             .clamp_focus(self.config.sidebar().components().len());
@@ -539,6 +581,7 @@ impl App {
         self.logic.set_apply_replaygain(playback.apply_replaygain);
         self.logic
             .set_replaygain_preamp_db(playback.replaygain_preamp_db);
+        server_changed
     }
 
     /// The panel with keyboard focus.
@@ -569,7 +612,7 @@ impl App {
         match self.focused_panel {
             // Settings are edited live in memory and saved when the panel
             // closes.
-            FocusedPanel::Settings => self.save_config(),
+            FocusedPanel::Settings => self.save(),
             FocusedPanel::Search => self.search.reset(),
             FocusedPanel::Library
             | FocusedPanel::Sidebar
@@ -607,10 +650,10 @@ impl App {
         let Some(track_id) = self.logic.get_playing_track_id() else {
             return;
         };
-        if self.lyrics.on_panel_opened(Some(&track_id)) {
+        if self.lyrics.on_panel_opened(&track_id) {
             self.logic.request_lyrics(&track_id);
         }
-        if self.sidebar.similar_songs.track_id.as_ref() != Some(&track_id) {
+        if self.sidebar.similar_songs.track_id() != Some(&track_id) {
             self.request_similar_songs(&track_id);
         }
     }
@@ -629,7 +672,7 @@ impl App {
         if !sidebar.enabled && self.focused_panel == FocusedPanel::Sidebar {
             self.set_focus(FocusedPanel::Library);
         }
-        self.save_config();
+        self.save();
     }
 
     /// The file the config is saved to and reloaded from.
@@ -637,8 +680,19 @@ impl App {
         &self.config_path
     }
 
-    /// Saves the config to the file it was loaded from.
-    pub fn save_config(&self) {
+    /// Saves the config to the file it was loaded from, with the live
+    /// playback state (the volume, the playing track and its position, the
+    /// playback mode, and the sort order) taken from the logic first, so
+    /// that every save, not just the one at exit, keeps it.
+    pub fn save(&mut self) {
+        self.config.general.volume = self.logic.get_volume();
+        let last_playback = &mut self.config.shared.last_playback;
+        if let Some(tap) = self.logic.get_playing_track_and_position() {
+            last_playback.track_id = Some(tap.track_id);
+            last_playback.track_position_secs = tap.position.as_secs_f64();
+        }
+        last_playback.playback_mode = self.logic.get_playback_mode();
+        last_playback.sort_order = self.logic.get_sort_order();
         self.config.save_to(&self.config_path);
     }
 
@@ -662,39 +716,17 @@ impl App {
         self.logic.set_sort_order(next);
     }
 
-    /// Stars `target`, or unstars it if it is starred.
-    pub fn toggle_star(&self, target: StarTarget) {
-        match target {
-            StarTarget::Track(track_id) => {
-                let starred = self
-                    .logic
-                    .library()
-                    .track(&track_id)
-                    .is_some_and(|t| t.starred);
-                self.logic.set_track_starred(&track_id, !starred);
-            }
-            StarTarget::Album(album_id) => {
-                let starred = self
-                    .logic
-                    .library()
-                    .album(&album_id)
-                    .is_some_and(|a| a.starred);
-                self.logic.set_album_starred(&album_id, !starred);
-            }
-        }
-    }
-
     /// Stars the playing track, or unstars it if it is starred.
     pub fn toggle_star_playing(&self) {
         if let Some(track_id) = self.logic.get_playing_track_id() {
-            self.toggle_star(StarTarget::Track(track_id));
+            toggle_star(&self.logic, StarTarget::Track(track_id));
         }
     }
 
     /// Stars the playing track's album, or unstars it if it is starred.
     pub fn toggle_star_playing_album(&self) {
         if let Some(details) = self.logic.get_track_display_details() {
-            self.toggle_star(StarTarget::Album(details.album_id));
+            toggle_star(&self.logic, StarTarget::Album(details.album_id));
         }
     }
 
@@ -712,18 +744,6 @@ impl App {
             return None;
         }
         self.mouse_position
-    }
-
-    pub fn save_state(&self) {
-        let mut config = self.config.clone();
-        config.general.volume = self.logic.get_volume();
-        if let Some(tap) = self.logic.get_playing_track_and_position() {
-            config.shared.last_playback.track_id = Some(tap.track_id);
-            config.shared.last_playback.track_position_secs = tap.position.as_secs_f64();
-        }
-        config.shared.last_playback.playback_mode = self.logic.get_playback_mode();
-        config.shared.last_playback.sort_order = self.logic.get_sort_order();
-        config.save_to(&self.config_path);
     }
 
     pub fn adjust_volume(&mut self, delta: f32) {
@@ -751,6 +771,20 @@ impl App {
     pub fn seek_relative(&mut self, seconds: i64) {
         self.logic
             .handle(bc::LogicRequestMessage::SeekBy { seconds });
+    }
+}
+
+/// Stars `target`, or unstars it if it is starred.
+pub(crate) fn toggle_star(logic: &bc::Logic, target: StarTarget) {
+    match target {
+        StarTarget::Track(track_id) => {
+            let starred = logic.library().track(&track_id).is_some_and(|t| t.starred);
+            logic.set_track_starred(&track_id, !starred);
+        }
+        StarTarget::Album(album_id) => {
+            let starred = logic.library().album(&album_id).is_some_and(|a| a.starred);
+            logic.set_album_starred(&album_id, !starred);
+        }
     }
 }
 
@@ -785,7 +819,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::{ERROR_LOG_TARGET, MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL};
-    use crate::{log_buffer::LogBufferLayer, test_support::test_app};
+    use crate::{config::Config, log_buffer::LogBufferLayer, test_support::test_app};
 
     /// Sets whether the library reports itself as fully loaded, which is what
     /// selects the animated loading screen over the track list.
@@ -919,6 +953,43 @@ mod tests {
                     "Failed to fetch cover art `c1`: gone".to_string()
                 ),
             ]
+        );
+    }
+
+    /// A server edited in the config file reloads the library from it, and
+    /// the file isn't written back, so the user's comments survive.
+    #[test]
+    fn an_edited_server_in_the_file_reloads_without_saving() {
+        let mut app = test_app();
+        let path = app.config_path().to_path_buf();
+        let mut edited = app.config.clone();
+        edited.shared.server.username = "someone else".into();
+        edited.save_to(&path);
+        let text = format!(
+            "# A comment the user wrote.\n{}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        std::fs::write(&path, &text).unwrap();
+
+        assert!(app.reload_config());
+        assert_eq!(app.config.shared.server.username, "someone else");
+        assert!(!app.logic.has_loaded_all_tracks());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Any save, not just the one at exit, writes the live volume and
+    /// playback mode rather than the ones the config was loaded with.
+    #[test]
+    fn a_save_writes_the_live_playback_state() {
+        let mut app = test_app();
+        app.logic.set_volume(0.25);
+        app.logic.set_playback_mode(bc::PlaybackMode::Shuffle);
+        app.toggle_sidebar();
+        let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
+        assert_eq!(saved.general.volume, 0.25);
+        assert_eq!(
+            saved.shared.last_playback.playback_mode,
+            bc::PlaybackMode::Shuffle
         );
     }
 }

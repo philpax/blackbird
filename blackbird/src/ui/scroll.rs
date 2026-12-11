@@ -1,7 +1,14 @@
 //! Shared mouse-driven scrolling: wheel, content drag (with inertia), and
 //! scrollbar drag, plus the press/drag/release bookkeeping that tells a click
-//! from a drag. Owners pair this with their own selection model and call
-//! into it from their draw and input handlers.
+//! from a drag, and the scrollbar itself. Owners pair this with their own
+//! selection model and call into it from their draw and input handlers.
+//!
+//! The selection follows the mouse the same way everywhere: when the
+//! viewport moves under the mouse (the wheel, a scrollbar press or drag, or
+//! a fling or drag coming to rest), the selection moves to the line at the
+//! middle of the viewport, and a content drag selects the line under the
+//! cursor. The scroller reports the line to follow from each of those
+//! events, and the owner selects what is on that line.
 //!
 //! Geometry is in *lines*. Owners with single-line items can treat lines and
 //! item indices interchangeably (see [`ListView`](super::list_view::ListView));
@@ -13,6 +20,9 @@ use ratatui::{
     layout::{Position, Rect},
     style::{Color, Style},
 };
+use unicode_width::UnicodeWidthStr;
+
+use super::palette::Palette;
 
 // Drag inertia scrolling parameters.
 const INERTIA_FRICTION: f64 = 0.973;
@@ -49,12 +59,25 @@ pub struct Scroller {
 /// What a mouse drag did, from [`Scroller::drag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragKind {
-    /// The drag moved the scrollbar thumb.
-    Scrollbar,
-    /// The drag panned the content.
-    Content,
+    /// The drag moved the scrollbar thumb; the selection follows the line
+    /// at the middle of the viewport.
+    Scrollbar { center: usize },
+    /// The drag panned the content; the selection follows the line under
+    /// the cursor.
+    Content { line: usize },
     /// Nothing: the drag didn't start on the content or the scrollbar.
     None,
+}
+
+impl DragKind {
+    /// The line the selection follows, if the drag moved anything.
+    pub fn follow(self) -> Option<usize> {
+        match self {
+            DragKind::Scrollbar { center } => Some(center),
+            DragKind::Content { line } => Some(line),
+            DragKind::None => None,
+        }
+    }
 }
 
 /// How a mouse press ended, from [`Scroller::release`].
@@ -64,8 +87,9 @@ pub enum Release {
     Click(usize),
     /// Nothing was pressed or dragged.
     Idle,
-    /// A drag ended without inertia (a slow release or a scrollbar drag).
-    Settled,
+    /// A drag ended without inertia (a slow release or a scrollbar drag);
+    /// the selection follows the line at the middle of the viewport.
+    Settled { center: usize },
     /// A drag ended fast enough to start inertia.
     InertiaStarted,
 }
@@ -90,9 +114,9 @@ pub enum InertiaTick {
     Moved,
     /// Velocity is still non-zero but didn't move pixels this tick.
     Tickless,
-    /// Velocity just dropped below the stop threshold and inertia ended.
-    /// Owners may snap their selection cursor in response.
-    Stopped,
+    /// Velocity just dropped below the stop threshold and inertia ended;
+    /// the selection follows the line at the middle of the viewport.
+    Stopped { center: usize },
 }
 
 impl Scroller {
@@ -116,6 +140,12 @@ impl Scroller {
         self.visible_height
     }
 
+    /// The line at the middle of the viewport, which the selection follows
+    /// when the viewport moves under the mouse.
+    pub fn center(&self) -> usize {
+        self.line + self.visible_height / 2
+    }
+
     /// Lays the viewport out `height` rows tall over `total_lines` of
     /// content, keeping `line` valid.
     pub fn layout(&mut self, height: usize, total_lines: usize) {
@@ -124,22 +154,22 @@ impl Scroller {
     }
 
     /// Handles a press at `(x, y)` on the scrollbar `column`: a press inside
-    /// it jumps the viewport there and starts a scrollbar drag. Returns
-    /// whether the press was on the scrollbar. `column` spans the rows of the
-    /// content, and is `None` while the owner shows no scrollbar.
+    /// it jumps the viewport there and starts a scrollbar drag. Returns the
+    /// line the selection follows if the press was on the scrollbar.
+    /// `column` spans the rows of the content, and is `None` while the owner
+    /// shows no scrollbar.
     pub fn press_scrollbar(
         &mut self,
         column: Option<Rect>,
         total_lines: usize,
         x: u16,
         y: u16,
-    ) -> bool {
-        let Some(column) = column.filter(|c| c.contains(Position::new(x, y))) else {
-            return false;
-        };
+    ) -> Option<usize> {
+        let column = column.filter(|c| c.contains(Position::new(x, y)))?;
         self.pending = None;
+        self.inertia_velocity = 0.0;
         self.apply_scrollbar_drag(y, total_lines, column.y, column.height);
-        true
+        Some(self.center())
     }
 
     /// Records a press at row `y` on item `index`, which [`Self::release`]
@@ -170,7 +200,9 @@ impl Scroller {
         {
             self.pending = None;
             self.apply_scrollbar_drag(y, total_lines, area.y, area.height);
-            return DragKind::Scrollbar;
+            return DragKind::Scrollbar {
+                center: self.center(),
+            };
         }
         // A scrollbar drag above or below the content holds its place rather
         // than turning into a content drag.
@@ -179,7 +211,9 @@ impl Scroller {
         }
         self.pending = None;
         self.apply_content_drag(y, total_lines);
-        DragKind::Content
+        DragKind::Content {
+            line: self.line + usize::from(y.saturating_sub(area.y)),
+        }
     }
 
     /// Handles the button's release, ending any drag.
@@ -187,7 +221,9 @@ impl Scroller {
         let pending = self.pending.take();
         match self.end_drag() {
             EndDragOutcome::Idle => pending.map_or(Release::Idle, Release::Click),
-            EndDragOutcome::Settled => Release::Settled,
+            EndDragOutcome::Settled => Release::Settled {
+                center: self.center(),
+            },
             EndDragOutcome::InertiaStarted => Release::InertiaStarted,
         }
     }
@@ -202,12 +238,14 @@ impl Scroller {
         self.line = self.line.min(self.max_line(total_lines));
     }
 
-    /// Apply a wheel scroll. Stops any inertia.
-    pub fn apply_wheel(&mut self, direction: i32, steps: usize, total_lines: usize) {
+    /// Scrolls by `steps` lines in `direction` (-1 is up), stopping any
+    /// inertia. Returns the line the selection follows.
+    pub fn apply_wheel(&mut self, direction: i32, steps: usize, total_lines: usize) -> usize {
         self.inertia_velocity = 0.0;
         let max = self.max_line(total_lines) as i32;
         let delta = direction * steps as i32;
         self.line = (self.line as i32 + delta).clamp(0, max) as usize;
+        self.center()
     }
 
     /// Apply a content drag at row `y`. Updates `line` based on the delta
@@ -277,14 +315,14 @@ impl Scroller {
         }
     }
 
-    /// Stop any active inertia animation. Returns true if inertia was running.
-    pub fn cancel_inertia(&mut self) -> bool {
-        if self.inertia_velocity != 0.0 {
-            self.inertia_velocity = 0.0;
-            true
-        } else {
-            false
+    /// Stops any fling, as the user takes over. Returns the line the
+    /// selection follows if a fling was running.
+    pub fn cancel_inertia(&mut self) -> Option<usize> {
+        if self.inertia_velocity == 0.0 {
+            return None;
         }
+        self.inertia_velocity = 0.0;
+        Some(self.center())
     }
 
     /// Whether inertia animation is actively running. Used to bump the redraw
@@ -312,36 +350,16 @@ impl Scroller {
         Some((start, end))
     }
 
-    /// Render a simple scrollbar in the rightmost column of `area`. The
-    /// library has its own renderer that overlays sort-order labels.
+    /// Draws the scrollbar for `total_lines` of content drawn in `area`, in
+    /// its rightmost columns (see [`render_scrollbar`]).
     pub fn render_scrollbar(
         &self,
         frame: &mut Frame,
         area: Rect,
         total_lines: usize,
-        track_color: Color,
-        thumb_color: Color,
+        look: &ScrollbarLook,
     ) {
-        let Some((start, end)) = self.thumb_range(total_lines) else {
-            return;
-        };
-
-        let buf = frame.buffer_mut();
-        let x = area.x + area.width.saturating_sub(1);
-        for row in 0..area.height {
-            let is_thumb = row >= start && row < end;
-            let (ch, color) = if is_thumb {
-                ('█', thumb_color)
-            } else {
-                ('│', track_color)
-            };
-            let pos = Position::new(x, area.y + row);
-            if area.contains(pos) {
-                let cell = &mut buf[pos];
-                cell.set_char(ch);
-                cell.set_style(Style::default().fg(color));
-            }
-        }
+        render_scrollbar(frame, area, self.thumb_range(total_lines), look);
     }
 
     /// Advance the inertia animation by one tick.
@@ -352,7 +370,9 @@ impl Scroller {
         if self.inertia_velocity.abs() < INERTIA_STOP_THRESHOLD {
             if self.inertia_velocity != 0.0 {
                 self.inertia_velocity = 0.0;
-                return InertiaTick::Stopped;
+                return InertiaTick::Stopped {
+                    center: self.center(),
+                };
             }
             return InertiaTick::Inactive;
         }
@@ -368,5 +388,145 @@ impl Scroller {
         } else {
             InertiaTick::Tickless
         }
+    }
+}
+
+/// The colours of a scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollbarColors {
+    pub track: Color,
+    pub thumb: Color,
+    /// The labels beside the scrollbar.
+    pub label: Color,
+    /// The marker, and the label on the marker's row.
+    pub marker: Color,
+    /// The background, which a label on the thumb is drawn in.
+    pub background: Color,
+}
+
+impl ScrollbarColors {
+    pub fn new(palette: &Palette) -> Self {
+        let colors = &palette.colors;
+        Self {
+            track: colors.general.dim,
+            thumb: colors.general.text,
+            label: colors.general.text,
+            marker: colors.library.track_name_playing,
+            background: colors.general.background,
+        }
+    }
+}
+
+/// How a scrollbar is drawn: its colours, the labels beside it (the
+/// library's scroll indicator), and a marked row (the library's playing
+/// track).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollbarLook<'a> {
+    pub colors: ScrollbarColors,
+    /// Labels, each with the row it is on, drawn right-aligned in place of
+    /// the scrollbar on their rows.
+    pub labels: &'a [(String, usize)],
+    /// The marked row, while there is a scrollbar.
+    pub marker: Option<u16>,
+}
+
+impl<'a> ScrollbarLook<'a> {
+    /// A plain scrollbar, without labels or a marker.
+    pub fn new(palette: &Palette) -> Self {
+        Self {
+            colors: ScrollbarColors::new(palette),
+            labels: &[],
+            marker: None,
+        }
+    }
+}
+
+/// The glyph of the marked row on a scrollbar.
+const MARKER: char = '\u{25C6}';
+
+/// Draws a scrollbar with its thumb on rows `thumb` (relative to `area`)
+/// in the rightmost column of `area`, or nothing but the labels while there
+/// is no thumb (the content fits). A label is drawn right-aligned in place
+/// of the scrollbar on its row: inverted on the thumb, and in the marker
+/// colour on the marked row.
+pub(crate) fn render_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    thumb: Option<(u16, u16)>,
+    look: &ScrollbarLook,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let colors = look.colors;
+    let mut labels: Vec<Option<&str>> = vec![None; usize::from(area.height)];
+    for (label, row) in look.labels {
+        if let Some(slot) = labels.get_mut(*row) {
+            *slot = Some(label);
+        }
+    }
+    let buf = frame.buffer_mut();
+    for (row, label) in (0..area.height).zip(labels) {
+        let is_thumb = thumb.is_some_and(|(start, end)| row >= start && row < end);
+        let is_marker = thumb.is_some() && look.marker == Some(row);
+        let y = area.y + row;
+        if let Some(label) = label {
+            let fg = if is_marker {
+                colors.marker
+            } else {
+                colors.label
+            };
+            let style = if is_thumb {
+                Style::default().fg(colors.background).bg(fg)
+            } else {
+                Style::default().fg(fg)
+            };
+            let x = area
+                .right()
+                .saturating_sub(label.width() as u16)
+                .max(area.x);
+            buf.set_stringn(x, y, label, usize::from(area.width), style);
+        } else if thumb.is_some() {
+            let (ch, color) = match (is_marker, is_thumb) {
+                (true, _) => (MARKER, colors.marker),
+                (false, true) => ('\u{2588}', colors.thumb),
+                (false, false) => ('\u{2502}', colors.track),
+            };
+            let cell = &mut buf[(area.right() - 1, y)];
+            cell.set_char(ch);
+            cell.set_style(Style::default().fg(color));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+
+    /// The marked row (the library's playing track) is drawn over the
+    /// scrollbar in the marker colour, and a label on the thumb is drawn
+    /// inverted.
+    #[test]
+    fn the_scrollbar_draws_its_marker_and_labels() {
+        let colors = ScrollbarColors::new(&Palette::default());
+        let labels = [("A".to_string(), 1)];
+        let look = ScrollbarLook {
+            colors,
+            labels: &labels,
+            marker: Some(7),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(10, 10)).unwrap();
+        terminal
+            .draw(|frame| render_scrollbar(frame, frame.area(), Some((0, 2)), &look))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(9, 7)].symbol(), MARKER.to_string());
+        assert_eq!(buffer[(9, 7)].fg, colors.marker);
+        assert_eq!(buffer[(9, 6)].symbol(), "\u{2502}");
+        assert_eq!(buffer[(9, 0)].symbol(), "\u{2588}");
+        assert_eq!(buffer[(9, 1)].symbol(), "A");
+        assert_eq!(buffer[(9, 1)].bg, colors.label);
     }
 }

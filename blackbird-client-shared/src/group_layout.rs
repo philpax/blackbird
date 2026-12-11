@@ -64,8 +64,19 @@ impl GroupLayout {
         self.starts[index.min(self.len())]
     }
 
+    /// Where item `index` starts, as a fraction of the total lines (0 at the
+    /// top, approaching 1 at the bottom), for placing a marker for it on a
+    /// scrollbar. `None` past the last item, or when there are no lines.
+    pub fn fraction_of(&self, index: usize) -> Option<f32> {
+        if index >= self.len() || self.total_lines() == 0 {
+            return None;
+        }
+        Some(self.start_of(index) as f32 / self.total_lines() as f32)
+    }
+
     /// The number of lines item `index` takes, or 0 past the end.
-    pub fn lines_of(&self, index: usize) -> usize {
+    #[cfg(test)]
+    fn lines_of(&self, index: usize) -> usize {
         self.start_of(index + 1) - self.start_of(index)
     }
 
@@ -124,6 +135,16 @@ mod tests {
         assert_eq!(layout.item_at(5), Some((3, 2)));
         assert_eq!(layout.item_at(6), None);
         assert_eq!(GroupLayout::default().item_at(0), None);
+    }
+
+    #[test]
+    fn fractions_are_where_items_start() {
+        let layout = GroupLayout::new([2, 1, 1]);
+        assert_eq!(layout.fraction_of(0), Some(0.0));
+        assert_eq!(layout.fraction_of(1), Some(0.5));
+        assert_eq!(layout.fraction_of(2), Some(0.75));
+        assert_eq!(layout.fraction_of(3), None);
+        assert_eq!(GroupLayout::new([0]).fraction_of(0), None);
     }
 
     #[test]

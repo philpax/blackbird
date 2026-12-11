@@ -103,6 +103,7 @@ mod tests {
     use crate::{
         app::{App, FocusedPanel},
         test_support::test_app,
+        ui::text_input::TextInput,
     };
 
     /// The frames of [`sample_frames`], as drawn before the palette existed.
@@ -192,7 +193,7 @@ mod tests {
         draw(app);
 
         app.set_focus(FocusedPanel::Search);
-        app.search.query = "Track".into();
+        app.search.query = TextInput::new("Track".into());
         app.search.update(&app.logic);
         draw(app);
         buffers

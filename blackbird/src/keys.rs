@@ -25,7 +25,7 @@ pub enum HelpEntry {
 pub enum SettingsEditMode {
     /// Not editing any row; the panel-level bindings apply.
     Navigating,
-    /// Editing a text or numeric field (String/Usize/F32/U64).
+    /// Typing into a text or number field.
     TextEdit,
     /// Adjusting the HSV components of a color field.
     HsvEdit,
@@ -100,46 +100,48 @@ pub enum KeyContext {
 
 // ── Key code constants ───────────────────────────────────────────
 
-pub const KEY_QUIT: KeyCode = KeyCode::Char('q');
-pub const KEY_PLAY_PAUSE: KeyCode = KeyCode::Char(' ');
-pub const KEY_STOP: KeyCode = KeyCode::Char('s');
-pub const KEY_NEXT: KeyCode = KeyCode::Char('n');
-pub const KEY_PREVIOUS: KeyCode = KeyCode::Char('p');
-pub const KEY_NEXT_GROUP: KeyCode = KeyCode::Char('N');
-pub const KEY_PREVIOUS_GROUP: KeyCode = KeyCode::Char('P');
-pub const KEY_CYCLE_MODE_FWD: KeyCode = KeyCode::Char('m');
-pub const KEY_CYCLE_MODE_BWD: KeyCode = KeyCode::Char('M');
-pub const KEY_TOGGLE_SORT_FWD: KeyCode = KeyCode::Char('o');
-pub const KEY_TOGGLE_SORT_BWD: KeyCode = KeyCode::Char('O');
-pub const KEY_SEARCH: KeyCode = KeyCode::Char('/');
-pub const KEY_LYRICS: KeyCode = KeyCode::Char('l');
-pub const KEY_TOGGLE_SIDEBAR: KeyCode = KeyCode::Char('t');
-pub const KEY_LOGS: KeyCode = KeyCode::Char('L');
-pub const KEY_QUEUE: KeyCode = KeyCode::Char('u');
-pub const KEY_VOLUME: KeyCode = KeyCode::Char('v');
-pub const KEY_GOTO_PLAYING: KeyCode = KeyCode::Char('g');
-pub const KEY_SEEK_BACK: KeyCode = KeyCode::Char('<');
-pub const KEY_SEEK_BACK_ALT: KeyCode = KeyCode::Char(',');
-pub const KEY_SEEK_FWD: KeyCode = KeyCode::Char('>');
-pub const KEY_SEEK_FWD_ALT: KeyCode = KeyCode::Char('.');
-pub const KEY_STAR: KeyCode = KeyCode::Char('*');
-pub const KEY_SELECT: KeyCode = KeyCode::Enter;
-pub const KEY_BACK: KeyCode = KeyCode::Esc;
-pub const KEY_UP: KeyCode = KeyCode::Up;
-pub const KEY_DOWN: KeyCode = KeyCode::Down;
-pub const KEY_LEFT: KeyCode = KeyCode::Left;
-pub const KEY_RIGHT: KeyCode = KeyCode::Right;
-pub const KEY_PAGE_UP: KeyCode = KeyCode::PageUp;
-pub const KEY_PAGE_DOWN: KeyCode = KeyCode::PageDown;
-pub const KEY_GOTO_TOP: KeyCode = KeyCode::Home;
-pub const KEY_GOTO_BOTTOM: KeyCode = KeyCode::End;
-pub const KEY_DELETE_CHAR: KeyCode = KeyCode::Backspace;
-pub const KEY_SETTINGS: KeyCode = KeyCode::Char('i');
-pub const KEY_RESET_FIELD: KeyCode = KeyCode::Char('d');
-pub const KEY_RESET_SECTION: KeyCode = KeyCode::Char('D');
-pub const KEY_ADD_COMPONENT: KeyCode = KeyCode::Char('a');
-pub const KEY_CONFIRM_YES: KeyCode = KeyCode::Char('y');
-pub const KEY_CONFIRM_NO: KeyCode = KeyCode::Char('n');
+const KEY_QUIT: KeyCode = KeyCode::Char('q');
+const KEY_PLAY_PAUSE: KeyCode = KeyCode::Char(' ');
+const KEY_STOP: KeyCode = KeyCode::Char('s');
+const KEY_NEXT: KeyCode = KeyCode::Char('n');
+const KEY_PREVIOUS: KeyCode = KeyCode::Char('p');
+const KEY_NEXT_GROUP: KeyCode = KeyCode::Char('N');
+const KEY_PREVIOUS_GROUP: KeyCode = KeyCode::Char('P');
+const KEY_CYCLE_MODE_FWD: KeyCode = KeyCode::Char('m');
+const KEY_CYCLE_MODE_BWD: KeyCode = KeyCode::Char('M');
+const KEY_TOGGLE_SORT_FWD: KeyCode = KeyCode::Char('o');
+const KEY_TOGGLE_SORT_BWD: KeyCode = KeyCode::Char('O');
+const KEY_SEARCH: KeyCode = KeyCode::Char('/');
+const KEY_LYRICS: KeyCode = KeyCode::Char('l');
+const KEY_TOGGLE_SIDEBAR: KeyCode = KeyCode::Char('t');
+const KEY_LOGS: KeyCode = KeyCode::Char('L');
+const KEY_QUEUE: KeyCode = KeyCode::Char('u');
+const KEY_VOLUME: KeyCode = KeyCode::Char('v');
+const KEY_GOTO_PLAYING: KeyCode = KeyCode::Char('g');
+const KEY_SEEK_BACK: KeyCode = KeyCode::Char('<');
+const KEY_SEEK_BACK_ALT: KeyCode = KeyCode::Char(',');
+const KEY_SEEK_FWD: KeyCode = KeyCode::Char('>');
+const KEY_SEEK_FWD_ALT: KeyCode = KeyCode::Char('.');
+const KEY_STAR: KeyCode = KeyCode::Char('*');
+const KEY_SELECT: KeyCode = KeyCode::Enter;
+const KEY_BACK: KeyCode = KeyCode::Esc;
+const KEY_UP: KeyCode = KeyCode::Up;
+const KEY_DOWN: KeyCode = KeyCode::Down;
+const KEY_LEFT: KeyCode = KeyCode::Left;
+const KEY_RIGHT: KeyCode = KeyCode::Right;
+const KEY_PAGE_UP: KeyCode = KeyCode::PageUp;
+const KEY_PAGE_DOWN: KeyCode = KeyCode::PageDown;
+const KEY_GOTO_TOP: KeyCode = KeyCode::Home;
+const KEY_GOTO_BOTTOM: KeyCode = KeyCode::End;
+const KEY_DELETE_CHAR: KeyCode = KeyCode::Backspace;
+const KEY_SETTINGS: KeyCode = KeyCode::Char('i');
+const KEY_RESET_FIELD: KeyCode = KeyCode::Char('d');
+const KEY_RESET_SECTION: KeyCode = KeyCode::Char('D');
+const KEY_ADD_COMPONENT: KeyCode = KeyCode::Char('a');
+const KEY_CONFIRM_YES: KeyCode = KeyCode::Char('y');
+/// Shown as the way to cancel the quit dialog; any key but a confirmation
+/// cancels it.
+const KEY_CONFIRM_NO: KeyCode = KeyCode::Char('n');
 
 impl Action {
     /// Label shown in the help bar. Returns `None` for actions that
@@ -206,6 +208,20 @@ impl Action {
         };
         Some((key_str, desc))
     }
+}
+
+/// The key that opens the settings, for messages that point to them.
+pub(crate) fn settings_key() -> SmolStr {
+    key_label(KEY_SETTINGS)
+}
+
+/// The quit dialog's prompt.
+pub(crate) fn quit_prompt() -> String {
+    format!(
+        "Quit? {}/{}",
+        key_label(KEY_CONFIRM_YES),
+        key_label(KEY_CONFIRM_NO)
+    )
 }
 
 fn key_label(key: KeyCode) -> SmolStr {
@@ -364,7 +380,7 @@ pub fn action_for(context: KeyContext, key: &KeyEvent) -> Option<Action> {
         ),
         KeyContext::Logs => lookup(code, &[LOGS_KEYS, LIST_KEYS, JUMP_KEYS]),
         KeyContext::Search => search_action(key),
-        KeyContext::Settings(mode) => settings_action(code, mode),
+        KeyContext::Settings(mode) => settings_action(key, mode),
         KeyContext::Volume => lookup(code, &[VOLUME_KEYS]),
         KeyContext::PlaybackModeDropdown => lookup(code, &[DROPDOWN_KEYS]),
         KeyContext::AlbumArtOverlay => lookup(code, &[OVERLAY_KEYS]),
@@ -378,7 +394,8 @@ pub fn action_for(context: KeyContext, key: &KeyEvent) -> Option<Action> {
 
 /// The settings key map, which depends on what is being edited: while a
 /// field takes text, letters are text rather than commands.
-fn settings_action(code: KeyCode, mode: SettingsEditMode) -> Option<Action> {
+fn settings_action(key: &KeyEvent, mode: SettingsEditMode) -> Option<Action> {
+    let code = key.code;
     match code {
         KEY_BACK => Some(Action::Back),
         KEY_SELECT => Some(Action::Select),
@@ -399,9 +416,8 @@ fn settings_action(code: KeyCode, mode: SettingsEditMode) -> Option<Action> {
             SettingsEditMode::ComponentList { .. } if code == KEY_ADD_COMPONENT => {
                 Action::AddComponent
             }
-            SettingsEditMode::TextEdit
-            | SettingsEditMode::HsvEdit
-            | SettingsEditMode::ComponentList { .. } => Action::Char(c),
+            SettingsEditMode::TextEdit => return text_input_action(key),
+            SettingsEditMode::HsvEdit | SettingsEditMode::ComponentList { .. } => Action::Char(c),
         }),
         _ => None,
     }
@@ -415,15 +431,25 @@ fn search_action(key: &KeyEvent) -> Option<Action> {
         KEY_SELECT => Some(Action::Select),
         KEY_UP => Some(Action::MoveUp),
         KEY_DOWN => Some(Action::MoveDown),
+        // Terminals that don't disambiguate shift+enter send a raw `\n`
+        // (0x0A), which crossterm parses as Ctrl+J in raw mode. Treat it as
+        // GotoSelected so shift+enter works there too.
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(Action::GotoSelected)
+        }
+        _ => text_input_action(key),
+    }
+}
+
+/// The keys that edit a text field (see
+/// [`TextInput`](crate::ui::text_input::TextInput)): characters, Backspace,
+/// and Ctrl+U, which clears the line.
+fn text_input_action(key: &KeyEvent) -> Option<Action> {
+    match key.code {
         KEY_DELETE_CHAR => Some(Action::DeleteChar),
-        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => match c {
-            // Terminals that don't disambiguate shift+enter send a raw `\n`
-            // (0x0A), which crossterm parses as Ctrl+J in raw mode. Treat it
-            // as GotoSelected so shift+enter works there too.
-            'j' => Some(Action::GotoSelected),
-            'u' => Some(Action::ClearLine),
-            _ => Some(Action::Char(c)),
-        },
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(Action::ClearLine)
+        }
         KeyCode::Char(c) => Some(Action::Char(c)),
         _ => None,
     }

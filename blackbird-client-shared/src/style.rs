@@ -33,51 +33,46 @@ pub fn string_to_hsv(s: &str) -> Hsv {
 
 /// Converts an HSV colour to a gamma-corrected `Rgb`, fusing together HSV
 /// conversion and gamma correction.
-pub fn hsv_to_rgb(hsv: Hsv) -> Rgb {
-    /// All ranges in 0-1, rgb is linear.
-    fn from_hsv([h, s, v]: Hsv) -> Rgb {
-        #![allow(clippy::many_single_char_names)]
-        let h = (h.fract() + 1.0).fract(); // wrap
-        let s = s.clamp(0.0, 1.0);
+pub fn hsv_to_rgb([h, s, v]: Hsv) -> Rgb {
+    let h = (h.fract() + 1.0).fract(); // Wrap into 0-1.
+    let s = s.clamp(0.0, 1.0);
 
-        let f = h * 6.0 - (h * 6.0).floor();
-        let p = v * (1.0 - s);
-        let q = v * (1.0 - f * s);
-        let t = v * (1.0 - (1.0 - f) * s);
+    let f = h * 6.0 - (h * 6.0).floor();
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
 
-        let [r, g, b] = match (h * 6.0).floor() as i32 % 6 {
-            0 => [v, t, p],
-            1 => [q, v, p],
-            2 => [p, v, t],
-            3 => [p, q, v],
-            4 => [t, p, v],
-            5 => [v, p, q],
-            _ => unreachable!(),
-        };
+    let [r, g, b] = match (h * 6.0).floor() as i32 % 6 {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        5 => [v, p, q],
+        _ => unreachable!(),
+    };
 
-        fn gamma_u8_from_linear_f32(l: f32) -> u8 {
-            if l <= 0.0 {
-                0
-            } else if l <= 0.0031308 {
-                fast_round(3294.6 * l)
-            } else if l <= 1.0 {
-                fast_round(269.025 * l.powf(1.0 / 2.4) - 14.025)
-            } else {
-                255
-            }
+    fn gamma_u8_from_linear_f32(l: f32) -> u8 {
+        if l <= 0.0 {
+            0
+        } else if l <= 0.0031308 {
+            fast_round(3294.6 * l)
+        } else if l <= 1.0 {
+            fast_round(269.025 * l.powf(1.0 / 2.4) - 14.025)
+        } else {
+            255
         }
-
-        fn fast_round(r: f32) -> u8 {
-            (r + 0.5) as _ // rust does a saturating cast since 1.45
-        }
-
-        Rgb::new(
-            gamma_u8_from_linear_f32(r),
-            gamma_u8_from_linear_f32(g),
-            gamma_u8_from_linear_f32(b),
-        )
     }
-    from_hsv(hsv)
+
+    fn fast_round(r: f32) -> u8 {
+        (r + 0.5) as _ // Rust casts saturate since 1.45.
+    }
+
+    Rgb::new(
+        gamma_u8_from_linear_f32(r),
+        gamma_u8_from_linear_f32(g),
+        gamma_u8_from_linear_f32(b),
+    )
 }
 
 /// Metadata for one HSV style field within a group.
@@ -125,9 +120,9 @@ pub struct GroupInfo {
     pub fields: &'static [FieldInfo],
 }
 
-/// Declares the entire style tree: the group structs, their per-field `Rgb`
-/// accessors, the [`Style`] aggregate, and the [`GROUPS`] metadata used to
-/// drive settings UI.
+/// Declares the entire style tree: the group structs, the [`Style`]
+/// aggregate, its [`palette`] of converted colours, and the [`GROUPS`]
+/// metadata used to drive settings UI.
 macro_rules! style {
     (
         $(
@@ -155,15 +150,6 @@ macro_rules! style {
                 fn default() -> Self {
                     Self { $($field: [$($default),+],)* }
                 }
-            }
-
-            impl $Group {
-                $(
-                    #[doc = concat!("The gamma-corrected `Rgb` for `", stringify!($field), "`.")]
-                    pub fn $field(&self) -> Rgb {
-                        hsv_to_rgb(self.$field)
-                    }
-                )*
             }
         )*
 
@@ -278,9 +264,6 @@ style! {
         track_name_hovered = "Track name (hovered)", [0.6, 0.6, 1.0];
         /// Track name colour when playing.
         track_name_playing = "Track name (playing)", [0.55, 0.70, 1.0];
-        /// Track duration colour. Unused: track durations are drawn in
-        /// `track_length`, and dim text in `general.dim`.
-        track_duration = "Track duration", [0.0, 0.0, 0.5];
         /// Library frame border colour.
         border = "Border", [0.12, 0.85, 0.75];
     }
@@ -306,15 +289,10 @@ style! {
     now_playing: NowPlaying = "Now playing" {
         /// Now-playing text colour: the transport buttons.
         text = "Text", [0.0, 0.0, 1.0];
-        /// Track name colour. Unused: the bar always shows the playing
-        /// track, in `track_name_playing`.
-        track_name = "Track name", [0.0, 0.0, 1.0];
         /// The playing track's title.
         track_name_playing = "Track name (playing)", [0.55, 0.70, 1.0];
         /// The position and duration beside the scrub bar.
         duration = "Duration", [0.0, 0.0, 1.0];
-        /// Now-playing frame border colour. Unused: the bar has no frame.
-        border = "Border", [0.75, 0.80, 0.70];
     }
 
     /// Other panel (search/queue/logs/settings) colours.

@@ -47,10 +47,12 @@ struct DerivedEntry<V> {
     value: Option<(Arc<V>, Resolution)>,
     /// The source resolution of the in-flight compute, if any.
     computing: Option<Resolution>,
-    /// The source resolution of the most recent failed compute. A compute
-    /// from this exact resolution is not retried; a different resolution
-    /// becoming the best available source clears the way for a retry.
-    failed: Option<Resolution>,
+    /// The source resolutions whose computes have failed. A compute from a
+    /// failed resolution is not retried; a different resolution becoming the
+    /// best available source clears the way for a retry. Tracked per
+    /// resolution, so that a failed low-resolution seed and a failed
+    /// higher-resolution compute can't take turns clearing each other.
+    failed: FailedResolutions,
 }
 
 impl<V> Default for DerivedEntry<V> {
@@ -58,8 +60,23 @@ impl<V> Default for DerivedEntry<V> {
         Self {
             value: None,
             computing: None,
-            failed: None,
+            failed: FailedResolutions::default(),
         }
+    }
+}
+
+/// A set of source resolutions whose computes have failed, indexed by
+/// [`Resolution`] discriminant.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FailedResolutions([bool; 3]);
+
+impl FailedResolutions {
+    fn insert(&mut self, resolution: Resolution) {
+        self.0[resolution as usize] = true;
+    }
+
+    fn contains(&self, resolution: Resolution) -> bool {
+        self.0[resolution as usize]
     }
 }
 
@@ -105,7 +122,7 @@ where
         let cached_resolution = entry.value.as_ref().map(|(_, resolution)| *resolution);
         let wants_compute = source.as_ref().is_some_and(|(source_resolution, _)| {
             let better = cached_resolution.is_none_or(|cached| *source_resolution > cached);
-            better && entry.failed != Some(*source_resolution)
+            better && !entry.failed.contains(*source_resolution)
         });
 
         if wants_compute
@@ -131,23 +148,37 @@ where
     }
 
     /// Returns `true` if a value has been computed for `key`.
+    #[cfg(test)]
     pub(super) fn has_value(&self, key: &K) -> bool {
         self.entries
             .get(key)
             .is_some_and(|entry| entry.value.is_some())
     }
 
-    /// Inserts an externally computed value, unless a value from a higher
-    /// source resolution is already cached. Used to seed the cache with a
-    /// synchronously computed low-resolution artifact.
-    pub(super) fn insert(&mut self, key: K, source_resolution: Resolution, value: Arc<V>) {
-        let entry = self.entries.entry(key).or_default();
-        let dominated = entry
-            .value
-            .as_ref()
-            .is_some_and(|(_, cached)| *cached > source_resolution);
-        if !dominated {
-            entry.value = Some((value, source_resolution));
+    /// Seeds `key` with a value computed synchronously on the calling thread
+    /// from a `source_resolution` image, used for artifacts cheap enough to
+    /// show on the first frame. Does nothing once a value is cached or a
+    /// compute from that resolution has failed; a failure is recorded like a
+    /// background one, so it is neither cached as a value nor retried.
+    pub(super) fn seed(
+        &mut self,
+        key: &K,
+        source_resolution: Resolution,
+        compute: impl FnOnce() -> Result<V, String>,
+    ) {
+        let entry = self.entries.entry(key.clone()).or_default();
+        if entry.value.is_some() || entry.failed.contains(source_resolution) {
+            return;
+        }
+        match compute() {
+            Ok(value) => entry.value = Some((Arc::new(value), source_resolution)),
+            Err(e) => {
+                tracing::warn!(
+                    "{} compute failed for {key:?} from {source_resolution:?}: {e}",
+                    self.name
+                );
+                entry.failed.insert(source_resolution);
+            }
         }
     }
 
@@ -187,7 +218,7 @@ where
                         "{} compute failed for {key:?} from {source_resolution:?}: {e}",
                         self.name
                     );
-                    entry.failed = Some(source_resolution);
+                    entry.failed.insert(source_resolution);
                 }
             }
         }
@@ -280,7 +311,7 @@ mod tests {
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let key = test_key("upgrade");
 
-        cache.insert(key.clone(), Resolution::Low, Arc::new(1));
+        cache.seed(&key, Resolution::Low, || Ok(1));
 
         let lookup = cache.get_or_compute(
             &pool,
@@ -316,7 +347,7 @@ mod tests {
             DerivedEntry {
                 value: Some((Arc::new(5), Resolution::Full)),
                 computing: Some(Resolution::Library),
-                failed: None,
+                failed: FailedResolutions::default(),
             },
         );
         let _ = cache.tx.send(ComputeResult {
@@ -348,7 +379,7 @@ mod tests {
             DerivedEntry {
                 value: None,
                 computing: Some(Resolution::Low),
-                failed: None,
+                failed: FailedResolutions::default(),
             },
         );
         let _ = cache.tx.send(ComputeResult {
@@ -358,12 +389,9 @@ mod tests {
         });
 
         assert!(!cache.drain());
-        assert_eq!(
-            cache.entries.get(&key).unwrap().failed,
-            Some(Resolution::Low)
-        );
+        assert!(cache.entries[&key].failed.contains(Resolution::Low));
 
-        // The same source must not be retried…
+        // The same source must not be retried.
         let lookup = cache.get_or_compute(
             &pool,
             &key,
@@ -373,7 +401,7 @@ mod tests {
         assert!(!lookup.stale);
         assert_eq!(cache.entries.get(&key).unwrap().computing, None);
 
-        // …but a better source clears the way for a retry.
+        // A better source clears the way for a retry.
         let lookup = cache.get_or_compute(
             &pool,
             &key,
@@ -408,8 +436,8 @@ mod tests {
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let keep = test_key("keep");
         let evict = test_key("evict");
-        cache.insert(keep.clone(), Resolution::Low, Arc::new(1));
-        cache.insert(evict.clone(), Resolution::Low, Arc::new(2));
+        cache.seed(&keep, Resolution::Low, || Ok(1));
+        cache.seed(&evict, Resolution::Low, || Ok(2));
 
         let (evict_id, _, _) = evict.clone();
         cache.evict_matching(|(id, _, _)| *id == evict_id);
@@ -418,14 +446,40 @@ mod tests {
         assert!(!cache.entries.contains_key(&evict));
     }
 
-    /// `insert` seeds a value but never overwrites a higher-resolution one.
+    /// A failed seed records the failure instead of a value, and is not
+    /// retried from the same source, neither synchronously nor in the
+    /// background.
     #[test]
-    fn test_derived_cache_insert_respects_dominance() {
+    fn test_derived_cache_failed_seed_recorded() {
+        let pool = ThreadPool::new(1);
+        let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
+        let key = test_key("seed-failure");
+
+        cache.seed(&key, Resolution::Low, || Err("decode error".to_string()));
+        assert!(!cache.has_value(&key));
+        assert!(cache.entries[&key].failed.contains(Resolution::Low));
+
+        cache.seed(&key, Resolution::Low, || {
+            panic!("the seed must not be retried")
+        });
+        let lookup = cache.get_or_compute(
+            &pool,
+            &key,
+            Some((Resolution::Low, test_bytes())),
+            |_bytes| Ok(1),
+        );
+        assert!(lookup.value.is_none());
+        assert!(!lookup.stale);
+    }
+
+    /// A seed never overwrites a cached value.
+    #[test]
+    fn test_derived_cache_seed_keeps_existing_value() {
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let key = test_key("insert");
 
-        cache.insert(key.clone(), Resolution::Library, Arc::new(1));
-        cache.insert(key.clone(), Resolution::Low, Arc::new(2));
+        cache.seed(&key, Resolution::Library, || Ok(1));
+        cache.seed(&key, Resolution::Low, || Ok(2));
 
         let entry = cache.entries.get(&key).unwrap();
         assert_eq!(

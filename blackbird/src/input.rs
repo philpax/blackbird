@@ -16,17 +16,14 @@
 use blackbird_client_shared::{Direction, SEEK_STEP_SECS, VOLUME_STEP};
 use blackbird_core::{self as bc, PlaybackMode};
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use crate::{
-    app::{App, Drag, FocusedPanel, ListId},
+    app::{App, Drag, FocusedPanel},
     keys::{Action, KeyContext, action_for},
     ui::{
-        album_art_overlay::AlbumArtOverlay,
-        frame_layout::{MainContent, Target},
-        layout, library, logs,
-        now_playing::TransportButton,
-        queue, search, settings,
-        sidebar::{self, SidebarView},
+        album_art_overlay::AlbumArtOverlay, frame_layout::Target, layout,
+        now_playing::TransportButton, settings, view::ViewId,
     },
 };
 
@@ -81,13 +78,10 @@ pub(crate) fn handle_key(app: &mut App, key: &KeyEvent) {
 /// Performs `action` in the focused panel, falling back to the global
 /// bindings for actions the panel doesn't handle.
 pub(crate) fn dispatch(app: &mut App, action: Action) {
-    let handled = match app.focus() {
-        FocusedPanel::Library => library::handle_action(app, action),
-        FocusedPanel::Search => search::handle_action(app, action),
-        FocusedPanel::Sidebar => sidebar::handle_action(app, action),
-        FocusedPanel::Logs => logs::handle_action(app, action),
-        FocusedPanel::Queue => queue::handle_action(app, action),
-        FocusedPanel::Settings => settings::handle_action(app, action),
+    let handled = match app.focused_view() {
+        Some(id) => app.with_view(id, |view, cx| view.handle_action(cx, action)),
+        None if app.focus() == FocusedPanel::Settings => settings::handle_action(app, action),
+        None => Handled::No,
     };
     if handled == Handled::No {
         global_action(app, action);
@@ -209,12 +203,16 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
                 app.set_focus(FocusedPanel::Library);
             }
         }
-        Target::Transport(button) => app.logic.handle(match button {
-            TransportButton::Previous => bc::LogicRequestMessage::Previous,
-            TransportButton::PlayPause => bc::LogicRequestMessage::ToggleCurrent,
-            TransportButton::Stop => bc::LogicRequestMessage::StopCurrent,
-            TransportButton::Next => bc::LogicRequestMessage::Next,
-        }),
+        // A button does what its key does.
+        Target::Transport(button) => global_action(
+            app,
+            match button {
+                TransportButton::Previous => Action::Previous,
+                TransportButton::PlayPause => Action::PlayPause,
+                TransportButton::Stop => Action::Stop,
+                TransportButton::Next => Action::Next,
+            },
+        ),
         Target::PlaybackModeLabel => app.playback_mode_dropdown = !app.playback_mode_dropdown,
         Target::Scrub => {
             app.drag = Some(Drag::Scrub);
@@ -241,55 +239,28 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
         }
         Target::SidebarComponent(i) => {
             app.set_focus(FocusedPanel::Sidebar);
-            app.drag = sidebar::press(app, i, x, y).map(Drag::SidebarComponent);
+            if let Some(slot) = app.layout.sidebar_components.get(i).copied() {
+                app.sidebar.focused = i;
+                press_view(app, ViewId::Component(slot.component), slot.inner, x, y);
+            }
         }
-        Target::Settings => {
-            let server_changed = settings::handle_mouse_click(
-                &mut app.settings,
-                &mut app.config,
-                &app.layout.rows.settings,
-                y,
-            );
-            app.apply_config_changes(server_changed);
+        Target::Settings => settings::press(app, y),
+        Target::MainPanel => {
+            if let Some((id, area)) = app.layout.main_view {
+                app.set_focus(id.panel());
+                press_view(app, id, area, x, y);
+            }
         }
-        Target::MainPanel => main_panel_down(app, x, y),
         Target::HelpItem(action) => dispatch(app, action),
     }
 }
 
-/// Handles a left button press in the main panel.
-fn main_panel_down(app: &mut App, x: u16, y: u16) {
-    let panel_inner = app.layout.panel_inner;
-    let list = app.layout.panel_list;
-    let id = match app.layout.content {
-        MainContent::Library { .. } | MainContent::EmptySidebar => {
-            app.set_focus(FocusedPanel::Library);
-            library::handle_mouse_click(app, panel_inner, x, y);
-            ListId::Library
-        }
-        MainContent::Search => {
-            let len = app.search.results.len();
-            app.search.list.press(list, len, x, y);
-            ListId::Search
-        }
-        MainContent::Queue => {
-            let (queue, cx) = app.queue_view();
-            queue.press(&cx, list, x, y);
-            ListId::Queue
-        }
-        MainContent::Logs => {
-            let len = app.logs.log_buffer.len();
-            app.logs.list.press(list, len, x, y);
-            ListId::Logs
-        }
-        // The preview beside settings is display-only, the loading screen
-        // hides the library, and the sidebar panel's components are targets
-        // of their own.
-        MainContent::LibraryPreview { .. } | MainContent::Loading | MainContent::Sidebar => {
-            return;
-        }
-    };
-    app.drag = Some(Drag::List(id));
+/// Handles a left button press on view `id`, drawn in `area`, which
+/// follows the drag that starts there.
+fn press_view(app: &mut App, id: ViewId, area: Rect, x: u16, y: u16) {
+    if app.with_view(id, |view, cx| view.press(cx, area, x, y)) {
+        app.drag = Some(Drag::View(id));
+    }
 }
 
 /// Continues `drag` with the cursor at `(x, y)`.
@@ -331,24 +302,11 @@ fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
                 app.config.sidebar_mut().move_boundary(boundary, fraction);
             }
         }
-        Drag::List(ListId::Library) => {
-            let area = app.layout.panel_inner;
-            library::handle_mouse_drag(app, area, x, y);
+        Drag::View(id) => {
+            if let Some(area) = app.layout.view_area(id) {
+                app.with_view(id, |view, cx| view.drag(cx, area, x, y));
+            }
         }
-        Drag::List(ListId::Search) => {
-            let len = app.search.results.len();
-            app.search.list.drag(app.layout.panel_list, len, x, y);
-        }
-        Drag::List(ListId::Queue) => {
-            let list = app.layout.panel_list;
-            let (queue, cx) = app.queue_view();
-            queue.drag(&cx, list, x, y);
-        }
-        Drag::List(ListId::Logs) => {
-            let len = app.logs.log_buffer.len();
-            app.logs.list.drag(app.layout.panel_list, len, x, y);
-        }
-        Drag::SidebarComponent(component) => sidebar::drag(app, component, x, y),
     }
 }
 
@@ -368,18 +326,9 @@ fn end_drag(app: &mut App, drag: Drag) {
         }
         Drag::Volume => {}
         Drag::SidebarBorder | Drag::SettingsBorder | Drag::SidebarBoundary(_) => {
-            app.save_config();
+            app.save();
         }
-        Drag::List(ListId::Library) => library::handle_mouse_up(app),
-        Drag::List(ListId::Search) => search::release(app),
-        Drag::List(ListId::Queue) => {
-            let (queue, cx) = app.queue_view();
-            queue.release(&cx);
-        }
-        Drag::List(ListId::Logs) => {
-            app.logs.list.release();
-        }
-        Drag::SidebarComponent(component) => sidebar::release(app, component),
+        Drag::View(id) => app.with_view(id, |view, cx| view.release(cx)),
     }
 }
 
@@ -395,51 +344,37 @@ pub(crate) fn scroll(app: &mut App, x: u16, y: u16, delta: i32) {
         // The resize handles overlap the components' edges; the wheel
         // scrolls the component beneath them.
         Some(Target::SidebarComponent(_) | Target::SidebarBoundary(_) | Target::SidebarBorder) => {
+            // The component under the cursor takes focus.
             match app
                 .layout
                 .sidebar_components
                 .iter()
                 .position(|slot| slot.rect.contains((x, y).into()))
             {
-                Some(i) => sidebar::wheel(app, i, direction, steps),
+                Some(i) => {
+                    app.sidebar.focused = i;
+                    let id = ViewId::Component(app.layout.sidebar_components[i].component);
+                    app.with_view(id, |view, cx| view.wheel(cx, direction, steps));
+                }
                 None => scroll_focused(app, direction, steps),
             }
         }
-        Some(Target::MainPanel) => match app.layout.content {
-            MainContent::Library { .. } | MainContent::EmptySidebar => {
-                library::handle_scroll(app, direction, steps);
-            }
-            MainContent::Loading => {}
-            MainContent::Search
-            | MainContent::Queue
-            | MainContent::Logs
-            | MainContent::Sidebar
-            | MainContent::LibraryPreview { .. } => scroll_focused(app, direction, steps),
+        Some(Target::MainPanel) => match app.layout.main_view {
+            Some((id, _)) => app.with_view(id, |view, cx| view.wheel(cx, direction, steps)),
+            None => scroll_focused(app, direction, steps),
         },
         _ => scroll_focused(app, direction, steps),
     }
 }
 
-/// Scrolls the focused panel.
+/// Scrolls the focused view, or moves the settings selection.
 fn scroll_focused(app: &mut App, direction: i32, steps: usize) {
-    match app.focus() {
-        FocusedPanel::Library => library::handle_scroll(app, direction, steps),
-        FocusedPanel::Sidebar => sidebar::wheel_focused(app, direction, steps),
-        FocusedPanel::Queue => {
-            let (queue, cx) = app.queue_view();
-            queue.wheel(&cx, direction, steps);
-        }
-        FocusedPanel::Logs => {
-            let len = app.logs.log_buffer.len();
-            app.logs.list.wheel(direction, steps, len);
-        }
-        FocusedPanel::Search => {
-            let len = app.search.results.len();
-            app.search.list.wheel(direction, steps, len);
-        }
-        FocusedPanel::Settings => {
+    match app.focused_view() {
+        Some(id) => app.with_view(id, |view, cx| view.wheel(cx, direction, steps)),
+        None if app.focus() == FocusedPanel::Settings => {
             settings::scroll_selection(&mut app.settings, direction * steps as i32);
         }
+        None => {}
     }
 }
 
@@ -498,7 +433,7 @@ mod tests {
     use crate::{
         config::Config,
         test_support::test_app,
-        ui::{self, flat_library::LibraryEntry},
+        ui::{self, flat_library::LibraryEntry, queue::QUEUE_RADIUS},
     };
 
     // Wide enough for the whole library help bar.
@@ -576,10 +511,7 @@ mod tests {
 
     /// The track at `index` of the queue window the queue views show.
     fn window_track(app: &App, index: usize) -> Option<TrackId> {
-        app.logic
-            .queue_window(queue::QUEUE_RADIUS)
-            .get(index)
-            .cloned()
+        app.logic.queue_window(QUEUE_RADIUS).get(index).cloned()
     }
 
     fn current_track(app: &App) -> Option<TrackId> {
@@ -649,7 +581,7 @@ mod tests {
         let track_id = flat.get(track).and_then(LibraryEntry::track_id).cloned();
         app.library.set_line(track_line - 1);
         draw(&mut app);
-        assert_eq!(app.layout.rows.library_top_line, track_line - 1);
+        assert_eq!(app.library.line(), track_line - 1);
 
         let inner = app.layout.panel_inner;
         click(&mut app, inner.x + 10, inner.y + 1);
@@ -672,7 +604,7 @@ mod tests {
             inner.y + 3,
         );
         assert_eq!(app.focus(), FocusedPanel::Library);
-        assert_eq!(app.drag, Some(Drag::List(ListId::Library)));
+        assert_eq!(app.drag, Some(Drag::View(ViewId::Library)));
     }
 
     #[test]
@@ -687,7 +619,7 @@ mod tests {
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
         assert_eq!(
             app.drag,
-            Some(Drag::SidebarComponent(SidebarComponent::Queue))
+            Some(Drag::View(ViewId::Component(SidebarComponent::Queue)))
         );
         // Dragging promotes the click to a drag, so the release plays nothing.
         mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x, y - 2);
@@ -721,7 +653,7 @@ mod tests {
         let tracks = queue_tracks(&mut app, 60);
         app.set_focus(FocusedPanel::Queue);
         draw(&mut app);
-        let list = app.layout.panel_list;
+        let (_, list) = app.layout.main_view.expect("the queue should be shown");
         mouse(
             &mut app,
             MouseEventKind::Down(MouseButton::Left),
@@ -848,12 +780,12 @@ mod tests {
         for c in "abc".chars() {
             press(&mut app, KeyCode::Char(c));
         }
-        assert_eq!(app.search.query, "abc");
+        assert_eq!(app.search.query.text(), "abc");
         draw(&mut app);
         let (x, y) = help_item(&app, Action::Back);
         click(&mut app, x, y);
         assert_eq!(app.focus(), FocusedPanel::Library);
-        assert_eq!(app.search.query, "");
+        assert_eq!(app.search.query.text(), "");
 
         // List navigation entries work in the panels that show them.
         fill_library(&mut app, 1, 3);
@@ -863,7 +795,7 @@ mod tests {
         );
         app.set_focus(FocusedPanel::Queue);
         draw(&mut app);
-        let current = app.logic.queue_window(queue::QUEUE_RADIUS).current_index();
+        let current = app.logic.queue_window(QUEUE_RADIUS).current_index();
         let (x, y) = help_item(&app, Action::MoveDown);
         click(&mut app, x, y);
         assert_eq!(Some(app.queue.list.selected()), current.map(|i| i + 1));

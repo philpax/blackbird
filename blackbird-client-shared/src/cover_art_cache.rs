@@ -13,6 +13,7 @@
 //! that load on demand and degrade when no longer demanded.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -57,7 +58,7 @@ impl Tunables {
 #[derive(Debug)]
 pub struct CacheDirError {
     pub path: PathBuf,
-    pub source: std::io::Error,
+    pub source: io::Error,
 }
 
 impl std::fmt::Display for CacheDirError {
@@ -77,11 +78,53 @@ impl std::error::Error for CacheDirError {
     }
 }
 
+/// A directory for the cache's on-disk thumbnails that has been created,
+/// which only [`create_disk_cache_dir`] produces.
+#[derive(Debug, Clone)]
+pub struct DiskCacheDir(PathBuf);
+
+impl DiskCacheDir {
+    /// The directory's path.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The on-disk path for an id's low-res thumbnail, with the id sanitized
+    /// into a valid filename.
+    pub fn thumbnail_path(&self, cover_art_id: &CoverArtId) -> PathBuf {
+        let safe_filename = cover_art_id
+            .0
+            .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        self.0.join(format!("{safe_filename}.png"))
+    }
+
+    /// Reads an id's thumbnail. A missing thumbnail is a cache miss; any
+    /// other failure to read it is logged and also treated as a miss.
+    fn load_thumbnail(&self, cover_art_id: &CoverArtId) -> Option<Arc<[u8]>> {
+        let path = self.thumbnail_path(cover_art_id);
+        match std::fs::read(&path) {
+            Ok(data) => {
+                tracing::debug!("Loaded low-res cover art for {cover_art_id} from disk cache");
+                Some(data.into())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to read the disk-cached cover art for {cover_art_id}"
+                );
+                None
+            }
+        }
+    }
+}
+
 /// Creates `path` (normally [`blackbird_shared::paths::album_art_cache_dir`])
-/// for the cache's on-disk thumbnails, returning it.
-pub fn create_disk_cache_dir(path: PathBuf) -> Result<PathBuf, CacheDirError> {
+/// for the cache's on-disk thumbnails.
+pub fn create_disk_cache_dir(path: PathBuf) -> Result<DiskCacheDir, CacheDirError> {
     match std::fs::create_dir_all(&path) {
-        Ok(()) => Ok(path),
+        Ok(()) => Ok(DiskCacheDir(path)),
         Err(source) => Err(CacheDirError { path, source }),
     }
 }
@@ -101,6 +144,42 @@ pub enum Resolution {
     Library = 1,
     /// Full resolution — on-demand for overlay viewing.
     Full = 2,
+}
+
+/// A resolution tier that is fetched from the server. The low tier is never
+/// fetched; it comes from the disk cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchedResolution {
+    Library,
+    Full,
+}
+
+impl FetchedResolution {
+    fn resolution(self) -> Resolution {
+        match self {
+            Self::Library => Resolution::Library,
+            Self::Full => Resolution::Full,
+        }
+    }
+
+    /// The edge length to request from the server, or `None` for full
+    /// resolution.
+    fn request_size(self) -> Option<usize> {
+        match self {
+            Self::Library => Some(LIBRARY_ART_SIZE),
+            Self::Full => None,
+        }
+    }
+
+    /// The inverse of [`Self::request_size`]: the tier a response for
+    /// `size` belongs to, or `None` for a size this cache never requests.
+    fn from_request_size(size: Option<usize>) -> Option<Self> {
+        match size {
+            None => Some(Self::Full),
+            Some(LIBRARY_ART_SIZE) => Some(Self::Library),
+            Some(_) => None,
+        }
+    }
 }
 
 /// Frontends implement this to keep their own data alongside the raw cover
@@ -223,6 +302,22 @@ struct Demand {
     priority: CachePriority,
 }
 
+/// Merges a demand for `id` at `resolution` and `priority` into `demands`,
+/// keeping the highest priority the id has been demanded at.
+fn add_demand(
+    demands: &mut HashMap<CoverArtId, Demand>,
+    id: CoverArtId,
+    resolution: Resolution,
+    priority: CachePriority,
+) {
+    let demand = demands.entry(id).or_insert(Demand {
+        resolutions: DemandedResolutions::default(),
+        priority,
+    });
+    demand.resolutions.insert(resolution);
+    demand.priority = demand.priority.max(priority);
+}
+
 struct ImageData<T> {
     data: Arc<[u8]>,
     client_data: T,
@@ -291,6 +386,22 @@ impl<T> CacheEntry<T> {
             Resolution::Full => &self.full_res,
         }
     }
+
+    /// Requests `fetched` from `source` for this entry's `id`, unless it is
+    /// already loaded or loading.
+    fn request_if_missing(
+        &mut self,
+        source: &impl CoverArtSource,
+        id: &CoverArtId,
+        fetched: FetchedResolution,
+    ) {
+        let resolution = fetched.resolution();
+        if self.slot(resolution).is_some() || !self.loading.insert(resolution) {
+            return;
+        }
+        source.request_cover_art(id, fetched.request_size());
+        tracing::debug!("Requesting {resolution:?} cover art for {id}");
+    }
 }
 
 pub struct CoverArtCache<T: ClientData> {
@@ -298,7 +409,7 @@ pub struct CoverArtCache<T: ClientData> {
     cache: HashMap<CoverArtId, CacheEntry<T>>,
     /// The directory of the on-disk thumbnails, or `None` when it couldn't
     /// be created, which leaves the art cached in memory only.
-    cache_dir: Option<PathBuf>,
+    cache_dir: Option<DiskCacheDir>,
     tunables: Tunables,
     /// The art demanded by the frontend's most recent frame, rebuilt by `get`
     /// calls after each `begin_frame`. Persists between frames, so a lazily
@@ -317,12 +428,12 @@ pub struct CoverArtCache<T: ClientData> {
 }
 
 impl<T: ClientData> CoverArtCache<T> {
-    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`, a
-    /// directory from [`create_disk_cache_dir`], and writes them from
-    /// `pool`. Without a directory, art is cached in memory only.
+    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir` and
+    /// writes them from `pool`. Without a directory, art is cached in memory
+    /// only.
     pub fn new(
         cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
-        cache_dir: Option<PathBuf>,
+        cache_dir: Option<DiskCacheDir>,
         tunables: Tunables,
         pool: ThreadPool,
     ) -> Self {
@@ -357,18 +468,9 @@ impl<T: ClientData> CoverArtCache<T> {
         resolution: Resolution,
         priority: CachePriority,
     ) {
-        let Some(cover_art_id) = id else {
-            return;
-        };
-        let demand = self
-            .frame_demand
-            .entry(cover_art_id.clone())
-            .or_insert(Demand {
-                resolutions: DemandedResolutions::default(),
-                priority,
-            });
-        demand.resolutions.insert(resolution);
-        demand.priority = demand.priority.max(priority);
+        if let Some(id) = id {
+            add_demand(&mut self.frame_demand, id.clone(), resolution, priority);
+        }
     }
 
     /// Record demand for an id at a resolution and priority, and return the
@@ -399,7 +501,13 @@ impl<T: ClientData> CoverArtCache<T> {
     /// background prefetcher. Returns evicted entry IDs and newly populated
     /// resolution slots.
     pub fn update(&mut self, source: &impl CoverArtSource) -> UpdateResult {
-        let now = Instant::now();
+        self.update_at(source, Instant::now())
+    }
+
+    /// [`update`](Self::update), taking `now` as the current time, against
+    /// which every timeout and debounce is measured. `now` must not go
+    /// backwards between calls.
+    pub fn update_at(&mut self, source: &impl CoverArtSource, now: Instant) -> UpdateResult {
         let mut upgraded = Vec::new();
 
         // Process incoming cover art into resolution slots.
@@ -412,12 +520,16 @@ impl<T: ClientData> CoverArtCache<T> {
                 continue;
             };
 
-            // Determine which slot this response belongs to.
-            let resolution = match incoming.requested_size {
-                None => Resolution::Full,
-                Some(s) if s == LIBRARY_ART_SIZE => Resolution::Library,
-                Some(_) => Resolution::Library, // Fallback for other sizes.
+            let Some(fetched) = FetchedResolution::from_request_size(incoming.requested_size)
+            else {
+                tracing::warn!(
+                    "Ignoring cover art for {} at a size that was never requested: {:?}",
+                    incoming.cover_art_id,
+                    incoming.requested_size
+                );
+                continue;
             };
+            let resolution = fetched.resolution();
 
             entry.loading.remove(&resolution);
 
@@ -452,7 +564,7 @@ impl<T: ClientData> CoverArtCache<T> {
             let Some(cache_dir) = &self.cache_dir else {
                 continue;
             };
-            let cache_path = disk_cache_path(cache_dir, &incoming.cover_art_id);
+            let cache_path = cache_dir.thumbnail_path(&incoming.cover_art_id);
             if !cache_path.exists()
                 && self
                     .disk_writes_issued
@@ -474,21 +586,16 @@ impl<T: ClientData> CoverArtCache<T> {
             .iter()
             .map(|(id, demand)| (id.clone(), *demand))
             .collect();
-        {
-            let mut queue_demand = |id: CoverArtId, priority: CachePriority| {
-                let entry = demand.entry(id).or_insert(Demand {
-                    resolutions: DemandedResolutions::default(),
-                    priority,
-                });
-                entry.resolutions.insert(Resolution::Library);
-                entry.priority = entry.priority.max(priority);
-            };
-            if let Some(id) = source.next_track_cover_art_id() {
-                queue_demand(id, CachePriority::NextTrack);
-            }
-            for id in source.next_track_surrounding_cover_art_ids() {
-                queue_demand(id, CachePriority::Nearby);
-            }
+        if let Some(id) = source.next_track_cover_art_id() {
+            add_demand(
+                &mut demand,
+                id,
+                Resolution::Library,
+                CachePriority::NextTrack,
+            );
+        }
+        for id in source.next_track_surrounding_cover_art_ids() {
+            add_demand(&mut demand, id, Resolution::Library, CachePriority::Nearby);
         }
 
         // Reconcile each demanded id: ensure an entry exists, refresh its
@@ -503,7 +610,7 @@ impl<T: ClientData> CoverArtCache<T> {
             // Load the disk-cached low-res thumbnail if the slot is empty.
             if entry.low_res.is_none()
                 && let Some(cache_dir) = &self.cache_dir
-                && let Some(low_res_data) = load_from_disk_cache(cache_dir, id)
+                && let Some(low_res_data) = cache_dir.load_thumbnail(id)
             {
                 let client_data = T::from_image_data(&low_res_data, id, Resolution::Low);
                 entry.low_res = Some(ImageData {
@@ -533,33 +640,27 @@ impl<T: ClientData> CoverArtCache<T> {
             // fallback is sufficient while waiting and the extra request
             // would compete with other fetches.
             if demand.resolutions.contains(Resolution::Library)
-                && entry.library_res.is_none()
-                && !entry.loading.contains(&Resolution::Library)
-                && entry.first_demanded.elapsed() > self.tunables.load_debounce
+                && now.saturating_duration_since(entry.first_demanded)
+                    >= self.tunables.load_debounce
             {
-                source.request_cover_art(id, Some(LIBRARY_ART_SIZE));
-                entry.loading.insert(Resolution::Library);
-                tracing::debug!("Requesting library-res cover art for {id}");
+                entry.request_if_missing(source, id, FetchedResolution::Library);
             }
-            if demand.resolutions.contains(Resolution::Full)
-                && entry.full_res.is_none()
-                && !entry.loading.contains(&Resolution::Full)
-            {
-                source.request_cover_art(id, None);
-                entry.loading.insert(Resolution::Full);
-                tracing::debug!("Requesting full-res cover art for {id}");
+            if demand.resolutions.contains(Resolution::Full) {
+                entry.request_if_missing(source, id, FetchedResolution::Full);
             }
         }
 
         // Degrade higher-resolution slots whose demand has lapsed.
         for entry in self.cache.values_mut() {
             if let Some(ref slot) = entry.full_res
-                && slot.last_demanded.elapsed() > self.tunables.resolution_stale_timeout
+                && now.saturating_duration_since(slot.last_demanded)
+                    > self.tunables.resolution_stale_timeout
             {
                 entry.full_res = None;
             }
             if let Some(ref slot) = entry.library_res
-                && slot.last_demanded.elapsed() > self.tunables.resolution_stale_timeout
+                && now.saturating_duration_since(slot.last_demanded)
+                    > self.tunables.resolution_stale_timeout
             {
                 entry.library_res = None;
             }
@@ -593,7 +694,9 @@ impl<T: ClientData> CoverArtCache<T> {
         // warm for scrolling back.
         let mut removal_candidates = HashSet::new();
         for (cover_art_id, cache_entry) in self.cache.iter() {
-            if cache_entry.last_demanded.elapsed() > self.tunables.cache_entry_timeout {
+            if now.saturating_duration_since(cache_entry.last_demanded)
+                > self.tunables.cache_entry_timeout
+            {
                 tracing::debug!(
                     "Forgetting cover art for {cover_art_id} from cache due to timeout"
                 );
@@ -645,15 +748,11 @@ impl<T: ClientData> CoverArtCache<T> {
 
         // Advance the background prefetcher: create an entry to receive the
         // response (so it can be disk-cached), bypassing the load debounce.
-        if let Some(id) = self.prefetcher.tick() {
-            let entry = self
-                .cache
+        if let Some(id) = self.prefetcher.tick(now) {
+            self.cache
                 .entry(id.clone())
-                .or_insert_with(|| CacheEntry::new(now));
-            if entry.library_res.is_none() && !entry.loading.contains(&Resolution::Library) {
-                source.request_cover_art(&id, Some(LIBRARY_ART_SIZE));
-                entry.loading.insert(Resolution::Library);
-            }
+                .or_insert_with(|| CacheEntry::new(now))
+                .request_if_missing(source, &id, FetchedResolution::Library);
         }
 
         UpdateResult {
@@ -677,7 +776,7 @@ impl<T: ClientData> CoverArtCache<T> {
                     return false;
                 }
                 // Skip IDs already in the on-disk cache.
-                !disk_cache_path(cache_dir, id).exists()
+                !cache_dir.thumbnail_path(id).exists()
             })
             .collect();
         self.prefetcher.populate(ids);
@@ -689,7 +788,9 @@ const PREFETCH_INTERVAL: Duration = Duration::from_millis(100);
 struct BackgroundPrefetcher {
     queue: VecDeque<CoverArtId>,
     total: usize,
-    last_request: Instant,
+    /// When the last prefetch request was issued, or `None` before the
+    /// first.
+    last_request: Option<Instant>,
     next_milestone: usize,
     active: bool,
 }
@@ -699,7 +800,7 @@ impl BackgroundPrefetcher {
         Self {
             queue: VecDeque::new(),
             total: 0,
-            last_request: Instant::now(),
+            last_request: None,
             next_milestone: 10,
             active: false,
         }
@@ -716,13 +817,17 @@ impl BackgroundPrefetcher {
         self.active = true;
     }
 
-    /// Returns the next ID to fetch if enough time has passed, or `None`.
-    fn tick(&mut self) -> Option<CoverArtId> {
+    /// Returns the next ID to fetch if enough time has passed by `now`, or
+    /// `None`.
+    fn tick(&mut self, now: Instant) -> Option<CoverArtId> {
         if !self.active {
             return None;
         }
 
-        if self.last_request.elapsed() < PREFETCH_INTERVAL {
+        if self
+            .last_request
+            .is_some_and(|last| now.saturating_duration_since(last) < PREFETCH_INTERVAL)
+        {
             return None;
         }
 
@@ -735,7 +840,7 @@ impl BackgroundPrefetcher {
             }
         };
 
-        self.last_request = Instant::now();
+        self.last_request = Some(now);
 
         // Log at 10% milestones.
         let done = self.total - self.queue.len();
@@ -746,28 +851,6 @@ impl BackgroundPrefetcher {
         }
 
         Some(id)
-    }
-}
-
-/// The on-disk path for an id's low-res thumbnail, with the id sanitized
-/// into a valid filename.
-fn disk_cache_path(cache_dir: &Path, cover_art_id: &CoverArtId) -> PathBuf {
-    let safe_filename = cover_art_id
-        .0
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    cache_dir.join(format!("{safe_filename}.png"))
-}
-
-fn load_from_disk_cache(cache_dir: &Path, cover_art_id: &CoverArtId) -> Option<Arc<[u8]>> {
-    match std::fs::read(disk_cache_path(cache_dir, cover_art_id)) {
-        Ok(data) => {
-            tracing::debug!(
-                "Loaded low-res cover art for {} from disk cache",
-                cover_art_id
-            );
-            Some(data.into())
-        }
-        Err(_) => None,
     }
 }
 
@@ -823,11 +906,11 @@ mod tests {
     use super::*;
 
     #[derive(Clone)]
-    struct TestData(#[allow(dead_code)] Arc<[u8]>);
+    struct TestData;
 
     impl ClientData for TestData {
-        fn from_image_data(data: &Arc<[u8]>, _id: &CoverArtId, _resolution: Resolution) -> Self {
-            TestData(data.clone())
+        fn from_image_data(_data: &Arc<[u8]>, _id: &CoverArtId, _resolution: Resolution) -> Self {
+            TestData
         }
     }
 
@@ -902,6 +985,7 @@ mod tests {
     /// the response becomes readable at that resolution.
     #[test]
     fn test_demand_fetches_and_loads() {
+        let now = Instant::now();
         let (mut cache, tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
@@ -912,18 +996,18 @@ mod tests {
                 .get(Some(&a), Resolution::Library, CachePriority::Visible)
                 .is_none()
         );
-        cache.update(&source);
+        cache.update_at(&source, now);
         assert_eq!(
             source.requests.borrow().as_slice(),
             &[(a.clone(), Some(LIBRARY_ART_SIZE))]
         );
 
         // The fetch is not re-issued while in flight.
-        cache.update(&source);
+        cache.update_at(&source, now);
         assert_eq!(source.requests.borrow().len(), 1);
 
         tx.send(response(&a, Some(LIBRARY_ART_SIZE))).unwrap();
-        let result = cache.update(&source);
+        let result = cache.update_at(&source, now);
         assert_eq!(result.upgraded, vec![(a.clone(), Resolution::Library)]);
 
         let got = cache
@@ -950,6 +1034,7 @@ mod tests {
     /// for longer than the debounce before the request is issued.
     #[test]
     fn test_library_fetch_debounced() {
+        let mut now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache_with(Tunables {
             load_debounce: Duration::from_millis(30),
             ..Tunables::new(10, LONG)
@@ -959,14 +1044,14 @@ mod tests {
 
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
-        cache.update(&source);
+        cache.update_at(&source, now);
         assert!(
             source.requests.borrow().is_empty(),
             "the fetch should be debounced"
         );
 
-        std::thread::sleep(Duration::from_millis(40));
-        cache.update(&source);
+        now += Duration::from_millis(40);
+        cache.update_at(&source, now);
         assert_eq!(source.requests.borrow().len(), 1);
     }
 
@@ -974,6 +1059,7 @@ mod tests {
     /// imply a library-res fetch.
     #[test]
     fn test_full_res_fetch_immediate_and_independent() {
+        let now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache_with(Tunables {
             load_debounce: Duration::from_secs(3600),
             ..Tunables::new(10, LONG)
@@ -983,7 +1069,7 @@ mod tests {
 
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Full, CachePriority::Visible);
-        cache.update(&source);
+        cache.update_at(&source, now);
         assert_eq!(source.requests.borrow().as_slice(), &[(a.clone(), None)]);
     }
 
@@ -991,24 +1077,25 @@ mod tests {
     /// but stay warm within the grace period (recently offscreen art).
     #[test]
     fn test_undemanded_entry_evicted_after_grace() {
+        let mut now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(10, Duration::from_millis(30));
         let source = MockSource::default();
         let a = id("a");
 
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
-        cache.update(&source);
+        cache.update_at(&source, now);
         assert!(cache.cache.contains_key(&a));
 
         // A new frame without the id: demand lapses, but the entry stays
         // within the grace period.
         cache.begin_frame();
-        let result = cache.update(&source);
+        let result = cache.update_at(&source, now);
         assert!(result.evicted.is_empty());
         assert!(cache.cache.contains_key(&a));
 
-        std::thread::sleep(Duration::from_millis(40));
-        let result = cache.update(&source);
+        now += Duration::from_millis(40);
+        let result = cache.update_at(&source, now);
         assert_eq!(result.evicted, vec![a.clone()]);
         assert!(!cache.cache.contains_key(&a));
     }
@@ -1016,18 +1103,19 @@ mod tests {
     /// A continuously demanded entry survives past the timeout.
     #[test]
     fn test_demanded_entry_stays_alive() {
+        let mut now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(10, Duration::from_millis(30));
         let source = MockSource::default();
         let a = id("a");
 
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
-        cache.update(&source);
+        cache.update_at(&source, now);
 
         // No new frame — the previous frame's demand stays in effect, as it
         // does for a lazily redrawing client.
-        std::thread::sleep(Duration::from_millis(40));
-        let result = cache.update(&source);
+        now += Duration::from_millis(40);
+        let result = cache.update_at(&source, now);
         assert!(result.evicted.is_empty());
         assert!(cache.cache.contains_key(&a));
     }
@@ -1036,6 +1124,7 @@ mod tests {
     /// least-recently-demanded first, while `Visible` demand is protected.
     #[test]
     fn test_size_eviction_prefers_undemanded_lru() {
+        let mut now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(2, LONG);
         let source = MockSource::default();
         let (a, b, c) = (id("a"), id("b"), id("c"));
@@ -1043,15 +1132,15 @@ mod tests {
         // Frame 1: `a` is visible.
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
-        cache.update(&source);
+        cache.update_at(&source, now);
 
-        std::thread::sleep(Duration::from_millis(5));
+        now += Duration::from_millis(5);
 
         // Frame 2: `b` and `c` are visible; `a` scrolls offscreen.
         cache.begin_frame();
         cache.get(Some(&b), Resolution::Library, CachePriority::Visible);
         cache.get(Some(&c), Resolution::Library, CachePriority::Visible);
-        let result = cache.update(&source);
+        let result = cache.update_at(&source, now);
 
         // Three entries, budget of two: the undemanded `a` goes; the
         // visible `b` and `c` are protected.
@@ -1065,6 +1154,7 @@ mod tests {
     /// for size eviction.
     #[test]
     fn test_next_track_demand() {
+        let now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(2, LONG);
         let n = id("next");
         let s = id("surrounding");
@@ -1078,13 +1168,13 @@ mod tests {
         // Seed an entry that will become undemanded.
         cache.begin_frame();
         cache.get(Some(&o), Resolution::Library, CachePriority::Visible);
-        cache.update(&MockSource::default());
+        cache.update_at(&MockSource::default(), now);
 
         // With no frame demand, the queue demand fetches both the
         // next-track art and its surroundings, and protects them over the
         // undemanded entry.
         cache.begin_frame();
-        let result = cache.update(&source);
+        let result = cache.update_at(&source, now);
         let requests = source.requests.borrow();
         assert!(requests.contains(&(n.clone(), Some(LIBRARY_ART_SIZE))));
         assert!(requests.contains(&(s.clone(), Some(LIBRARY_ART_SIZE))));
@@ -1097,6 +1187,7 @@ mod tests {
     /// demand.
     #[test]
     fn test_nearby_evicts_before_next_track() {
+        let now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(1, LONG);
         let n = id("next");
         let s = id("surrounding");
@@ -1107,7 +1198,7 @@ mod tests {
         };
 
         cache.begin_frame();
-        let result = cache.update(&source);
+        let result = cache.update_at(&source, now);
         assert_eq!(result.evicted, vec![s.clone()]);
         assert!(cache.cache.contains_key(&n));
     }
@@ -1116,13 +1207,14 @@ mod tests {
     /// next update just as if it had been drawn.
     #[test]
     fn test_demand_only_fetches() {
+        let now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
 
         cache.begin_frame();
         cache.demand(Some(&a), Resolution::Library, CachePriority::Nearby);
-        cache.update(&source);
+        cache.update_at(&source, now);
         assert_eq!(
             source.requests.borrow().as_slice(),
             &[(a.clone(), Some(LIBRARY_ART_SIZE))]
@@ -1133,6 +1225,7 @@ mod tests {
     /// the higher priority: it is never size-evicted.
     #[test]
     fn test_priorities_merge_to_max() {
+        let now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(0, LONG);
         let a = id("a");
         let source = MockSource {
@@ -1144,7 +1237,7 @@ mod tests {
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
         // A zero-size budget forces maximum pressure; the visible entry
         // must still survive.
-        let result = cache.update(&source);
+        let result = cache.update_at(&source, now);
         assert!(result.evicted.is_empty());
         assert!(cache.cache.contains_key(&a));
     }
@@ -1153,6 +1246,7 @@ mod tests {
     /// demanded, while the still-demanded entry survives.
     #[test]
     fn test_resolution_degrades_when_undemanded() {
+        let mut now = Instant::now();
         let (mut cache, tx, _dir) = test_cache_with(Tunables {
             resolution_stale_timeout: Duration::from_millis(30),
             load_debounce: Duration::ZERO,
@@ -1163,17 +1257,17 @@ mod tests {
 
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Full, CachePriority::Visible);
-        cache.update(&source);
+        cache.update_at(&source, now);
         tx.send(response(&a, None)).unwrap();
-        cache.update(&source);
+        cache.update_at(&source, now);
         assert!(is_loaded(&cache, &a, Resolution::Full));
 
         // A new frame demands only library resolution; the full slot goes
         // stale and is dropped.
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
-        std::thread::sleep(Duration::from_millis(40));
-        cache.update(&source);
+        now += Duration::from_millis(40);
+        cache.update_at(&source, now);
         assert!(!is_loaded(&cache, &a, Resolution::Full));
         assert!(cache.cache.contains_key(&a));
     }
@@ -1182,6 +1276,7 @@ mod tests {
     /// its fallback.
     #[test]
     fn test_higher_demand_covers_lower_slots() {
+        let mut now = Instant::now();
         let (mut cache, tx, _dir) = test_cache_with(Tunables {
             resolution_stale_timeout: Duration::from_millis(30),
             load_debounce: Duration::ZERO,
@@ -1192,22 +1287,23 @@ mod tests {
 
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
-        cache.update(&source);
+        cache.update_at(&source, now);
         tx.send(response(&a, Some(LIBRARY_ART_SIZE))).unwrap();
-        cache.update(&source);
+        cache.update_at(&source, now);
 
         // Switch to a full-res-only demand (e.g. the overlay): the library
         // slot must be kept alive as the fallback.
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Full, CachePriority::Visible);
-        std::thread::sleep(Duration::from_millis(40));
-        cache.update(&source);
+        now += Duration::from_millis(40);
+        cache.update_at(&source, now);
         assert!(is_loaded(&cache, &a, Resolution::Library));
     }
 
     /// At most `FULL_RES_MAX_CACHE_SIZE` full-res slots are kept.
     #[test]
     fn test_full_res_slot_cap() {
+        let now = Instant::now();
         let (mut cache, tx, _dir) = test_cache(20, LONG);
         let source = MockSource::default();
         let ids: Vec<CoverArtId> = (0..FULL_RES_MAX_CACHE_SIZE + 1)
@@ -1218,11 +1314,11 @@ mod tests {
         for i in &ids {
             cache.get(Some(i), Resolution::Full, CachePriority::Visible);
         }
-        cache.update(&source);
+        cache.update_at(&source, now);
         for i in &ids {
             tx.send(response(i, None)).unwrap();
         }
-        cache.update(&source);
+        cache.update_at(&source, now);
 
         let loaded = ids
             .iter()
@@ -1235,11 +1331,12 @@ mod tests {
     /// slot on the next update and reports it as an upgrade.
     #[test]
     fn test_disk_cache_seeds_low_res() {
+        let now = Instant::now();
         let (mut cache, _tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
         std::fs::write(
-            disk_cache_path(cache.cache_dir.as_ref().unwrap(), &a),
+            cache.cache_dir.as_ref().unwrap().thumbnail_path(&a),
             [9, 9, 9],
         )
         .unwrap();
@@ -1250,12 +1347,31 @@ mod tests {
                 .get(Some(&a), Resolution::Library, CachePriority::Visible)
                 .is_none()
         );
-        let result = cache.update(&source);
+        let result = cache.update_at(&source, now);
         assert!(result.upgraded.contains(&(a.clone(), Resolution::Low)));
 
         let got = cache
             .get(Some(&a), Resolution::Library, CachePriority::Visible)
             .expect("the disk thumbnail should be loaded");
         assert_eq!(got.resolution, Resolution::Low);
+    }
+
+    /// A response at a size the cache never requests fills no slot, rather
+    /// than being mistaken for library-resolution art.
+    #[test]
+    fn test_unrequested_size_ignored() {
+        let now = Instant::now();
+        let (mut cache, tx, _dir) = test_cache(10, LONG);
+        let source = MockSource::default();
+        let a = id("a");
+
+        cache.begin_frame();
+        cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
+        cache.update_at(&source, now);
+        tx.send(response(&a, Some(LIBRARY_ART_SIZE + 1))).unwrap();
+        let result = cache.update_at(&source, now);
+
+        assert!(result.upgraded.is_empty());
+        assert!(!is_loaded(&cache, &a, Resolution::Library));
     }
 }

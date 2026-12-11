@@ -11,7 +11,6 @@
 use std::path::Path;
 
 use blackbird_client_shared::{config as shared, style::Style};
-use blackbird_core as bc;
 use serde::{Deserialize, Serialize};
 
 /// The TUI's configuration: the shared sections plus [`General`].
@@ -31,15 +30,16 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AlbumArtProtocol {
-    /// Use a graphics protocol (Kitty/iTerm2/Sixel) if detected, otherwise
-    /// fall back to the existing half-block rendering.
+    /// Use a graphics protocol (Kitty, iTerm2, or Sixel) if one is
+    /// detected, and otherwise draw each image as half blocks of its colour
+    /// grid.
     #[default]
     Auto,
-    /// Always use ratatui-image, which uses a graphics protocol if detected
-    /// and otherwise renders full-resolution half-blocks (higher fidelity
-    /// than the existing quantized 4×4 / 16-row grids).
+    /// Always draw through ratatui-image, which uses a graphics protocol if
+    /// one is detected and otherwise draws half blocks from the full image
+    /// (higher fidelity than the colour grids).
     Image,
-    /// Always use the existing hand-rolled half-block rendering.
+    /// Always draw each image as half blocks of its colour grid.
     Halfblock,
 }
 
@@ -134,17 +134,6 @@ impl Config {
             tracing::error!("failed to {e}");
         }
     }
-
-    /// The configured audio settings.
-    pub fn audio_settings(&self) -> bc::AudioSettings {
-        bc::AudioSettings {
-            volume: self.general.volume,
-            replaygain: bc::ReplayGainSettings {
-                enabled: self.shared.playback.apply_replaygain,
-                preamp_db: self.shared.playback.replaygain_preamp_db,
-            },
-        }
-    }
 }
 
 /// General TUI settings.
@@ -197,7 +186,6 @@ track_length = [0.109375, 0.5, 0.25]
 track_name = [0.125, 0.5, 0.25]
 track_name_hovered = [0.140625, 0.5, 0.25]
 track_name_playing = [0.15625, 0.5, 0.25]
-track_duration = [0.171875, 0.5, 0.25]
 border = [0.1875, 0.5, 0.25]
 
 [style.sidebar]
@@ -210,10 +198,8 @@ queue_border = [0.28125, 0.5, 0.25]
 
 [style.now_playing]
 text = [0.296875, 0.5, 0.25]
-track_name = [0.3125, 0.5, 0.25]
 track_name_playing = [0.328125, 0.5, 0.25]
 duration = [0.34375, 0.5, 0.25]
-border = [0.359375, 0.5, 0.25]
 
 [style.panels]
 border = [0.375, 0.5, 0.25]

@@ -5,7 +5,10 @@
 //! only it uses; see `CONTRIBUTING.md` for the convention.
 use std::time::Duration;
 
-use blackbird_core::{PlaybackMode, SortOrder, TrackAndPosition, blackbird_state::TrackId};
+use blackbird_core::{
+    AudioSettings, PlaybackMode, ReplayGainSettings, SortOrder, TrackAndPosition,
+    blackbird_state::TrackId,
+};
 use blackbird_shared::config::Server;
 use serde::{Deserialize, Serialize};
 
@@ -118,8 +121,9 @@ impl EnumerableEnum for SidebarPosition {
 /// only records which side it sits on.
 ///
 /// The component list and their proportional heights are private so that
-/// they always stay in step: there is exactly one height per component, and
-/// changing the number of components rebalances the heights to equal shares.
+/// they always stay in step: each component appears at most once, there is
+/// exactly one height per component, and changing the number of components
+/// rebalances the heights to equal shares.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(from = "SidebarSettingsFile")]
 pub struct SidebarSettings {
@@ -166,9 +170,11 @@ impl SidebarSettings {
         &self.heights
     }
 
-    /// Replaces the component list. Reordering keeps each position's height;
-    /// adding or removing components rebalances the heights to equal shares.
-    pub fn set_components(&mut self, components: Vec<SidebarComponent>) {
+    /// Replaces the component list, keeping the first of any repeated
+    /// component. Reordering keeps each position's height; adding or
+    /// removing components rebalances the heights to equal shares.
+    pub fn set_components(&mut self, mut components: Vec<SidebarComponent>) {
+        dedup_keeping_first(&mut components, |&c| c);
         if components.len() != self.components.len() {
             self.heights = equal_shares(components.len());
         }
@@ -249,18 +255,46 @@ impl From<SidebarSettingsFile> for SidebarSettings {
         let sum: f32 = file.heights.iter().sum();
         let heights_usable = file.heights.len() == file.components.len()
             && (file.heights.is_empty() || (sum.is_finite() && sum > 0.0));
+        // A repeated component (as only a hand edit can write) is dropped
+        // with its height, so the remaining heights stay with their
+        // components, and are scaled back up to fill the sidebar.
+        let (components, heights) = if heights_usable {
+            let count = file.components.len();
+            let mut pairs: Vec<_> = file.components.into_iter().zip(file.heights).collect();
+            dedup_keeping_first(&mut pairs, |&(component, _)| component);
+            let (components, mut heights): (Vec<_>, Vec<f32>) = pairs.into_iter().unzip();
+            let kept: f32 = heights.iter().sum();
+            if components.len() != count && kept > 0.0 {
+                for height in &mut heights {
+                    *height *= sum / kept;
+                }
+            }
+            (components, heights)
+        } else {
+            let mut components = file.components;
+            dedup_keeping_first(&mut components, |&c| c);
+            let heights = equal_shares(components.len());
+            (components, heights)
+        };
         Self {
             enabled: file.enabled,
             position: file.position,
-            heights: if heights_usable {
-                file.heights
-            } else {
-                equal_shares(file.components.len())
-            },
-            components: file.components,
+            components,
+            heights,
             similar_songs_count: file.similar_songs_count,
         }
     }
+}
+
+/// Removes every item of `items` whose component was already seen earlier.
+fn dedup_keeping_first<T>(items: &mut Vec<T>, component: impl Fn(&T) -> SidebarComponent) {
+    let mut seen = Vec::with_capacity(items.len());
+    items.retain(|item| {
+        let component = component(item);
+        let first = !seen.contains(&component);
+        seen.push(component);
+        first
+    });
 }
 
 /// Layout configuration for the library and player UI.
@@ -306,6 +340,20 @@ pub struct Config<L = Layout> {
     pub last_playback: LastPlayback,
     /// Playback-related settings.
     pub playback: Playback,
+}
+
+impl<L> Config<L> {
+    /// The audio settings for the logic, at `volume`. The volume is the
+    /// frontend's to keep, as each frontend stores it in its own section.
+    pub fn audio_settings(&self, volume: f32) -> AudioSettings {
+        AudioSettings {
+            volume,
+            replaygain: ReplayGainSettings {
+                enabled: self.playback.apply_replaygain,
+                preamp_db: self.playback.replaygain_preamp_db,
+            },
+        }
+    }
 }
 
 /// Playback-related settings.
@@ -536,5 +584,34 @@ heights = [0.7, 0.3]
             layout.sidebar.components(),
             [SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
+    }
+
+    /// A hand-edited repeat of a component is dropped with its height, as
+    /// two slots of one component would share its view.
+    #[test]
+    fn repeated_components_are_dropped() {
+        let settings = sidebar_from_toml(
+            r#"
+components = ["lyrics", "queue", "lyrics"]
+heights = [0.5, 0.3, 0.2]
+"#,
+        );
+        assert_eq!(
+            settings.components(),
+            [SidebarComponent::Lyrics, SidebarComponent::Queue]
+        );
+        // The dropped component's height is shared out in proportion.
+        let heights = settings.heights();
+        assert!((heights[0] - 0.625).abs() < 1e-6, "{heights:?}");
+        assert!((heights[1] - 0.375).abs() < 1e-6, "{heights:?}");
+
+        let settings = sidebar_from_toml(r#"components = ["queue", "queue"]"#);
+        assert_eq!(settings.components(), [SidebarComponent::Queue]);
+        assert_equal_shares(settings.heights(), 1);
+
+        let mut settings = SidebarSettings::default();
+        settings.set_components(vec![SidebarComponent::Queue, SidebarComponent::Queue]);
+        assert_eq!(settings.components(), [SidebarComponent::Queue]);
+        assert_equal_shares(settings.heights(), 1);
     }
 }

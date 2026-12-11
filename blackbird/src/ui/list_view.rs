@@ -1,7 +1,8 @@
 //! A scrollable list of single-line rows: selection, mouse handling
 //! (click-to-activate on release, drag scrolling with inertia, the
 //! scrollbar), the wheel, the hover underline, and drawing only the rows on
-//! screen.
+//! screen. The selection follows the mouse as the library's does (see
+//! [`scroll`](super::scroll)).
 //!
 //! Every list in the TUI other than the library (whose entries vary in
 //! height) is a [`ListView`] plus its data: the owner keeps the items and
@@ -12,8 +13,7 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
-    style::{Color, Modifier},
+    layout::{Position, Rect},
     text::Line,
     widgets::{List, ListItem},
 };
@@ -23,8 +23,8 @@ use crate::keys::Action;
 use super::{
     layout,
     palette::Palette,
-    panel,
-    scroll::{InertiaTick, Release, Scroller},
+    scroll::{InertiaTick, Release, ScrollbarLook, Scroller},
+    underline,
 };
 
 /// Where the selection should be brought into view at the next layout,
@@ -48,6 +48,14 @@ pub(crate) struct Row {
     /// The width available to the row, which leaves the scrollbar column
     /// free.
     pub width: u16,
+}
+
+/// The row of a list drawn in `area`, with `top` on its first row, that is
+/// under `mouse`, if any.
+pub(crate) fn hovered_row(mouse: Option<(u16, u16)>, area: Rect, top: usize) -> Option<usize> {
+    let (x, y) = mouse?;
+    area.contains(Position::new(x, y))
+        .then(|| top + usize::from(y - area.y))
 }
 
 /// The selection and viewport of a list. See the module documentation.
@@ -80,6 +88,19 @@ impl ListView {
         self.reveal = Reveal::Center;
     }
 
+    /// Selects the row on `line`, as the selection follows the mouse.
+    fn follow(&mut self, line: Option<usize>, len: usize) {
+        if let Some(line) = line {
+            self.selected = line.min(len.saturating_sub(1));
+        }
+    }
+
+    /// Stops a fling, as the user takes over.
+    fn interrupt(&mut self, len: usize) {
+        let line = self.viewport.cancel_inertia();
+        self.follow(line, len);
+    }
+
     /// Keeps the selection within `len` rows, as when the items changed.
     pub fn clamp_selection(&mut self, len: usize) {
         self.selected = self.selected.min(len.saturating_sub(1));
@@ -93,6 +114,18 @@ impl ListView {
     /// Moves the selection for a navigation action, returning whether
     /// `action` was one.
     pub fn navigate(&mut self, action: Action, len: usize) -> bool {
+        if !matches!(
+            action,
+            Action::MoveUp
+                | Action::MoveDown
+                | Action::PageUp
+                | Action::PageDown
+                | Action::GotoTop
+                | Action::GotoBottom
+        ) {
+            return false;
+        }
+        self.interrupt(len);
         let page = layout::PAGE_SCROLL_SIZE;
         let index = match action {
             Action::MoveUp => self.selected.saturating_sub(1),
@@ -144,10 +177,12 @@ impl ListView {
             return;
         }
         self.reveal = Reveal::None;
-        if self
+        self.interrupt(len);
+        if let Some(line) = self
             .viewport
             .press_scrollbar(self.scrollbar(area, len), len, x, y)
         {
+            self.follow(Some(line), len);
             return;
         }
         let index = self.viewport.line() + (y - area.y) as usize;
@@ -161,28 +196,42 @@ impl ListView {
     /// press on the list drawn in `area`.
     pub fn drag(&mut self, area: Rect, len: usize, x: u16, y: u16) {
         self.reveal = Reveal::None;
-        self.viewport
+        let drag = self
+            .viewport
             .drag(area, self.scrollbar(area, len), len, x, y);
+        self.follow(drag.follow(), len);
     }
 
-    /// Handles the button's release, returning the row clicked, if the press
-    /// was a click on one.
-    pub fn release(&mut self) -> Option<usize> {
+    /// Handles the button's release of a list of `len` rows, returning the
+    /// row clicked, if the press was a click on one.
+    pub fn release(&mut self, len: usize) -> Option<usize> {
         match self.viewport.release() {
             Release::Click(index) => Some(index),
-            Release::Idle | Release::Settled | Release::InertiaStarted => None,
+            Release::Settled { center } => {
+                self.follow(Some(center), len);
+                None
+            }
+            Release::Idle | Release::InertiaStarted => None,
         }
     }
 
     /// Scrolls the viewport by `steps` rows in `direction` (-1 is up).
     pub fn wheel(&mut self, direction: i32, steps: usize, len: usize) {
         self.reveal = Reveal::None;
-        self.viewport.apply_wheel(direction, steps, len);
+        let center = self.viewport.apply_wheel(direction, steps, len);
+        self.follow(Some(center), len);
     }
 
     /// Advances a fling by one tick, returning whether the viewport moved.
     pub fn tick(&mut self, len: usize) -> bool {
-        self.viewport.tick_inertia(len) == InertiaTick::Moved
+        match self.viewport.tick_inertia(len) {
+            InertiaTick::Moved => true,
+            InertiaTick::Stopped { center } => {
+                self.follow(Some(center), len);
+                false
+            }
+            InertiaTick::Inactive | InertiaTick::Tickless => false,
+        }
     }
 
     /// Whether a fling is in progress.
@@ -202,7 +251,7 @@ impl ListView {
     ) {
         self.layout(area, len);
         let line = self.viewport.line();
-        let hovered = panel::hovered_row(look.mouse, area, line).filter(|&i| i < len);
+        let hovered = hovered_row(look.mouse, area, line).filter(|&i| i < len);
         let width = area.width.saturating_sub(1);
         let end = (line + area.height as usize).min(len);
         let items: Vec<ListItem> = (line..end)
@@ -214,21 +263,14 @@ impl ListView {
                     width,
                 });
                 if hovered == Some(index) && !selected {
-                    for span in &mut built.spans {
-                        span.style = span.style.add_modifier(Modifier::UNDERLINED);
-                    }
+                    underline(&mut built.spans);
                 }
                 ListItem::new(built)
             })
             .collect();
         frame.render_widget(List::new(items), area);
-        self.viewport.render_scrollbar(
-            frame,
-            area,
-            len,
-            look.scrollbar.track,
-            look.scrollbar.thumb,
-        );
+        self.viewport
+            .render_scrollbar(frame, area, len, &look.scrollbar);
     }
 }
 
@@ -239,7 +281,7 @@ pub(crate) struct ListLook {
     pub mouse: Option<(u16, u16)>,
     /// Whether the list has focus, which shows its selection.
     pub focused: bool,
-    pub scrollbar: ScrollbarColors,
+    pub scrollbar: ScrollbarLook<'static>,
 }
 
 impl ListLook {
@@ -247,30 +289,14 @@ impl ListLook {
         Self {
             mouse,
             focused,
-            scrollbar: ScrollbarColors::new(palette),
-        }
-    }
-}
-
-/// The colours of a list's scrollbar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScrollbarColors {
-    pub track: Color,
-    pub thumb: Color,
-}
-
-impl ScrollbarColors {
-    pub fn new(palette: &Palette) -> Self {
-        Self {
-            track: palette.colors.general.dim,
-            thumb: palette.colors.library.track_name_playing,
+            scrollbar: ScrollbarLook::new(palette),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 
     use super::*;
 
@@ -301,14 +327,7 @@ mod tests {
     }
 
     fn look(mouse: Option<(u16, u16)>) -> ListLook {
-        ListLook {
-            mouse,
-            focused: true,
-            scrollbar: ScrollbarColors {
-                track: Color::Reset,
-                thumb: Color::Reset,
-            },
-        }
+        ListLook::new(&Palette::default(), mouse, true)
     }
 
     fn row_y(row: u16) -> u16 {
@@ -321,13 +340,15 @@ mod tests {
         draw(&mut list, None);
         list.press(AREA, LEN, AREA.x + 1, row_y(2));
         assert_eq!(list.selected(), 2);
-        assert_eq!(list.release(), Some(2));
+        assert_eq!(list.release(LEN), Some(2));
         // A release without a press activates nothing.
-        assert_eq!(list.release(), None);
+        assert_eq!(list.release(LEN), None);
     }
 
+    /// A content drag scrolls rather than activating, and selects the row
+    /// under the cursor as it goes.
     #[test]
-    fn a_drag_scrolls_instead_of_activating() {
+    fn a_drag_scrolls_and_selects_the_row_under_the_cursor() {
         let mut list = ListView::new();
         list.select(20, LEN);
         draw(&mut list, None);
@@ -335,9 +356,12 @@ mod tests {
         list.press(AREA, LEN, AREA.x + 1, row_y(3));
         list.drag(AREA, LEN, AREA.x + 1, row_y(1));
         assert_eq!(list.viewport.line(), line + 2);
-        assert_eq!(list.release(), None);
+        assert_eq!(list.selected(), line + 2 + 1);
+        assert_eq!(list.release(LEN), None);
     }
 
+    /// A scrollbar press jumps there and a scrollbar drag follows the
+    /// cursor, with the selection at the middle of the viewport.
     #[test]
     fn a_scrollbar_press_jumps_and_drags() {
         let mut list = ListView::new();
@@ -345,22 +369,27 @@ mod tests {
         let x = AREA.right() - 1;
         list.press(AREA, LEN, x, AREA.bottom() - 1);
         assert!(list.viewport.line() > 0);
+        assert_eq!(list.selected(), list.viewport.center());
         list.drag(AREA, LEN, x - 5, AREA.y);
         assert_eq!(list.viewport.line(), 0);
-        assert_eq!(list.release(), None);
+        assert_eq!(list.selected(), list.viewport.center());
+        assert_eq!(list.release(LEN), None);
     }
 
+    /// The wheel scrolls the viewport, and the selection snaps to the row
+    /// at its middle, as in the library.
     #[test]
-    fn the_wheel_scrolls_the_viewport_not_the_selection() {
+    fn the_wheel_snaps_the_selection_to_the_middle_of_the_viewport() {
         let mut list = ListView::new();
         draw(&mut list, None);
         list.wheel(1, 4, LEN);
         assert_eq!(list.viewport.line(), 4);
-        assert_eq!(list.selected(), 0);
+        assert_eq!(list.selected(), 4 + AREA.height as usize / 2);
         assert_eq!(draw(&mut list, None)[0], "row 4");
         // The wheel stops at the end.
         list.wheel(1, 100, LEN);
         assert_eq!(list.viewport.line(), LEN - AREA.height as usize);
+        assert_eq!(list.selected(), list.viewport.center());
     }
 
     #[test]

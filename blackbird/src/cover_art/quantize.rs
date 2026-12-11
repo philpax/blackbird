@@ -40,21 +40,25 @@ pub(super) fn image_aspect_ratio(data: &[u8]) -> Option<f64> {
     Some(h as f64 / w as f64)
 }
 
-/// Computes a variable-size grid of averaged colours from image data.
-pub fn compute_art_grid(image_data: &[u8], cols: usize, rows: usize) -> ArtColorGrid {
+/// Computes a variable-size grid of averaged colours from image data. Fails
+/// when the data doesn't decode to a non-empty image, so that callers can
+/// record the failure rather than cache a placeholder as the art.
+pub fn compute_art_grid(
+    image_data: &[u8],
+    cols: usize,
+    rows: usize,
+) -> Result<ArtColorGrid, String> {
     if cols == 0 || rows == 0 {
-        return ArtColorGrid::empty(cols, rows);
+        return Ok(ArtColorGrid::empty(cols, rows));
     }
 
-    let Ok(img) = image::load_from_memory(image_data) else {
-        return ArtColorGrid::empty(cols, rows);
-    };
+    let img = image::load_from_memory(image_data).map_err(|e| e.to_string())?;
 
     let rgb = img.to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
 
     if w == 0 || h == 0 {
-        return ArtColorGrid::empty(cols, rows);
+        return Err("the image is empty".to_string());
     }
 
     let mut grid = vec![vec![Color::DarkGray; cols]; rows];
@@ -92,5 +96,16 @@ pub fn compute_art_grid(image_data: &[u8], cols: usize, rows: usize) -> ArtColor
         }
     }
 
-    ArtColorGrid { colors: grid }
+    Ok(ArtColorGrid { colors: grid })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Undecodable bytes are an error, not a placeholder grid.
+    #[test]
+    fn undecodable_bytes_fail() {
+        assert!(compute_art_grid(&[1, 2, 3, 4], 4, 4).is_err());
+    }
 }

@@ -240,16 +240,27 @@ impl TrackDisplayDetails {
     pub fn artist(&self) -> &str {
         self.track_artist.as_deref().unwrap_or(&self.album_artist)
     }
+
+    /// The track artist, when it isn't the album artist (see
+    /// [`distinct_artist`]).
+    pub fn distinct_track_artist(&self) -> Option<&str> {
+        distinct_artist(self.track_artist.as_deref(), &self.album_artist)
+    }
 }
 impl std::fmt::Display for TrackDisplayDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let artist = self.artist();
-        write!(f, "{} - {}", artist, self.track_title)?;
-        if artist != self.album_artist {
-            write!(f, " ({})", self.album_artist)?;
+        match self.distinct_track_artist() {
+            Some(artist) => write!(f, "{artist} - {} ({})", self.track_title, self.album_artist),
+            None => write!(f, "{} - {}", self.album_artist, self.track_title),
         }
-        Ok(())
     }
+}
+
+/// The track artist worth showing beside a track's title: `track_artist`
+/// when it is set and differs from `album_artist`, which is shown with the
+/// album already.
+pub fn distinct_artist<'a>(track_artist: Option<&'a str>, album_artist: &str) -> Option<&'a str> {
+    track_artist.filter(|artist| *artist != album_artist)
 }
 
 pub struct LogicArgs {
@@ -653,7 +664,26 @@ impl Logic {
     /// `lyrics_loaded_tx`. `None` is delivered if the track has no lyrics or
     /// the fetch fails, which is reported as a [`LogicError`]. A request for
     /// a track whose lyrics are already being fetched is skipped.
+    ///
+    /// Lyrics come from the OpenSubsonic `songLyrics` extension. Once the
+    /// server's extensions are known not to include it, `None` is delivered
+    /// without a request, so a server without lyrics doesn't report a
+    /// failure for every track.
     pub fn request_lyrics(&self, track_id: &TrackId) {
+        if !may_support(
+            self.read_state().open_subsonic_extensions.as_deref(),
+            LYRICS_EXTENSION,
+        ) {
+            deliver(
+                &self.lyrics_loaded_tx,
+                LyricsData {
+                    track_id: track_id.clone(),
+                    lyrics: None,
+                },
+                "lyrics",
+            );
+            return;
+        }
         let Some(in_flight) = self.session.lyrics_requests.begin(track_id.clone()) else {
             return;
         };
@@ -707,7 +737,13 @@ impl Logic {
         let similar_songs_loaded_tx = self.similar_songs_loaded_tx.clone();
 
         self.spawn(async move {
-            let endpoint = similar_endpoint_for(&tasks.read_state().open_subsonic_extensions);
+            let endpoint = similar_endpoint_for(
+                tasks
+                    .read_state()
+                    .open_subsonic_extensions
+                    .as_deref()
+                    .unwrap_or_default(),
+            );
             let client = &tasks.client;
             let result = match endpoint {
                 SimilarEndpoint::SonicSimilarTracks => {
@@ -811,6 +847,16 @@ pub(crate) enum SimilarEndpoint {
     /// The classic `getSimilarSongs` endpoint, which takes a song ID (unlike
     /// `getSimilarSongs2`, which takes an artist ID).
     SimilarSongs,
+}
+
+/// The OpenSubsonic extension that provides `getLyricsBySongId`.
+const LYRICS_EXTENSION: &str = "songLyrics";
+
+/// Whether the server may support the extension `name`, given its
+/// advertised `extensions`: it does if it advertises it, and it may while
+/// its extensions aren't known yet.
+fn may_support(extensions: Option<&[bs::OpenSubsonicExtension]>, name: &str) -> bool {
+    extensions.is_none_or(|extensions| extensions.iter().any(|e| e.name == name))
 }
 
 /// Selects the similar-songs endpoint based on the server's advertised
@@ -1302,7 +1348,7 @@ mod tests {
         let new_server = MockServer::never_responding();
         {
             let mut st = logic.write_state();
-            st.open_subsonic_extensions = vec![extension("sonicSimilarity")];
+            st.open_subsonic_extensions = Some(vec![extension("sonicSimilarity")]);
             st.server_unreachable = Some("offline".into());
             st.library_load_error = Some("offline".into());
             st.playback_mode = PlaybackMode::Shuffle;
@@ -1316,7 +1362,7 @@ mod tests {
         });
 
         let st = logic.read_state();
-        assert!(st.open_subsonic_extensions.is_empty());
+        assert!(st.open_subsonic_extensions.is_none());
         assert!(st.server_unreachable.is_none());
         assert!(st.library_load_error.is_none());
         // Settings survive the switch.
@@ -1345,6 +1391,28 @@ mod tests {
             .filter(|e| *e == "getLyricsBySongId")
             .count();
         assert_eq!(fetches, 2);
+    }
+
+    /// A server whose extensions don't include lyrics isn't asked for them,
+    /// so it doesn't report a failure for every track played.
+    #[test]
+    fn lyrics_are_not_fetched_from_a_server_without_the_extension() {
+        let server = MockServer::spawn();
+        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
+        logic.write_state().open_subsonic_extensions = Some(vec![extension("sonicSimilarity")]);
+
+        logic.request_lyrics(&TrackId("t".into()));
+        let delivered = receivers
+            .lyrics_loaded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the lyrics delivery should arrive");
+        assert!(delivered.lyrics.is_none());
+        assert!(
+            !server
+                .hit_endpoints()
+                .iter()
+                .any(|e| e == "getLyricsBySongId")
+        );
     }
 
     fn extension(name: &str) -> bs::OpenSubsonicExtension {
@@ -1402,7 +1470,7 @@ mod tests {
         let server = MockServer::spawn();
         server.respond(endpoint, fields);
         let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
-        logic.write_state().open_subsonic_extensions = extensions;
+        logic.write_state().open_subsonic_extensions = Some(extensions);
         (logic, receivers.similar_songs_loaded_rx, server)
     }
 

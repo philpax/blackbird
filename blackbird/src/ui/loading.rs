@@ -22,17 +22,17 @@ const BIRD: char = '\u{02EC}';
 /// Base positions of each bird in the flock, as (x, y) offsets from center.
 /// Spread across roughly 20 columns x 5 rows to form a loose V-shape.
 const FLOCK: &[(i16, i16)] = &[
-    (0, -2),  // lead bird
-    (-3, -1), // left wing, row 1
-    (3, -1),  // right wing, row 1
-    (-6, 0),  // left wing, row 2
-    (6, 0),   // right wing, row 2
-    (-9, 1),  // left wing, row 3
-    (9, 1),   // right wing, row 3
-    (-5, 1),  // inner left
-    (5, 1),   // inner right
-    (-8, 2),  // trailing left
-    (8, 2),   // trailing right
+    (0, -2),  // lead bird.
+    (-3, -1), // left wing, row 1.
+    (3, -1),  // right wing, row 1.
+    (-6, 0),  // left wing, row 2.
+    (6, 0),   // right wing, row 2.
+    (-9, 1),  // left wing, row 3.
+    (9, 1),   // right wing, row 3.
+    (-5, 1),  // inner left.
+    (5, 1),   // inner right.
+    (-8, 2),  // trailing left.
+    (8, 2),   // trailing right.
 ];
 
 /// 8-entry sine lookup table for gentle wave motion.

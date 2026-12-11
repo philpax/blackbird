@@ -3,9 +3,9 @@
 //! [`FrameLayout::compute`] plans the whole screen at the start of each draw,
 //! and the result is kept on the app. Every draw function takes its rect from
 //! it, and every mouse event is hit-tested against it, so a click always acts
-//! on what the user saw. Geometry that is only known while drawing (which
-//! library line is at the top, how tall each settings row is) is written back
-//! into [`RowMaps`] by the draw that knows it.
+//! on what the user saw. Geometry that is only known while drawing (how
+//! tall each settings row is) is written back into [`RowMaps`] by the draw
+//! that knows it; the library keeps the geometry of its last draw itself.
 //!
 //! The clickable parts of the screen are kept as regions in drawing order;
 //! [`FrameLayout::hit`] returns the topmost region under a point, which is
@@ -13,7 +13,7 @@
 //! the playback mode dropdown) precedence over everything beneath them.
 
 use blackbird_client_shared::config::{SidebarComponent, SidebarPosition};
-use blackbird_core::{PlaybackMode, PlaybackState};
+use blackbird_core::PlaybackState;
 use ratatui::{
     layout::{Position, Rect},
     widgets::Block,
@@ -28,11 +28,12 @@ use crate::{
 use super::{
     album_art_overlay,
     help_bar::{self, HelpBar},
-    layout::{self, ContentLayout, MainLayout, SIDEBAR_DRAG_TOLERANCE},
-    now_playing::{self, NowPlayingLayout, TransportButton},
+    layout::{self, ArtColumn, CellMetrics, ContentLayout, MainLayout, SIDEBAR_DRAG_TOLERANCE},
+    now_playing::{Dropdown, NowPlayingLayout, TransportButton},
     scrub_bar::ScrubLayout,
     search,
     sidebar::{self, SidebarSlot},
+    view::ViewId,
 };
 
 /// What the main panel shows.
@@ -82,6 +83,8 @@ pub(crate) struct SidebarColumn {
     /// The content area the column was carved from, which the border drag
     /// measures the new width against.
     pub content: Rect,
+    /// Whether the sidebar has no components, which the column says.
+    pub empty: bool,
 }
 
 /// The settings panel, to the left of the library preview.
@@ -127,9 +130,6 @@ impl ListRows {
 /// knows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RowMaps {
-    /// The library line drawn on the library's first row. The first entry
-    /// can be partly scrolled off, so this is a line, not an entry.
-    pub library_top_line: usize,
     /// The settings list.
     pub settings: ListRows,
 }
@@ -199,6 +199,8 @@ impl Target {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FrameLayout {
     pub size: Rect,
+    /// The terminal's cell geometry, measured for this frame.
+    pub cells: CellMetrics,
     pub main: MainLayout,
     pub content: MainContent,
     /// The main panel's outer rect.
@@ -206,9 +208,10 @@ pub(crate) struct FrameLayout {
     /// The main panel's interactive area: inside the frame of a framed
     /// library, else the whole panel.
     pub panel_inner: Rect,
-    /// The list of the main panel, when it shows one other than the
-    /// library: the search results, the queue, or the logs.
-    pub panel_list: Rect,
+    /// The view the main panel shows, if it shows one, and the area the
+    /// view is drawn into: the library, the search results, the queue, or
+    /// the logs.
+    pub main_view: Option<(ViewId, Rect)>,
     pub sidebar: Option<SidebarColumn>,
     /// The sidebar components where they are shown (in the sidebar column,
     /// or as the main panel).
@@ -221,7 +224,7 @@ pub(crate) struct FrameLayout {
     /// The scrub bar row, once the library has loaded.
     pub scrub: Option<ScrubLayout>,
     /// The playback mode dropdown, when open.
-    pub dropdown: Option<Rect>,
+    pub dropdown: Option<Dropdown>,
     /// The album art overlay, when open.
     pub overlay: Option<Rect>,
     /// The quit dialog, when open.
@@ -234,11 +237,12 @@ pub(crate) struct FrameLayout {
 
 impl FrameLayout {
     /// Plans the frame for the app's current state in a terminal of `size`.
-    pub fn compute(app: &App, size: Rect) -> Self {
+    pub fn compute(app: &App, size: Rect, cells: CellMetrics) -> Self {
         let main = layout::split_main(size);
         let is_loading = !app.logic.has_loaded_all_tracks();
         let focus = app.focus();
         let sidebar_settings = app.config.sidebar();
+        let empty_sidebar = sidebar_settings.components().is_empty();
 
         let split = if sidebar_settings.enabled && !is_loading {
             layout::split_content_with_sidebar(
@@ -261,6 +265,7 @@ impl FrameLayout {
                 border,
                 position: sidebar_settings.position,
                 content: main.content,
+                empty: empty_sidebar,
             });
 
         let settings = (focus == FocusedPanel::Settings).then(|| SettingsColumn {
@@ -287,9 +292,7 @@ impl FrameLayout {
             FocusedPanel::Library => MainContent::Library { framed },
             FocusedPanel::Settings => MainContent::LibraryPreview { framed },
             FocusedPanel::Sidebar if framed => MainContent::Library { framed },
-            FocusedPanel::Sidebar if sidebar_settings.components().is_empty() => {
-                MainContent::EmptySidebar
-            }
+            FocusedPanel::Sidebar if empty_sidebar => MainContent::EmptySidebar,
             FocusedPanel::Sidebar => MainContent::Sidebar,
             FocusedPanel::Search => MainContent::Search,
             FocusedPanel::Queue => MainContent::Queue,
@@ -324,10 +327,19 @@ impl FrameLayout {
             ),
             _ => panel,
         };
-        let panel_list = match content {
-            MainContent::Search => search::results_rect(panel),
-            MainContent::Queue | MainContent::Logs => Block::bordered().inner(panel),
-            _ => Rect::default(),
+        let main_view = match content {
+            MainContent::Library { .. } | MainContent::EmptySidebar => {
+                Some((ViewId::Library, panel_inner))
+            }
+            MainContent::Search => Some((ViewId::Search, search::results_rect(panel))),
+            MainContent::Queue => Some((ViewId::Queue, Block::bordered().inner(panel))),
+            MainContent::Logs => Some((ViewId::Logs, Block::bordered().inner(panel))),
+            // The preview beside settings is display-only, the loading
+            // screen hides the library, and the sidebar panel's components
+            // are views of their own.
+            MainContent::LibraryPreview { .. } | MainContent::Loading | MainContent::Sidebar => {
+                None
+            }
         };
 
         let components_area = match (sidebar, content) {
@@ -351,29 +363,28 @@ impl FrameLayout {
             .unwrap_or_default();
 
         let is_playing = app.logic.get_playback_state() == PlaybackState::Playing;
-        let now_playing = (!is_loading && app.logic.get_track_display_details().is_some())
-            .then(|| NowPlayingLayout::new(main.now_playing, is_playing));
+        let bar = NowPlayingLayout::new(main.now_playing, ArtColumn::thumbnail(cells), is_playing);
+        let now_playing =
+            (!is_loading && app.logic.get_track_display_details().is_some()).then_some(bar);
         let scrub = (!is_loading).then(|| ScrubLayout::new(app, main.scrub_bar));
 
-        let dropdown = app.playback_mode_dropdown.then(|| {
-            let transport = NowPlayingLayout::new(main.now_playing, is_playing).transport;
-            now_playing::playback_mode_dropdown_rect(transport, main.now_playing)
-        });
+        let dropdown = app.playback_mode_dropdown.then_some(bar.dropdown);
         let overlay = app.album_art_overlay.as_ref().map(|overlay| {
             let aspect_ratio = app
                 .cover_art_cache
                 .aspect_ratio(Some(&overlay.cover_art_id));
-            layout::overlay_rect(size, aspect_ratio)
+            layout::overlay_rect(main.content, aspect_ratio, cells)
         });
         let quit_dialog = app.quit_confirming.then(|| super::quit_dialog_rect(size));
 
         let mut frame = Self {
             size,
+            cells,
             main,
             content,
             panel,
             panel_inner,
-            panel_list,
+            main_view,
             sidebar,
             sidebar_components,
             settings,
@@ -454,26 +465,11 @@ impl FrameLayout {
             regions.push((scrub.volume, Target::Volume));
         }
         if let Some(np) = self.now_playing {
-            let info = np.track_info;
-            let row = |y: u16| {
-                Rect {
-                    y,
-                    height: 1,
-                    ..info
-                }
-                .intersection(info)
-            };
             regions.push((np.album_art, Target::AlbumArt));
-            regions.push((row(info.y), Target::TrackInfo));
-            regions.push((row(info.y + 1), Target::AlbumInfo));
-            regions.push((
-                Rect::new(info.x, info.y, 1, 1).intersection(info),
-                Target::TrackHeart,
-            ));
-            regions.push((
-                Rect::new(info.x, info.y + 1, 1, 1).intersection(info),
-                Target::AlbumHeart,
-            ));
+            regions.push((np.track_row, Target::TrackInfo));
+            regions.push((np.album_row, Target::AlbumInfo));
+            regions.push((NowPlayingLayout::heart(np.track_row), Target::TrackHeart));
+            regions.push((NowPlayingLayout::heart(np.album_row), Target::AlbumHeart));
             for (rect, button) in np.buttons {
                 regions.push((rect, Target::Transport(button)));
             }
@@ -486,16 +482,9 @@ impl FrameLayout {
             ));
         }
 
-        if let Some(rect) = self.dropdown {
+        if let Some(dropdown) = self.dropdown {
             regions.push((self.size, Target::DismissDropdown));
-            let inner = Rect::new(
-                rect.x + 1,
-                rect.y + 1,
-                rect.width.saturating_sub(2),
-                rect.height.saturating_sub(2),
-            );
-            for i in 0..PlaybackMode::ALL.len().min(inner.height as usize) {
-                let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+            for (i, row) in dropdown.rows() {
                 regions.push((row, Target::DropdownItem(i)));
             }
         }
@@ -519,6 +508,17 @@ impl FrameLayout {
             .rev()
             .find(|(rect, _)| rect.contains(position))
             .map(|(_, target)| *target)
+    }
+
+    /// The area view `id` was drawn into, if it is on screen.
+    pub fn view_area(&self, id: ViewId) -> Option<Rect> {
+        match id {
+            ViewId::Component(component) => self.sidebar_slot(component).map(|slot| slot.inner),
+            _ => self
+                .main_view
+                .filter(|(main, _)| *main == id)
+                .map(|(_, area)| area),
+        }
     }
 
     /// Where sidebar component `component` is shown, if it is.
@@ -566,7 +566,7 @@ mod tests {
     fn settings_panel_shrinks_the_library_preview() {
         let mut app = test_app();
         app.set_focus(FocusedPanel::Settings);
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let settings = layout.settings.expect("settings should be open").rect;
         assert_eq!(settings.width, 40);
         assert_eq!(settings.x, 0);
@@ -585,7 +585,7 @@ mod tests {
         app.config.sidebar_mut().enabled = true;
         app.config.sidebar_mut().position = SidebarPosition::Left;
         app.set_focus(FocusedPanel::Settings);
-        let layout = FrameLayout::compute(&app, Rect::new(0, 0, 160, 30));
+        let layout = FrameLayout::compute(&app, Rect::new(0, 0, 160, 30), CellMetrics::default());
         let column = layout.sidebar.expect("sidebar should be shown");
         let settings = layout.settings.expect("settings should be open").rect;
         // [sidebar][border][settings][preview].
@@ -601,7 +601,7 @@ mod tests {
         let mut app = test_app();
         app.config.layout_mut().show_inline_lyrics = true;
         inject_synced_lyrics(&mut app, "t1");
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let inline = layout.inline_lyrics.expect("inline lyrics should show");
         assert_eq!(inline.height, INLINE_LYRICS_HEIGHT);
         assert_eq!(inline.y, layout.panel.bottom());
@@ -612,23 +612,29 @@ mod tests {
 
         // Only beside the library: not over search.
         app.set_focus(FocusedPanel::Search);
-        assert_eq!(FrameLayout::compute(&app, SIZE).inline_lyrics, None);
+        assert_eq!(
+            FrameLayout::compute(&app, SIZE, CellMetrics::default()).inline_lyrics,
+            None
+        );
 
         // Not without synced lyrics.
         let mut app = test_app();
         app.config.layout_mut().show_inline_lyrics = true;
-        assert_eq!(FrameLayout::compute(&app, SIZE).inline_lyrics, None);
+        assert_eq!(
+            FrameLayout::compute(&app, SIZE, CellMetrics::default()).inline_lyrics,
+            None
+        );
     }
 
     #[test]
     fn the_quit_dialog_owns_every_click() {
         let mut app = test_app();
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let (x, y) = center(layout.panel_inner);
         assert_eq!(layout.hit(x, y), Some(Target::MainPanel));
 
         app.quit_confirming = true;
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let dialog = layout.quit_dialog.expect("quit dialog should be open");
         assert_eq!(layout.hit(dialog.x, dialog.y), Some(Target::QuitDialog));
         // The panel, the scrub bar, and the help bar beneath it are covered.
@@ -649,7 +655,7 @@ mod tests {
             "artist",
             "album",
         ));
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let overlay = layout.overlay.expect("overlay should be open");
         assert_eq!(
             layout.hit(overlay.x + 1, overlay.y + 1),
@@ -664,8 +670,8 @@ mod tests {
 
         let mut app = test_app();
         app.playback_mode_dropdown = true;
-        let layout = FrameLayout::compute(&app, SIZE);
-        let dropdown = layout.dropdown.expect("dropdown should be open");
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
+        let dropdown = layout.dropdown.expect("dropdown should be open").rect;
         assert_eq!(
             layout.hit(dropdown.x + 1, dropdown.y + 2),
             Some(Target::DropdownItem(1))
@@ -684,7 +690,7 @@ mod tests {
         let mut app = test_app();
         app.config.sidebar_mut().enabled = true;
         app.logic.set_has_loaded_all_tracks(false);
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         assert_eq!(layout.content, MainContent::Loading);
         assert_eq!(layout.sidebar, None);
         assert_eq!(layout.scrub, None);
@@ -701,7 +707,7 @@ mod tests {
         let mut app = test_app();
         app.config.sidebar_mut().set_components(Vec::new());
         app.set_focus(FocusedPanel::Sidebar);
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         assert_eq!(layout.content, MainContent::EmptySidebar);
         let (x, y) = center(layout.panel_inner);
         assert_eq!(layout.hit(x, y), Some(Target::MainPanel));
@@ -715,7 +721,7 @@ mod tests {
         app.config
             .sidebar_mut()
             .set_components(vec![SidebarComponent::Lyrics, SidebarComponent::Queue]);
-        let layout = FrameLayout::compute(&app, SIZE);
+        let layout = FrameLayout::compute(&app, SIZE, CellMetrics::default());
         let column = layout.sidebar.expect("sidebar should be shown");
         let second = layout.sidebar_components[1].rect;
         let x = column.area.x + column.area.width / 2;

@@ -47,13 +47,17 @@ impl LyricsState {
     /// lyrics in the sidebar, or the lyrics panel open). This keeps the shared
     /// state independent of the display configuration.
     pub fn on_track_started(&mut self, track_id: &TrackId, request_lyrics: bool) -> bool {
-        if !request_lyrics {
-            return false;
+        if request_lyrics {
+            self.start_fetch(track_id);
         }
+        request_lyrics
+    }
+
+    /// Marks a fetch for `track_id` as in flight, dropping the lyrics shown.
+    fn start_fetch(&mut self, track_id: &TrackId) {
         self.track_id = Some(track_id.clone());
         self.loading = true;
         self.data = None;
-        true
     }
 
     /// Called when lyrics data has been loaded from the server.
@@ -64,20 +68,14 @@ impl LyricsState {
         }
     }
 
-    /// Called when the lyrics panel is opened. Returns `true` if
-    /// `Logic::request_lyrics` should be called (i.e. no data is already
-    /// loaded or loading for the current track).
-    pub fn on_panel_opened(&mut self, playing_track_id: Option<&TrackId>) -> bool {
-        let Some(playing_id) = playing_track_id else {
-            return false;
-        };
-        // Already loaded or loading for this track.
+    /// Called when the lyrics panel is opened while `playing_id` plays.
+    /// Returns `true` if `Logic::request_lyrics` should be called (i.e. no
+    /// data is already loaded or loading for the track).
+    pub fn on_panel_opened(&mut self, playing_id: &TrackId) -> bool {
         if self.track_id.as_ref() == Some(playing_id) {
             return false;
         }
-        self.track_id = Some(playing_id.clone());
-        self.loading = true;
-        self.data = None;
+        self.start_fetch(playing_id);
         true
     }
 

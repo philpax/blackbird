@@ -35,6 +35,7 @@ use super::{
     frame_layout::ListRows,
     framed_block,
     palette::{Palette, hsv_color},
+    text_input::TextInput,
 };
 
 /// What handling an action did, for the caller to apply its side effects.
@@ -42,15 +43,8 @@ use super::{
 pub(crate) enum SettingsOutcome {
     /// The panel asked to close.
     Close,
-    /// The config may have been edited (in memory); `server_changed` is set
-    /// when a server setting changed, which needs a library reload.
-    Edited { server_changed: bool },
-}
-
-impl SettingsOutcome {
-    const UNCHANGED: Self = Self::Edited {
-        server_changed: false,
-    };
+    /// The panel stays open, and the config may have been edited in memory.
+    Open,
 }
 
 /// The default config, which every field's default comes from.
@@ -327,15 +321,11 @@ struct Section {
 }
 
 impl Section {
-    /// Resets every field of the section, returning whether a field that
-    /// needs a library reload changed.
-    fn reset(&self, config: &mut Config) -> bool {
-        let mut reload = false;
+    /// Resets every field of the section.
+    fn reset(&self, config: &mut Config) {
         for field in &self.fields {
-            reload |= field.reloads && !field.is_default(config);
             field.reset(config);
         }
-        reload
     }
 }
 
@@ -343,7 +333,7 @@ impl Section {
 fn sections() -> Vec<Section> {
     let mut sections = vec![
         Section {
-            title: "Server (changes reload library)",
+            title: "Server",
             fields: vec![
                 Field::text("Base URL", access!(shared.server.base_url)).reloading(),
                 Field::text("Username", access!(shared.server.username)).reloading(),
@@ -496,8 +486,8 @@ enum Editing {
     /// Typing into a text or number field; `error` is why the last commit
     /// was refused.
     Text {
-        buffer: String,
-        error: Option<String>,
+        input: TextInput,
+        error: Option<InvalidNumber>,
     },
     /// Adjusting a colour.
     Color {
@@ -707,8 +697,14 @@ fn render_row(
     let (s, f) = match row {
         Row::Spacer => return Text::from(Line::from("")),
         Row::Header(s) => {
+            let section = &state.sections[s];
+            let reloads = if section.fields.iter().any(|field| field.reloads) {
+                " (changes reload library)"
+            } else {
+                ""
+            };
             return Text::from(Line::from(Span::styled(
-                format!("── {} ──", state.sections[s].title),
+                format!("── {}{reloads} ──", section.title),
                 Style::default()
                     .fg(look.header)
                     .add_modifier(Modifier::BOLD),
@@ -729,12 +725,9 @@ fn render_row(
                 label_style,
             ))]
         }
-        (_, Some(Editing::Text { buffer, error })) => {
-            let mut spans = vec![
-                Span::styled(format!("{label}: "), label_style),
-                Span::styled(buffer.clone(), look.highlighted(true)),
-                Span::styled("_", look.highlighted(true)),
-            ];
+        (_, Some(Editing::Text { input, error })) => {
+            let mut spans = vec![Span::styled(format!("{label}: "), label_style)];
+            spans.extend(input.spans(look.highlighted(true), look.highlighted(true)));
             if let Some(error) = error {
                 spans.push(Span::styled(
                     format!(" ({error})"),
@@ -833,9 +826,18 @@ fn render_row(
 pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
     match handle_key(&mut app.settings, &mut app.config, action) {
         SettingsOutcome::Close => app.set_focus(FocusedPanel::Library),
-        SettingsOutcome::Edited { server_changed } => app.apply_config_changes(server_changed),
+        SettingsOutcome::Open => apply(app),
     }
     Handled::Yes
+}
+
+/// Applies what the panel may have edited. Settings are saved when the
+/// panel closes, but a changed server is saved at once, as it reloads the
+/// library.
+fn apply(app: &mut App) {
+    if app.apply_config_changes() {
+        app.save();
+    }
 }
 
 /// Handles `action` in the settings panel, editing `config` in memory.
@@ -860,46 +862,37 @@ fn navigate(state: &mut SettingsState, config: &mut Config, action: Action) -> S
         Action::Select => return activate(state, config),
         Action::ResetField => {
             if let Some((_, field)) = state.selected() {
-                let server_changed = field.reloads && !field.is_default(config);
                 field.reset(config);
-                return SettingsOutcome::Edited { server_changed };
             }
         }
         Action::ResetSection => {
             if let Some((section, _)) = state.selected() {
-                return SettingsOutcome::Edited {
-                    server_changed: section.reset(config),
-                };
+                section.reset(config);
             }
         }
         _ => {}
     }
-    SettingsOutcome::UNCHANGED
+    SettingsOutcome::Open
 }
 
 /// Activates the selected row: a toggle or choice changes at once, and the
 /// other kinds start an edit.
 fn activate(state: &mut SettingsState, config: &mut Config) -> SettingsOutcome {
     let Some((_, field)) = state.selected() else {
-        return SettingsOutcome::UNCHANGED;
+        return SettingsOutcome::Open;
     };
-    let reloads = field.reloads;
     let editing = match &field.kind {
         Kind::Toggle(access) => {
             let value = !*access.get(config);
             access.set(config, value);
-            return SettingsOutcome::Edited {
-                server_changed: reloads,
-            };
+            return SettingsOutcome::Open;
         }
         Kind::Choice(choice) => {
             choice.cycle(config);
-            return SettingsOutcome::Edited {
-                server_changed: reloads,
-            };
+            return SettingsOutcome::Open;
         }
         Kind::Text { .. } | Kind::Number(_) => Editing::Text {
-            buffer: field.typed_text(config).unwrap_or_default(),
+            input: TextInput::new(field.typed_text(config).unwrap_or_default()),
             error: None,
         },
         Kind::Color(_) => Editing::Color {
@@ -911,7 +904,7 @@ fn activate(state: &mut SettingsState, config: &mut Config) -> SettingsOutcome {
         },
     };
     state.editing = editing;
-    SettingsOutcome::UNCHANGED
+    SettingsOutcome::Open
 }
 
 /// Handles `action` while the selected row is being edited.
@@ -924,74 +917,55 @@ fn edit(state: &mut SettingsState, config: &mut Config, action: Action) -> Setti
     } = state;
     let Some(Row::Field(s, f)) = rows.get(*selected_index) else {
         *editing = Editing::None;
-        return SettingsOutcome::UNCHANGED;
+        return SettingsOutcome::Open;
     };
     let field = &sections[*s].fields[*f];
-    let (ended, outcome) = match (&field.kind, &mut *editing) {
-        (kind, Editing::Text { buffer, error }) => {
-            edit_text(field, kind, buffer, error, config, action)
+    let ended = match (&field.kind, &mut *editing) {
+        (kind, Editing::Text { input, error }) => edit_text(kind, input, error, config, action),
+        (Kind::Color(info), Editing::Color { component }) => {
+            edit_color(info, component, config, action)
         }
-        (Kind::Color(info), Editing::Color { component }) => (
-            edit_color(info, component, config, action),
-            SettingsOutcome::UNCHANGED,
-        ),
-        (Kind::Components, Editing::Components { selected, armed }) => (
-            edit_components(config.sidebar_mut(), selected, armed, action),
-            SettingsOutcome::UNCHANGED,
-        ),
-        _ => (true, SettingsOutcome::UNCHANGED),
+        (Kind::Components, Editing::Components { selected, armed }) => {
+            edit_components(config.sidebar_mut(), selected, armed, action)
+        }
+        _ => true,
     };
     if ended {
         *editing = Editing::None;
     }
-    outcome
+    SettingsOutcome::Open
 }
 
-/// Handles `action` while typing into `field`, returning whether the edit
-/// ended. A number that doesn't parse is refused with an `error`, and the
-/// edit stays open.
+/// Handles `action` while typing into a field of `kind`, returning whether
+/// the edit ended. A number that doesn't parse is refused with an `error`,
+/// and the edit stays open.
 fn edit_text(
-    field: &Field,
     kind: &Kind,
-    buffer: &mut String,
-    error: &mut Option<String>,
+    input: &mut TextInput,
+    error: &mut Option<InvalidNumber>,
     config: &mut Config,
     action: Action,
-) -> (bool, SettingsOutcome) {
+) -> bool {
     match action {
-        Action::Back => return (true, SettingsOutcome::UNCHANGED),
-        Action::Char(c) => {
-            buffer.push(c);
-            *error = None;
-        }
-        Action::DeleteChar => {
-            buffer.pop();
-            *error = None;
-        }
+        Action::Back => return true,
         Action::Select => {
             let committed = match kind {
                 Kind::Text { access, .. } => {
-                    access.set(config, buffer.clone());
+                    access.set(config, input.text().to_string());
                     Ok(())
                 }
-                Kind::Number(number) => number.commit(config, buffer),
+                Kind::Number(number) => number.commit(config, input.text()),
                 Kind::Toggle(_) | Kind::Choice(_) | Kind::Color(_) | Kind::Components => Ok(()),
             };
             match committed {
-                Ok(()) => {
-                    return (
-                        true,
-                        SettingsOutcome::Edited {
-                            server_changed: field.reloads,
-                        },
-                    );
-                }
-                Err(invalid) => *error = Some(invalid.to_string()),
+                Ok(()) => return true,
+                Err(invalid) => *error = Some(invalid),
             }
         }
+        _ if input.edit(action) => *error = None,
         _ => {}
     }
-    (false, SettingsOutcome::UNCHANGED)
+    false
 }
 
 /// Handles `action` while adjusting the colour `info`, returning whether the
@@ -1082,20 +1056,27 @@ fn edit_components(
     false
 }
 
+/// Handles a press at row `y` of the settings panel as it was last drawn,
+/// applying what the press edited.
+pub(crate) fn press(app: &mut App, y: u16) {
+    handle_mouse_click(
+        &mut app.settings,
+        &mut app.config,
+        &app.layout.rows.settings,
+        y,
+    );
+    apply(app);
+}
+
 /// Handles a mouse click at row `y` of the settings list as `rows` was drawn.
 /// Selects the clicked row and activates it (toggles bools, cycles enums,
-/// enters edit mode for text). Returns whether a server setting changed.
-pub(crate) fn handle_mouse_click(
-    state: &mut SettingsState,
-    config: &mut Config,
-    rows: &ListRows,
-    y: u16,
-) -> bool {
+/// enters edit mode for text).
+fn handle_mouse_click(state: &mut SettingsState, config: &mut Config, rows: &ListRows, y: u16) {
     let Some((clicked_index, line)) = rows.item_at(y) else {
-        return false;
+        return;
     };
     if clicked_index >= state.rows.len() {
-        return false;
+        return;
     }
 
     // While the component list is being edited, its row lists the
@@ -1104,7 +1085,7 @@ pub(crate) fn handle_mouse_click(
         && clicked_index == state.selected_index
         && line != 0
     {
-        return false;
+        return;
     }
 
     // Clicking a different row cancels an edit in progress.
@@ -1113,12 +1094,7 @@ pub(crate) fn handle_mouse_click(
     }
 
     state.select_nearest(clicked_index);
-    matches!(
-        handle_key(state, config, Action::Select),
-        SettingsOutcome::Edited {
-            server_changed: true
-        }
-    )
+    handle_key(state, config, Action::Select);
 }
 
 /// Scrolls the settings selection by `delta` rows (used for mouse wheel).
@@ -1131,6 +1107,7 @@ pub fn scroll_selection(state: &mut SettingsState, delta: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_app;
 
     /// The index of the row labelled `label`.
     fn row_of(state: &SettingsState, label: &str) -> usize {
@@ -1200,12 +1177,7 @@ mod tests {
 
         // Lines of the expanded row other than its header do nothing.
         let header_y = rows.area.y + rows.heights[rows.first..list_row].iter().sum::<u16>();
-        assert!(!handle_mouse_click(
-            &mut state,
-            &mut config,
-            &rows,
-            header_y + 1
-        ));
+        handle_mouse_click(&mut state, &mut config, &rows, header_y + 1);
         assert_eq!(state.selected_index, list_row);
         assert!(matches!(state.editing, Editing::Components { .. }));
 
@@ -1215,7 +1187,7 @@ mod tests {
         let below = (list_row + 1..state.rows.len())
             .find(|&i| state.rows[i].is_selectable())
             .unwrap();
-        let _ = handle_mouse_click(&mut state, &mut config, &rows, below_y);
+        handle_mouse_click(&mut state, &mut config, &rows, below_y);
         assert_eq!(state.selected_index, below);
     }
 
@@ -1339,11 +1311,14 @@ mod tests {
         press(&mut state, &mut config, &[Action::Select]);
 
         assert_eq!(config.shared_layout().album_spacing, 1);
-        let Editing::Text { buffer, error } = &state.editing else {
+        let Editing::Text { input, error } = &state.editing else {
             panic!("the edit should stay open");
         };
-        assert_eq!(buffer, "lots");
-        let error = error.as_deref().expect("an error should be shown");
+        assert_eq!(input.text(), "lots");
+        let error = error
+            .as_ref()
+            .expect("an error should be shown")
+            .to_string();
         assert_eq!(error, "enter a number from 0 to 10");
 
         // The error is drawn beside the text.
@@ -1362,7 +1337,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(screen.contains(error), "{screen}");
+        assert!(screen.contains(&error), "{screen}");
 
         // Typing clears the error; a valid number is then taken.
         press(&mut state, &mut config, &typing("x"));
@@ -1428,22 +1403,35 @@ mod tests {
         let mut config = Config::default();
         config.shared.server.username = "someone".into();
         select(&mut state, "Username");
-        let outcome = handle_key(&mut state, &mut config, Action::ResetField);
+        press(&mut state, &mut config, &[Action::ResetField]);
         assert_eq!(
             config.shared.server.username,
             Config::default().shared.server.username
         );
-        // The server changed, so the library reloads.
+    }
+
+    /// Only a real change to the server reloads the library (which leaves
+    /// it unloaded until the new server answers): committing a server field
+    /// without editing it doesn't.
+    #[test]
+    fn only_a_changed_server_reloads_the_library() {
+        let mut app = test_app();
+        app.set_focus(FocusedPanel::Settings);
+        select(&mut app.settings, "Username");
+        for action in [Action::Select, Action::Select] {
+            handle_action(&mut app, action);
+        }
+        assert!(app.logic.has_loaded_all_tracks());
+
+        for action in [Action::Select, Action::Char('x'), Action::Select] {
+            handle_action(&mut app, action);
+        }
+        assert!(!app.logic.has_loaded_all_tracks());
+        // The new server is saved at once.
+        let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
         assert_eq!(
-            outcome,
-            SettingsOutcome::Edited {
-                server_changed: true
-            }
-        );
-        // Resetting it again changes nothing.
-        assert_eq!(
-            handle_key(&mut state, &mut config, Action::ResetField),
-            SettingsOutcome::UNCHANGED
+            saved.shared.server.username,
+            app.config.shared.server.username
         );
     }
 

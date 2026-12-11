@@ -195,6 +195,7 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "serde",
+ "signal-hook",
  "smallvec",
  "smol_str",
  "toml",

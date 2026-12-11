@@ -1,6 +1,5 @@
 //! Cover art drawn into cells: half-block rows from a colour grid, and the
-//! thumbnail widget used by the library's group headers and the now-playing
-//! bar.
+//! art widget every piece of cover art on screen is drawn with.
 
 use std::sync::Arc;
 
@@ -8,12 +7,16 @@ use blackbird_client_shared::cover_art_cache::Resolution;
 use blackbird_core::blackbird_state::CoverArtId;
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Rect, Size},
     style::{Color, Style},
     text::{Line, Span},
     widgets::{Clear, Paragraph},
 };
-use ratatui_image::{Image, protocol::Protocol};
+use ratatui_image::{
+    Image,
+    protocol::Protocol,
+    sliced::{SignedPosition, SlicedImage, SlicedProtocol},
+};
 
 use crate::cover_art::{ArtColorGrid, CoverArtCache};
 
@@ -48,35 +51,102 @@ pub(crate) fn halfblock_row(
         .collect()
 }
 
-/// A cover art thumbnail: the image through a graphics protocol when one is
-/// ready, and its colour grid in half blocks otherwise.
-pub(crate) struct Thumbnail {
-    protocol: Option<Arc<Protocol>>,
+/// The image an [`Art`] draws through a graphics protocol.
+enum ArtImage {
+    /// An image drawn whole, or not at all.
+    Fixed(Arc<Protocol>),
+    /// An image that can be drawn in part, with rows scrolled off its top.
+    Sliced(Arc<SlicedProtocol>),
+}
+
+/// Cover art for one place on screen: the image through a graphics protocol
+/// when one is ready for it, and its colour grid in half blocks otherwise,
+/// decided per image. The library's thumbnails and large art, the
+/// now-playing thumbnail, and the overlay are all drawn by it.
+pub(crate) struct Art {
+    image: Option<ArtImage>,
     colors: Arc<ArtColorGrid>,
 }
 
-impl Thumbnail {
-    /// The thumbnail of `cover_art_id`, requesting what isn't loaded yet.
-    pub fn new(cache: &mut CoverArtCache, cover_art_id: Option<&CoverArtId>) -> Self {
+impl Art {
+    /// The thumbnail of `cover_art_id` in `column`, requesting what isn't
+    /// loaded yet.
+    pub fn thumbnail(
+        cache: &mut CoverArtCache,
+        cover_art_id: Option<&CoverArtId>,
+        column: ArtColumn,
+    ) -> Self {
         Self {
-            protocol: cache.protocol(
-                cover_art_id,
-                Resolution::Library,
-                ArtColumn::thumbnail().size(),
-            ),
+            image: cache
+                .protocol(cover_art_id, Resolution::Library, column.size())
+                .map(ArtImage::Fixed),
             colors: cache.thumbnail_colors(cover_art_id),
         }
     }
 
-    /// Draws the thumbnail into `area`, the thumbnail column's art cells
-    /// (see [`ArtColumn::rect`]), with its first `hidden_rows` rows scrolled
-    /// off above `area`. An image can't be drawn in part, so a partly hidden
-    /// thumbnail is drawn in half blocks.
+    /// The large art of `cover_art_id` in `column`, beside an album's
+    /// tracks, requesting what isn't loaded yet.
+    pub fn large(
+        cache: &mut CoverArtCache,
+        cover_art_id: Option<&CoverArtId>,
+        column: ArtColumn,
+    ) -> Self {
+        let (colors, _loading) = cache.art_grid(
+            cover_art_id,
+            usize::from(column.cols),
+            usize::from(column.rows) * 2,
+            Resolution::Library,
+        );
+        Self {
+            image: cache
+                .sliced_protocol(cover_art_id, column.size())
+                .map(ArtImage::Sliced),
+            colors,
+        }
+    }
+
+    /// The full-resolution art of `cover_art_id` filling `size` cells, as
+    /// the album art overlay shows it, with whether the full resolution is
+    /// still loading.
+    pub fn full(
+        cache: &mut CoverArtCache,
+        cover_art_id: Option<&CoverArtId>,
+        size: Size,
+    ) -> (Self, bool) {
+        let (colors, loading) = cache.art_grid(
+            cover_art_id,
+            usize::from(size.width),
+            usize::from(size.height) * 2,
+            Resolution::Full,
+        );
+        let image = cache
+            .protocol(cover_art_id, Resolution::Full, size)
+            .map(ArtImage::Fixed);
+        (Self { image, colors }, loading)
+    }
+
+    /// Draws the art into `area`, the cells it occupies on screen, with its
+    /// first `hidden_rows` rows scrolled off above `area`. An image that
+    /// can't be drawn in part is drawn in half blocks while partly hidden.
     pub fn draw(&self, frame: &mut Frame, area: Rect, hidden_rows: u16, background: Color) {
-        if let Some(protocol) = self.protocol.as_ref().filter(|_| hidden_rows == 0) {
-            frame.render_widget(Clear, area);
-            frame.render_widget(Image::new(protocol), area);
+        if area.is_empty() {
             return;
+        }
+        match &self.image {
+            Some(ArtImage::Fixed(protocol)) if hidden_rows == 0 => {
+                frame.render_widget(Clear, area);
+                frame.render_widget(Image::new(protocol).allow_clipping(true), area);
+                return;
+            }
+            Some(ArtImage::Sliced(protocol)) => {
+                let position = SignedPosition {
+                    x: 0,
+                    y: -(hidden_rows as i16),
+                };
+                frame.render_widget(SlicedImage::new(protocol, position), area);
+                return;
+            }
+            Some(ArtImage::Fixed(_)) | None => {}
         }
         for row in 0..area.height {
             let spans = halfblock_row(

@@ -1,18 +1,19 @@
-use blackbird_client_shared::cover_art_cache::Resolution;
+//! The album art overlay: a large view of an album's cover art over the
+//! rest of the screen, opened from the library or the now-playing bar.
+
 use blackbird_core::blackbird_state::CoverArtId;
 use ratatui::{
     Frame,
-    layout::{Rect, Size},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
-use ratatui_image::Image;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 
-use super::art::halfblock_row;
+use super::art::Art;
 
 /// State for the album art overlay popup.
 #[derive(Debug, Clone)]
@@ -31,15 +32,15 @@ impl AlbumArtOverlay {
     }
 }
 
-/// The width of the close button, `[X]`.
-const CLOSE_BUTTON_WIDTH: u16 = 3;
+/// The close button, drawn in the overlay's top border.
+const CLOSE_BUTTON: &str = "[X]";
 
 /// The close button's cell range in the top border of the overlay at `rect`.
 pub(crate) fn close_button(rect: Rect) -> Rect {
     Rect::new(
         (rect.x + rect.width).saturating_sub(super::layout::OVERLAY_X_BUTTON_OFFSET),
         rect.y,
-        CLOSE_BUTTON_WIDTH,
+        CLOSE_BUTTON.width() as u16,
         1,
     )
     .intersection(rect)
@@ -62,13 +63,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
     if overlay_rect.width < 2 || overlay_rect.height < super::layout::OVERLAY_BORDER_OVERHEAD {
         return;
     }
-
-    // Art area inside border: subtract 2 for left/right border.
-    let art_cols = (overlay_rect.width - 2) as usize;
-    // Recompute actual art rows based on available height.
-    let actual_art_term_rows =
-        (overlay_rect.height - super::layout::OVERLAY_BORDER_OVERHEAD) as usize;
-    let actual_art_pixel_rows = actual_art_term_rows * 2;
 
     // Clear the area behind the overlay.
     frame.render_widget(Clear, overlay_rect);
@@ -100,45 +94,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
 
     let x_button_area = close_button(overlay_rect);
     let x_button = Line::from(vec![Span::styled(
-        "[X]",
+        CLOSE_BUTTON,
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
     )]);
     frame.render_widget(Paragraph::new(x_button), x_button_area);
 
-    // Compute art color grid using full-resolution data when available.
-    let (grid, loading) = app.cover_art_cache.art_grid(
+    let art_area = Block::bordered().inner(overlay_rect);
+    let (art, loading) = Art::full(
+        &mut app.cover_art_cache,
         Some(&cover_art_id),
-        art_cols,
-        actual_art_pixel_rows,
-        Resolution::Full,
+        art_area.as_size(),
     );
-
-    // Request a graphics-protocol image (Kitty/iTerm2/Sixel/halfblocks).
-    // Returns None while computing or when no picker is configured.
-    let protocol = app.cover_art_cache.protocol(
-        Some(&cover_art_id),
-        Resolution::Full,
-        Size::new(art_cols as u16, actual_art_term_rows as u16),
-    );
-
-    // Render art using half-block characters inside the border.
-    let art_x = overlay_rect.x + 1; // inside left border
-    let art_y = overlay_rect.y + 1; // below top border
-
-    let art_area = Rect::new(art_x, art_y, art_cols as u16, actual_art_term_rows as u16);
-
-    if let Some(ref protocol) = protocol {
-        // Graphics protocol available — render the actual image.
-        // Clear first to erase any previous half-block content.
-        frame.render_widget(Clear, art_area);
-        frame.render_widget(Image::new(protocol).allow_clipping(true), art_area);
-    } else {
-        for term_row in 0..actual_art_term_rows {
-            let spans = halfblock_row(&grid, term_row, art_cols, background_color);
-            let row_rect = Rect::new(art_x, art_y + term_row as u16, art_cols as u16, 1);
-            frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
-        }
-    }
+    art.draw(frame, art_area, 0, background_color);
 
     // Show loading indicator centered over the art while high-res is computing.
     if loading {

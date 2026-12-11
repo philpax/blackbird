@@ -140,9 +140,9 @@ pub(crate) struct AppState {
     pub scrobble_state: ScrobbleState,
 
     /// The OpenSubsonic extensions advertised by the server, fetched at
-    /// library load/reload. Empty for servers that don't support the
-    /// `getOpenSubsonicExtensions` endpoint.
-    pub open_subsonic_extensions: Vec<OpenSubsonicExtension>,
+    /// library load/reload: `None` until the fetch finishes, and empty for
+    /// servers that don't support the `getOpenSubsonicExtensions` endpoint.
+    pub open_subsonic_extensions: Option<Vec<OpenSubsonicExtension>>,
 
     /// Why the server couldn't be reached, if it couldn't. The library may
     /// still be shown from the cache, but tracks can't be played.
@@ -182,7 +182,7 @@ impl AppState {
             queue: QueueState::new(),
             audio,
             scrobble_state: ScrobbleState::default(),
-            open_subsonic_extensions: Vec::new(),
+            open_subsonic_extensions: None,
             server_unreachable: None,
             library_load_error: None,
         }

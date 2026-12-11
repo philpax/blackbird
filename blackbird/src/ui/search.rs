@@ -6,38 +6,33 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Paragraph},
+    widgets::Block,
 };
 
-use crate::{
-    app::{App, FocusedPanel},
-    input::Handled,
-    keys::Action,
-};
+use crate::{app::FocusedPanel, input::Handled, keys::Action};
 
 use super::{
     dim_message, framed_block,
     list_view::{ListLook, ListView},
     palette::Palette,
-    track_line::TrackRows,
+    text_input::TextInput,
+    track_line::{RowSource, TrackRows},
+    view::{ListBacked, ViewContext, ViewRequest},
 };
 
 /// The shortest query that is searched for, in characters.
 const MIN_QUERY_CHARS: usize = 3;
 
+#[derive(Default)]
 pub struct SearchState {
-    pub query: String,
+    pub query: TextInput,
     pub results: Vec<TrackId>,
     pub list: ListView,
 }
 
 impl SearchState {
     pub fn new() -> Self {
-        Self {
-            query: String::new(),
-            results: Vec::new(),
-            list: ListView::new(),
-        }
+        Self::default()
     }
 
     pub fn reset(&mut self) {
@@ -48,12 +43,12 @@ impl SearchState {
 
     /// Whether the query is long enough to be searched for.
     fn query_is_searchable(&self) -> bool {
-        self.query.chars().count() >= MIN_QUERY_CHARS
+        self.query.text().chars().count() >= MIN_QUERY_CHARS
     }
 
     pub fn update(&mut self, logic: &bc::Logic) {
         if self.query_is_searchable() {
-            self.results = logic.library().search(&self.query);
+            self.results = logic.library().search(self.query.text());
         } else {
             self.results.clear();
         }
@@ -67,75 +62,49 @@ impl SearchState {
             return;
         }
         let selected = self.results.get(self.list.selected()).cloned();
-        self.results = logic.library().search(&self.query);
+        self.results = logic.library().search(self.query.text());
         match selected.and_then(|selected| self.results.iter().position(|id| *id == selected)) {
             Some(index) => self.list.select(index, self.results.len()),
             None => self.list.clamp_selection(self.results.len()),
         }
     }
+}
 
-    /// The selected result.
-    fn selected(&self) -> Option<&TrackId> {
-        self.results.get(self.list.selected())
+impl ListBacked for SearchState {
+    fn list(&self) -> &ListView {
+        &self.list
     }
 
-    /// Edits the query. Returns `false` for actions that aren't edits.
-    fn edit(&mut self, logic: &bc::Logic, action: Action) -> bool {
+    fn list_mut(&mut self) -> &mut ListView {
+        &mut self.list
+    }
+
+    fn len(&self, _cx: &ViewContext) -> usize {
+        self.results.len()
+    }
+
+    /// Plays the result and closes search.
+    fn activate(&mut self, cx: &mut ViewContext, index: usize) {
+        if let Some(track_id) = self.results.get(index) {
+            cx.logic.request_play_track(track_id, bc::PlayPick::Anchor);
+            cx.requests.push(ViewRequest::Focus(FocusedPanel::Library));
+        }
+    }
+
+    /// `GotoSelected` shows the selected result in the library and closes
+    /// search; text edits the query.
+    fn handle_other(&mut self, cx: &mut ViewContext, action: Action) -> Handled {
         match action {
-            Action::DeleteChar => {
-                self.query.pop();
+            Action::GotoSelected => {
+                if let Some(track_id) = self.results.get(self.list.selected()) {
+                    cx.logic.set_scroll_target(track_id);
+                    cx.requests.push(ViewRequest::Focus(FocusedPanel::Library));
+                }
             }
-            Action::ClearLine => self.query.clear(),
-            Action::Char(c) => self.query.push(c),
-            _ => return false,
+            _ if self.query.edit(action) => self.update(cx.logic),
+            _ => return Handled::No,
         }
-        self.update(logic);
-        true
-    }
-}
-
-/// Handles `action` with search focused. `Select` plays the selected result
-/// and `GotoSelected` shows it in the library; both close search.
-pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
-    let selected = app.search.selected().cloned();
-    match action {
-        Action::Select => {
-            if let Some(track_id) = selected {
-                play(app, &track_id);
-            }
-        }
-        Action::GotoSelected => {
-            if let Some(track_id) = selected {
-                app.logic.set_scroll_target(&track_id);
-                app.set_focus(FocusedPanel::Library);
-            }
-        }
-        Action::MoveUp | Action::MoveDown => {
-            let len = app.search.results.len();
-            app.search.list.navigate(action, len);
-        }
-        _ if app.search.edit(&app.logic, action) => {}
-        _ => return Handled::No,
-    }
-    Handled::Yes
-}
-
-/// Plays `track_id` and closes search.
-fn play(app: &mut App, track_id: &TrackId) {
-    app.logic.request_play_track(track_id, bc::PlayPick::Anchor);
-    app.set_focus(FocusedPanel::Library);
-}
-
-/// Handles the release of a press on the results: a click plays the result.
-pub(crate) fn release(app: &mut App) {
-    if let Some(track_id) = app
-        .search
-        .list
-        .release()
-        .and_then(|index| app.search.results.get(index))
-        .cloned()
-    {
-        play(app, &track_id);
+        Handled::Yes
     }
 }
 
@@ -155,19 +124,20 @@ pub fn draw(
     let [query_line, _] = split(area);
 
     let highlight = Style::default().fg(colors.panels.search_highlight);
-    let input = Paragraph::new(Line::from(vec![
-        Span::styled("> ", highlight),
-        Span::styled(&search.query, Style::default().fg(colors.general.text)),
-        Span::styled("\u{2588}", highlight),
-    ]));
-    frame.render_widget(input, query_line);
+    let mut input = vec![Span::styled("> ", highlight)];
+    input.extend(
+        search
+            .query
+            .spans(Style::default().fg(colors.general.text), highlight),
+    );
+    frame.render_widget(Line::from(input), query_line);
 
-    let hint = if search.query.is_empty() {
-        Some("Type to search...")
+    let hint = if search.query.text().is_empty() {
+        Some("Type to search...".to_string())
     } else if !search.query_is_searchable() {
-        Some("Enter at least 3 characters...")
+        Some(format!("Enter at least {MIN_QUERY_CHARS} characters..."))
     } else if search.results.is_empty() {
-        Some("No results found.")
+        Some("No results found.".to_string())
     } else {
         None
     };
@@ -178,7 +148,7 @@ pub fn draw(
 
     let library = logic.library();
     let rows = TrackRows {
-        tracks: &search.results,
+        tracks: RowSource::Library(&search.results),
         current: None,
         library: &library,
         palette,
@@ -218,7 +188,7 @@ mod tests {
         let app = &mut *test_app;
         app.logic
             .replace_library(raw_library(&[("A", &["a1", "a2", "a3"])]));
-        app.search.query = "track".into();
+        app.search.query = TextInput::new("track".into());
         app.search.update(&app.logic);
         app.search.list.select(2, app.search.results.len());
         assert_eq!(app.search.results[2], TrackId("a3".into()));
@@ -237,12 +207,12 @@ mod tests {
     #[test]
     fn the_minimum_query_counts_characters_not_bytes() {
         let mut search = SearchState::new();
-        search.query = "ab".into();
+        search.query = TextInput::new("ab".into());
         assert!(!search.query_is_searchable());
         // Two characters, though six bytes.
-        search.query = "日本".into();
+        search.query = TextInput::new("日本".into());
         assert!(!search.query_is_searchable());
-        search.query = "日本語".into();
+        search.query = TextInput::new("日本語".into());
         assert!(search.query_is_searchable());
     }
 }

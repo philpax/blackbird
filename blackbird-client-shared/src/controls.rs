@@ -19,6 +19,9 @@ use crate::SEEK_STEP_SECS;
 pub struct Controls {
     controls: MediaControls,
     playback_to_logic_rx: PlaybackToLogicRx,
+    /// The last playback state reported, which a position change is
+    /// reported under: a seek while paused stays paused.
+    state: PlaybackState,
 }
 
 impl Controls {
@@ -89,6 +92,7 @@ impl Controls {
         Ok(Self {
             controls,
             playback_to_logic_rx,
+            state: PlaybackState::Stopped,
         })
     }
 
@@ -115,33 +119,42 @@ impl Controls {
                     }
                 }
                 PlaybackToLogicMessage::PlaybackStateChanged(state) => {
-                    let playback_status = match state {
-                        PlaybackState::Playing => MediaPlayback::Playing { progress: None },
-                        PlaybackState::Paused => MediaPlayback::Paused { progress: None },
-                        PlaybackState::Stopped => {
-                            self.controls.set_metadata(MediaMetadata::default()).ok();
-                            MediaPlayback::Stopped
-                        }
-                    };
-                    self.controls.set_playback(playback_status)
+                    self.state = state;
+                    if state == PlaybackState::Stopped
+                        && let Err(e) = self.controls.set_metadata(MediaMetadata::default())
+                    {
+                        tracing::warn!("failed to clear the media controls' metadata: {e:?}");
+                    }
+                    self.controls.set_playback(playback(state, None))
                 }
                 PlaybackToLogicMessage::PositionChanged(track_and_position) => {
-                    self.controls.set_playback(MediaPlayback::Playing {
-                        progress: Some(souvlaki::MediaPosition(track_and_position.position)),
-                    })
+                    self.controls.set_playback(playback(
+                        self.state,
+                        Some(souvlaki::MediaPosition(track_and_position.position)),
+                    ))
                 }
                 PlaybackToLogicMessage::TrackEnded
                 | PlaybackToLogicMessage::FailedToPlayTrack(..)
                 | PlaybackToLogicMessage::FailedToQueueNextTrack(..)
                 | PlaybackToLogicMessage::PlaybackUnavailable(..) => {
-                    // PlaybackStateChanged will take care of this
+                    // The state change that follows these is reported.
                     Ok(())
                 }
             };
             if let Err(e) = result {
-                tracing::warn!("Failed to update media controls: {:?}", e);
+                tracing::warn!("failed to update the media controls: {e:?}");
             }
         }
+    }
+}
+
+/// The system's playback status for `state`, at `progress` into the track.
+/// The system has no position while stopped.
+fn playback(state: PlaybackState, progress: Option<souvlaki::MediaPosition>) -> MediaPlayback {
+    match state {
+        PlaybackState::Playing => MediaPlayback::Playing { progress },
+        PlaybackState::Paused => MediaPlayback::Paused { progress },
+        PlaybackState::Stopped => MediaPlayback::Stopped,
     }
 }
 
@@ -203,5 +216,31 @@ fn create_hidden_window() -> Option<*mut std::ffi::c_void> {
         .ok()?;
 
         Some(hwnd.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use souvlaki::MediaPosition;
+
+    use super::*;
+
+    /// A seek reports the position under the last state, so seeking while
+    /// paused doesn't tell the system that playback resumed.
+    #[test]
+    fn a_position_is_reported_under_the_playback_state() {
+        let position = Some(MediaPosition(std::time::Duration::from_secs(3)));
+        assert!(matches!(
+            playback(PlaybackState::Paused, position),
+            MediaPlayback::Paused { progress: Some(_) }
+        ));
+        assert!(matches!(
+            playback(PlaybackState::Playing, position),
+            MediaPlayback::Playing { progress: Some(_) }
+        ));
+        assert!(matches!(
+            playback(PlaybackState::Stopped, position),
+            MediaPlayback::Stopped
+        ));
     }
 }

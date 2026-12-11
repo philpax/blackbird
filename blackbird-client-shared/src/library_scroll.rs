@@ -94,28 +94,3 @@ fn cluster_labels(positions: Vec<(String, f32, usize)>, threshold: f32) -> Vec<(
 
     clustered
 }
-
-/// Computes the position fraction (0.0-1.0) for a specific item in the library.
-///
-/// Takes an iterator of (is_target, line_count) pairs and returns the fraction
-/// where the first item with is_target=true appears.
-pub fn compute_item_position(entries: impl Iterator<Item = (bool, usize)>) -> Option<f32> {
-    let mut current_line = 0usize;
-    let mut target_line = None;
-    let mut total_lines = 0usize;
-
-    for (is_target, line_count) in entries {
-        if is_target && target_line.is_none() {
-            target_line = Some(current_line);
-        }
-        current_line += line_count;
-        total_lines += line_count;
-    }
-
-    let target = target_line?;
-    if total_lines == 0 {
-        return None;
-    }
-
-    Some(target as f32 / total_lines as f32)
-}

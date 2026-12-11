@@ -24,12 +24,13 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{input::Handled, keys::Action};
 
 use super::{
-    ViewContext, dim_message, layout,
-    list_view::ScrollbarColors,
+    dim_message, layout,
+    list_view::hovered_row,
     palette::{Colors, Palette},
-    panel,
-    scroll::Scroller,
+    scroll::{ScrollbarLook, Scroller},
     sidebar::SidebarView,
+    underline,
+    view::{View, ViewContext},
 };
 
 /// The width of a formatted lyric timestamp (see [`lyric_timestamp`]).
@@ -112,9 +113,21 @@ impl LyricsView {
         self.wrapped.as_ref().map_or(&[], |w| &w.rows)
     }
 
+    /// The scrollbar column of the lyrics drawn in `area`, while they have
+    /// one.
+    fn scrollbar(&self, area: Rect) -> Option<Rect> {
+        self.scroller
+            .needs_scrollbar(self.rows().len())
+            .then(|| Rect {
+                x: area.right().saturating_sub(1),
+                width: area.width.min(1),
+                ..area
+            })
+    }
+
     /// The lyric line drawn at `(x, y)` in `area`, if any.
     fn line_at(&self, area: Rect, mouse: Option<(u16, u16)>) -> Option<usize> {
-        let row = panel::hovered_row(mouse, area, self.scroller.line())?;
+        let row = hovered_row(mouse, area, self.scroller.line())?;
         self.rows().get(row).map(|row| row.line)
     }
 
@@ -148,6 +161,10 @@ fn loaded<'a>(cx: &ViewContext<'a>) -> Option<&'a Lyrics> {
 }
 
 impl SidebarView for LyricsView {
+    fn on_track_started(&mut self, _cx: &ViewContext) {
+        self.reset();
+    }
+
     fn title(&self) -> &'static str {
         " Lyrics "
     }
@@ -206,12 +223,13 @@ impl SidebarView for LyricsView {
             .map(|row| row_line(lyrics, row, &state, &colors))
             .collect();
         frame.render_widget(Paragraph::new(lines), area);
-        let scrollbar = ScrollbarColors::new(cx.palette);
         self.scroller
-            .render_scrollbar(frame, area, total_rows, scrollbar.track, scrollbar.thumb);
+            .render_scrollbar(frame, area, total_rows, &ScrollbarLook::new(cx.palette));
     }
+}
 
-    fn handle_action(&mut self, cx: &ViewContext, action: Action) -> Handled {
+impl View for LyricsView {
+    fn handle_action(&mut self, cx: &mut ViewContext, action: Action) -> Handled {
         let Some(lyrics) = loaded(cx) else {
             return Handled::No;
         };
@@ -232,7 +250,9 @@ impl SidebarView for LyricsView {
         Handled::Yes
     }
 
-    fn wheel(&mut self, _cx: &ViewContext, direction: i32, steps: usize) {
+    /// The wheel scrolls the lyrics, which stops following playback. The
+    /// selection is for seeking, so it doesn't follow the wheel.
+    fn wheel(&mut self, _cx: &mut ViewContext, direction: i32, steps: usize) {
         let total_rows = self.rows().len();
         if total_rows > 0 {
             self.user_scrolled = true;
@@ -240,8 +260,18 @@ impl SidebarView for LyricsView {
         }
     }
 
-    /// A click seeks to the line clicked.
-    fn press(&mut self, cx: &ViewContext, area: Rect, x: u16, y: u16) -> bool {
+    /// A press on the scrollbar scrolls there and starts a scrollbar drag,
+    /// which stops following playback; a click on a line seeks to it.
+    fn press(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) -> bool {
+        let total_rows = self.rows().len();
+        if self
+            .scroller
+            .press_scrollbar(self.scrollbar(area), total_rows, x, y)
+            .is_some()
+        {
+            self.user_scrolled = true;
+            return true;
+        }
         if let Some(lyrics) = loaded(cx)
             && let Some(line) = self.line_at(area, Some((x, y)))
         {
@@ -250,8 +280,14 @@ impl SidebarView for LyricsView {
         false
     }
 
-    fn on_track_started(&mut self, _cx: &ViewContext) {
-        self.reset();
+    fn drag(&mut self, _cx: &mut ViewContext, area: Rect, x: u16, y: u16) {
+        let total_rows = self.rows().len();
+        let column = self.scrollbar(area);
+        self.scroller.drag(area, column, total_rows, x, y);
+    }
+
+    fn release(&mut self, _cx: &mut ViewContext) {
+        self.scroller.release();
     }
 }
 
@@ -293,7 +329,8 @@ fn gutter_width(lyrics: &Lyrics) -> usize {
 }
 
 /// Wraps `text` into rows of at most `max_width` display columns, breaking
-/// between words where it can and inside a word wider than a row.
+/// between words where it can and inside a word wider than a row. A
+/// character wider than a row gets a row of its own.
 fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 || text.width() <= max_width {
         return vec![text.to_string()];
@@ -305,39 +342,27 @@ fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
 
     for word in text.split(' ') {
         let word_width = word.width();
-        if current.is_empty() {
-            if word_width <= max_width {
-                current = word.to_string();
-                current_width = word_width;
-            } else {
-                let mut remaining = word;
-                while remaining.width() > max_width {
-                    let mut taken = 0usize;
-                    let mut chunk = String::new();
-                    for ch in remaining.chars() {
-                        let cw = ch.width().unwrap_or(0);
-                        if taken + cw > max_width {
-                            break;
-                        }
-                        chunk.push(ch);
-                        taken += cw;
-                    }
-                    rows.push(chunk.clone());
-                    remaining = &remaining[chunk.len()..];
-                }
-                if !remaining.is_empty() {
-                    current = remaining.to_string();
-                    current_width = remaining.width();
-                }
-            }
-        } else if current_width + 1 + word_width <= max_width {
+        if !current.is_empty() && current_width + 1 + word_width <= max_width {
             current.push(' ');
             current.push_str(word);
             current_width += 1 + word_width;
-        } else {
+            continue;
+        }
+        if !current.is_empty() {
             rows.push(std::mem::take(&mut current));
-            current = word.to_string();
-            current_width = word_width;
+        }
+        // A word wider than a row is broken across rows. A row takes at
+        // least one character, even one wider than the row, so the wrap
+        // always advances.
+        current_width = 0;
+        for ch in word.chars() {
+            let char_width = ch.width().unwrap_or(0);
+            if current_width + char_width > max_width && !current.is_empty() {
+                rows.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            current.push(ch);
+            current_width += char_width;
         }
     }
     if !current.is_empty() {
@@ -454,9 +479,7 @@ fn row_line(
 
     let mut line = Line::from(spans);
     if state.hovered == Some(index) && !is_selected {
-        for span in &mut line.spans {
-            span.style = span.style.add_modifier(Modifier::UNDERLINED);
-        }
+        underline(&mut line.spans);
     }
     line
 }
@@ -630,10 +653,8 @@ mod tests {
             ],
         ));
         let cx = ViewContext {
-            logic: &app.logic,
-            palette: &app.palette,
             lyrics: &lyrics,
-            mouse: None,
+            ..app.view_context()
         };
         let area = Rect::new(0, 0, 24, 10);
         let mut view = LyricsView::new();
@@ -646,5 +667,49 @@ mod tests {
         assert_eq!(view.line_at(area, Some((3, second_row as u16))), Some(1));
         assert_eq!(view.line_at(area, Some((3, 1))), Some(0));
         assert_eq!(view.line_at(area, Some((3, 9))), None);
+    }
+
+    /// A character wider than a row gets a row of its own, rather than
+    /// wrapping forever.
+    #[test]
+    fn a_character_wider_than_a_row_still_wraps() {
+        assert_eq!(
+            wrap_lyric_line("\u{65E5}\u{672C}", 1),
+            ["\u{65E5}", "\u{672C}"]
+        );
+        assert_eq!(wrap_lyric_line("a \u{65E5}b", 1), ["a", "\u{65E5}", "b"]);
+    }
+
+    /// The scrollbar can be dragged, which scrolls the lyrics and stops
+    /// following playback.
+    #[test]
+    fn the_scrollbar_drags() {
+        let app = test_app();
+        let lines: Vec<(Option<u64>, String)> = (0..40)
+            .map(|i| (Some(i * 1000), format!("line {i}")))
+            .collect();
+        let lines: Vec<(Option<u64>, &str)> = lines
+            .iter()
+            .map(|(start, text)| (*start, text.as_str()))
+            .collect();
+        let lyrics = loaded_state(make_lyrics(true, &lines));
+        let mut cx = ViewContext {
+            lyrics: &lyrics,
+            ..app.view_context()
+        };
+        let area = Rect::new(0, 0, 24, 10);
+        let mut view = LyricsView::new();
+        let mut terminal = Terminal::new(TestBackend::new(24, 10)).unwrap();
+        terminal
+            .draw(|frame| view.draw(frame, &cx, area, true))
+            .unwrap();
+        let x = area.right() - 1;
+        assert!(view.press(&mut cx, area, x, area.bottom() - 1));
+        let line = view.scroller.line();
+        assert!(line > 0);
+        view.drag(&mut cx, area, x, area.y);
+        assert_eq!(view.scroller.line(), 0);
+        view.release(&mut cx);
+        assert!(view.user_scrolled);
     }
 }

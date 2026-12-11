@@ -11,45 +11,42 @@ pub(crate) mod logs;
 pub(crate) mod lyrics;
 pub(crate) mod now_playing;
 pub(crate) mod palette;
-pub(crate) mod panel;
 pub(crate) mod queue;
 pub(crate) mod scroll;
 pub(crate) mod scrub_bar;
 pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
+pub(crate) mod similar_songs;
+pub(crate) mod text_input;
 pub(crate) mod track_line;
+pub(crate) mod view;
 
-use blackbird_client_shared::{lyrics::LyricsState, style::HeartState};
-use blackbird_core as bc;
+use blackbird_client_shared::style::HeartState;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
-
-use smol_str::ToSmolStr as _;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     app::{App, FocusedPanel},
+    config::Config,
     keys,
 };
 
 use frame_layout::{FrameLayout, MainContent};
+use layout::CellMetrics;
 use palette::Palette;
 
-/// What a view that can be drawn in more than one place (a sidebar
-/// component, or the queue panel) draws and acts on.
-pub(crate) struct ViewContext<'a> {
-    pub logic: &'a bc::Logic,
-    pub palette: &'a Palette,
-    /// The playing track's lyrics.
-    pub lyrics: &'a LyricsState,
-    /// The cursor, for hover underlines; `None` while a modal layer owns it.
-    pub mouse: Option<(u16, u16)>,
+/// Underlines `spans`, as for the row under the cursor.
+pub(crate) fn underline(spans: &mut [Span]) {
+    for span in spans {
+        span.style = span.style.add_modifier(Modifier::UNDERLINED);
+    }
 }
 
 /// Builds a bordered block with a title and border colour, the common framing
@@ -107,22 +104,26 @@ pub(crate) fn heart_to_tui(state: HeartState, hidden_color: Color) -> (&'static 
     (glyph, Style::default().fg(color))
 }
 
+/// Whether every frame must be drawn in full rather than as a diff from the
+/// last. With the terminal's own background (`Color::Reset`), cells the
+/// draw leaves blank are indistinguishable from the previous frame's blank
+/// cells, so rapid scrolling leaves artifacts unless every cell is rewritten.
+pub(crate) fn needs_full_redraw(config: &Config) -> bool {
+    config.layout().use_terminal_background
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let size = frame.area();
-    layout::refresh_cell_metrics();
     app.palette = Palette::new(&app.config);
-    app.layout = FrameLayout::compute(app, size);
+    app.layout = FrameLayout::compute(app, size, CellMetrics::measure());
 
-    // Fill entire terminal with background color.
-    //
-    // When using the terminal's native background (`Color::Reset`), we set a
-    // non-default fg color on the fill. Since every cell is a space, the fg is
-    // invisible, but it ensures cells differ from the default buffer state so
-    // ratatui's diff includes them. Combined with `swap_buffers()` in the main
-    // loop, this forces a full redraw every frame, preventing artifacts during
-    // rapid scrolling.
+    // Fill the entire terminal with the background colour. A frame drawn in
+    // full (see `needs_full_redraw`) gets a non-default foreground on the
+    // fill: every cell is a space, so it is invisible, but it makes every
+    // cell differ from the default buffer state, so ratatui's diff writes
+    // them all.
     let bg_color = app.palette.colors.general.background;
-    let fill_style = if app.config.layout().use_terminal_background {
+    let fill_style = if needs_full_redraw(&app.config) {
         Style::default().bg(bg_color).fg(Color::DarkGray)
     } else {
         Style::default().bg(bg_color)
@@ -157,7 +158,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         MainContent::Search => {
             let mouse = app.panel_mouse_position();
-            let results = app.layout.panel_list;
             search::draw(
                 frame,
                 &mut app.search,
@@ -165,14 +165,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 &app.logic,
                 mouse,
                 panel,
-                results,
+                search::results_rect(panel),
             );
         }
         MainContent::Sidebar => sidebar::draw_components(frame, app, true),
         MainContent::Logs => {
             let mouse = app.panel_mouse_position();
-            let list = app.layout.panel_list;
-            logs::draw(frame, &mut app.logs, &app.palette, mouse, panel, list);
+            logs::draw(frame, &mut app.logs, &app.palette, mouse, panel);
         }
         MainContent::Queue => queue::draw_panel(frame, app),
     }
@@ -187,7 +186,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
     }
     if let Some(column) = app.layout.sidebar {
-        if app.config.sidebar().components().is_empty() {
+        if column.empty {
             sidebar::draw_empty(frame, app, column.area);
         } else {
             let focused = app.focus() == FocusedPanel::Sidebar;
@@ -203,8 +202,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         main.help_bar,
     );
 
-    if let Some(rect) = app.layout.dropdown {
-        now_playing::draw_playback_mode_dropdown(frame, app, rect);
+    if let Some(dropdown) = app.layout.dropdown {
+        now_playing::draw_playback_mode_dropdown(frame, app, dropdown);
     }
     if let Some(rect) = app.layout.overlay {
         album_art_overlay::draw(frame, app, rect);
@@ -213,7 +212,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let text_style = Style::default().fg(app.palette.colors.general.text);
         frame.render_widget(Block::default().style(Style::default().bg(bg_color)), rect);
         frame.render_widget(
-            Paragraph::new(format!(" {}", quit_prompt()))
+            Paragraph::new(format!(" {}", keys::quit_prompt()))
                 .block(Block::bordered().style(text_style))
                 .style(text_style),
             rect,
@@ -221,17 +220,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// The quit dialog's prompt.
-fn quit_prompt() -> String {
-    let yes = keys::KEY_CONFIRM_YES.to_smolstr();
-    let no = keys::KEY_CONFIRM_NO.to_smolstr();
-    format!("Quit? {yes}/{no}")
-}
-
 /// The quit dialog, centred in a terminal of `size`.
 pub(crate) fn quit_dialog_rect(size: Rect) -> Rect {
     // The prompt is padded by a space on each side, inside the border.
-    let width = (quit_prompt().width() as u16 + 4).min(size.width);
+    let width = (keys::quit_prompt().width() as u16 + 4).min(size.width);
     let height = 3_u16.min(size.height);
     let x = size.x + (size.width - width) / 2;
     let y = size.y + (size.height - height) / 2;
@@ -283,6 +275,8 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
 
 #[cfg(test)]
 mod render_tests {
+    use std::sync::Arc;
+
     use image::{ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
     use ratatui::{
         Terminal,
@@ -295,7 +289,9 @@ mod render_tests {
         protocol::Protocol,
         sliced::{SignedPosition, SlicedImage, SlicedProtocol},
     };
-    use std::sync::Arc;
+
+    use super::truncate_to_width;
+    use crate::config::AlbumArtProtocol;
 
     /// Creates a small 4×4 PNG test image (solid red).
     fn test_png() -> Vec<u8> {
@@ -482,7 +478,6 @@ mod render_tests {
     /// bypasses picker creation.
     #[test]
     fn test_halfblock_config_bypasses_image() {
-        use crate::config::AlbumArtProtocol;
         assert_eq!(AlbumArtProtocol::default(), AlbumArtProtocol::Auto);
         assert_ne!(AlbumArtProtocol::Halfblock, AlbumArtProtocol::Auto);
         assert_ne!(AlbumArtProtocol::Halfblock, AlbumArtProtocol::Image);
@@ -492,8 +487,6 @@ mod render_tests {
     /// including multi-width Unicode characters.
     #[test]
     fn test_truncate_to_width() {
-        use super::truncate_to_width;
-
         // No truncation when already within limit.
         assert_eq!(truncate_to_width("hello", 10), "hello");
 
