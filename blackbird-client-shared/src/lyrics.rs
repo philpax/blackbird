@@ -19,10 +19,10 @@ pub fn find_current_lyrics_line(lyrics: &Lyrics, playback_position: Option<Durat
         .unwrap_or(0)
 }
 
-/// Shared lyrics data state used by the blackbird clients.
+/// Lyrics data state for the currently playing track.
 ///
-/// Centralizes lyrics data management and fetch-decision logic so that both
-/// clients share the same behavior for when to request lyrics and how to
+/// Centralizes lyrics data management and fetch-decision logic so that every
+/// frontend shares the same behavior for when to request lyrics and how to
 /// store the result.
 #[derive(Default)]
 pub struct LyricsState {

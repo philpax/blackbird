@@ -66,7 +66,7 @@ pub(crate) fn test_app() -> TestApp {
         LogBuffer::new(),
     );
     app.logic.set_has_loaded_all_tracks(true);
-    app.config.layout.base.sidebar.enabled = false;
+    app.config.layout.sidebar.enabled = false;
 
     TestApp {
         app,

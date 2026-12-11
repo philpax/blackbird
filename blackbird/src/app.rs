@@ -278,7 +278,7 @@ impl App {
         // is a snapshot of the config's component list; recomputing a
         // 4-element SmallVec each tick is cheap and picks up both live
         // settings edits and external config reloads.
-        self.sidebar.update_from_config(&mut self.config);
+        self.sidebar.update_from_config(&self.config);
         // The inline-lyrics flag tracks the `show_inline_lyrics` setting,
         // independent of sidebar state.
         self.inline_lyrics_mode = self.config.layout.show_inline_lyrics;
@@ -320,11 +320,10 @@ impl App {
                 let lyrics_in_sidebar = self
                     .config
                     .layout
-                    .base
                     .sidebar
-                    .components
+                    .components()
                     .contains(&blackbird_client_shared::config::SidebarComponent::Lyrics)
-                    && self.config.layout.base.sidebar.enabled;
+                    && self.config.layout.sidebar.enabled;
                 let request_lyrics = panel_open || lyrics_in_sidebar || self.inline_lyrics_mode;
                 if self
                     .lyrics
@@ -347,16 +346,15 @@ impl App {
                 let similar_enabled = self
                     .config
                     .layout
-                    .base
                     .sidebar
-                    .components
+                    .components()
                     .contains(&blackbird_client_shared::config::SidebarComponent::SimilarSongs)
-                    && self.config.layout.base.sidebar.enabled;
+                    && self.config.layout.sidebar.enabled;
                 if similar_enabled || panel_open {
                     self.similar_songs.on_fetch_started(&tap.track_id);
                     self.logic.request_similar_songs(
                         &tap.track_id,
-                        self.config.layout.base.sidebar.similar_songs_count,
+                        self.config.layout.sidebar.similar_songs_count,
                     );
                 }
             }
@@ -530,7 +528,7 @@ impl App {
     }
 
     pub fn toggle_lyrics(&mut self) {
-        let sidebar_visible = self.config.layout.base.sidebar.enabled;
+        let sidebar_visible = self.config.layout.sidebar.enabled;
         if sidebar_visible {
             // When a sidebar is visible, the lyrics keybinding toggles focus
             // to/from the sidebar rather than opening the full panel.
@@ -556,10 +554,10 @@ impl App {
     /// config. The effective sidebar position is preserved (position is always
     /// Left or Right; `enabled` controls visibility).
     pub fn toggle_sidebar(&mut self) {
-        self.config.layout.base.sidebar.enabled = !self.config.layout.base.sidebar.enabled;
+        self.config.layout.sidebar.enabled = !self.config.layout.sidebar.enabled;
         // If hiding the sidebar while the sidebar has focus, return focus to
         // the library.
-        if !self.config.layout.base.sidebar.enabled && self.focused_panel == FocusedPanel::Lyrics {
+        if !self.config.layout.sidebar.enabled && self.focused_panel == FocusedPanel::Lyrics {
             self.focused_panel = FocusedPanel::Library;
         }
         self.save_config();
@@ -595,10 +593,8 @@ impl App {
             && self.similar_songs.track_id.as_ref() != Some(track_id)
         {
             self.similar_songs.on_fetch_started(track_id);
-            self.logic.request_similar_songs(
-                track_id,
-                self.config.layout.base.sidebar.similar_songs_count,
-            );
+            self.logic
+                .request_similar_songs(track_id, self.config.layout.sidebar.similar_songs_count);
         }
     }
 

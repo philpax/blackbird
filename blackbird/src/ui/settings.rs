@@ -1,5 +1,5 @@
 use blackbird_client_shared::{
-    config::{AlbumArtStyle, Layout, Playback, SidebarComponent, SidebarPosition},
+    config::{AlbumArtStyle, EnumerableEnum, Layout, Playback, SidebarComponent, SidebarPosition},
     style as shared_style,
 };
 use ratatui::{
@@ -236,15 +236,15 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::EnumField {
             label: "Album art style",
             section: Section::Layout,
-            get: |c| c.layout.base.album_art_style,
-            set: |c, v| c.layout.base.album_art_style = v,
+            get: |c| c.layout.album_art_style,
+            set: |c, v| c.layout.album_art_style = v,
             default: || Layout::default().album_art_style,
         },
         SettingsRow::UsizeField {
             label: "Album spacing",
             section: Section::Layout,
-            get: |c| c.layout.base.album_spacing,
-            set: |c, v| c.layout.base.album_spacing = v,
+            get: |c| c.layout.album_spacing,
+            set: |c, v| c.layout.album_spacing = v,
             default: || Layout::default().album_spacing,
             min: 0,
             max: 10,
@@ -266,8 +266,8 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::F32Field {
             label: "Scroll multiplier",
             section: Section::Layout,
-            get: |c| c.layout.base.scroll_multiplier,
-            set: |c, v| c.layout.base.scroll_multiplier = v,
+            get: |c| c.layout.scroll_multiplier,
+            set: |c, v| c.layout.scroll_multiplier = v,
             default: || Layout::default().scroll_multiplier,
             min: 1.0,
             max: 200.0,
@@ -278,22 +278,22 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::BoolField {
             label: "Sidebar enabled",
             section: Section::Sidebar,
-            get: |c| c.layout.base.sidebar.enabled,
-            set: |c, v| c.layout.base.sidebar.enabled = v,
+            get: |c| c.layout.sidebar.enabled,
+            set: |c, v| c.layout.sidebar.enabled = v,
             default: || blackbird_client_shared::config::SidebarSettings::default().enabled,
         },
         SettingsRow::EnumFieldDyn {
             label: "Sidebar position",
             section: Section::Sidebar,
             get: |c| {
-                let pos = c.layout.base.sidebar.position;
+                let pos = c.layout.sidebar.position;
                 SidebarPosition::ALL
                     .iter()
                     .position(|p| *p == pos)
                     .unwrap_or(0)
             },
             set: |c, idx| {
-                c.layout.base.sidebar.position =
+                c.layout.sidebar.position =
                     SidebarPosition::ALL.get(idx).copied().unwrap_or_default();
             },
             default: || {
@@ -308,17 +308,19 @@ fn build_rows() -> Vec<SettingsRow> {
         SettingsRow::ComponentList {
             label: "Sidebar components",
             section: Section::Sidebar,
-            get: |c| c.layout.base.sidebar.components.clone(),
-            set: |c, v| {
-                c.layout.base.sidebar.components = v;
+            get: |c| c.layout.sidebar.components().to_vec(),
+            set: |c, v| c.layout.sidebar.set_components(v),
+            default: || {
+                blackbird_client_shared::config::SidebarSettings::default()
+                    .components()
+                    .to_vec()
             },
-            default: || blackbird_client_shared::config::SidebarSettings::default().components,
         },
         SettingsRow::UsizeField {
             label: "Similar songs count",
             section: Section::Sidebar,
-            get: |c| c.layout.base.sidebar.similar_songs_count,
-            set: |c, v| c.layout.base.sidebar.similar_songs_count = v,
+            get: |c| c.layout.sidebar.similar_songs_count,
+            set: |c, v| c.layout.sidebar.similar_songs_count = v,
             default: || {
                 blackbird_client_shared::config::SidebarSettings::default().similar_songs_count
             },
@@ -444,8 +446,6 @@ fn add_component(
             components.push(*c);
             let new_len = components.len();
             set(config, components);
-            // Rebalance heights after the component-list change.
-            config.layout.base.sidebar.rebalance_heights();
             return new_len - 1;
         }
     }
@@ -467,7 +467,6 @@ fn remove_component(
     components.remove(sel);
     let new_len = components.len();
     set(config, components);
-    config.layout.base.sidebar.rebalance_heights();
     sel.min(new_len.saturating_sub(1))
 }
 
@@ -764,11 +763,7 @@ fn render_row(
                     Style::default().fg(if is_selected { highlight } else { text_fg }),
                 )])];
                 for (i, c) in components.iter().enumerate() {
-                    let name = match c {
-                        SidebarComponent::Lyrics => "lyrics",
-                        SidebarComponent::SimilarSongs => "similar songs",
-                        SidebarComponent::Queue => "queue",
-                    };
+                    let name = c.as_str();
                     let is_sel = i == state.component_list_sel;
                     let marker = if is_sel && state.component_list_armed {
                         ">>"
@@ -799,14 +794,7 @@ fn render_row(
                     format!("{label}:"),
                     Style::default().fg(if is_selected { highlight } else { text_fg }),
                 )];
-                let names: Vec<&str> = components
-                    .iter()
-                    .map(|c| match c {
-                        SidebarComponent::Lyrics => "lyrics",
-                        SidebarComponent::SimilarSongs => "similar songs",
-                        SidebarComponent::Queue => "queue",
-                    })
-                    .collect();
+                let names: Vec<&str> = components.iter().map(EnumerableEnum::as_str).collect();
                 spans.push(Span::styled(
                     format!(" {}", names.join(", ")),
                     Style::default().fg(if is_selected { highlight } else { text_fg }),
@@ -1319,7 +1307,7 @@ pub fn handle_key(
                         config.playback = Playback::default();
                     }
                     Section::Sidebar => {
-                        config.layout.base.sidebar =
+                        config.layout.sidebar =
                             blackbird_client_shared::config::SidebarSettings::default();
                     }
                     Section::Colors => {
@@ -1449,7 +1437,7 @@ mod tests {
 
         // Default order is [Lyrics, SimilarSongs].
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
 
@@ -1463,7 +1451,7 @@ mod tests {
         let _ = handle_key(&mut state, &mut config, Action::MoveDown);
         assert_eq!(state.component_list_sel, 1);
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
 
@@ -1475,13 +1463,13 @@ mod tests {
         let _ = handle_key(&mut state, &mut config, Action::MoveUp);
         assert_eq!(state.component_list_sel, 0);
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![SidebarComponent::SimilarSongs, SidebarComponent::Lyrics]
         );
         // Armed MoveDown slides lyrics back below similar songs.
         let _ = handle_key(&mut state, &mut config, Action::MoveDown);
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
         assert_eq!(state.component_list_sel, 1);
@@ -1489,7 +1477,7 @@ mod tests {
         // Add: with Lyrics and SimilarSongs present, 'a' adds Queue (the first absent).
         let _ = handle_key(&mut state, &mut config, Action::Char('a'));
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![
                 SidebarComponent::Lyrics,
                 SidebarComponent::SimilarSongs,
@@ -1508,7 +1496,7 @@ mod tests {
         assert!(!state.component_list_armed);
         assert!(!state.editing);
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![
                 SidebarComponent::Lyrics,
                 SidebarComponent::SimilarSongs,
@@ -1526,7 +1514,7 @@ mod tests {
         assert!(state.component_list_armed);
         let _ = handle_key(&mut state, &mut config, Action::DeleteChar);
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
         );
         assert_eq!(state.component_list_sel, 1);
@@ -1535,14 +1523,14 @@ mod tests {
         // Add 'a' again: re-adds Queue (the first absent).
         let _ = handle_key(&mut state, &mut config, Action::Char('a'));
         assert_eq!(
-            config.layout.base.sidebar.components,
+            config.layout.sidebar.components(),
             vec![
                 SidebarComponent::Lyrics,
                 SidebarComponent::SimilarSongs,
                 SidebarComponent::Queue
             ]
         );
-        assert_eq!(config.layout.base.sidebar.heights.len(), 3);
+        assert_eq!(config.layout.sidebar.heights().len(), 3);
         // Adding arms the new item; Esc disarms it first...
         assert!(state.component_list_armed);
         let _ = handle_key(&mut state, &mut config, Action::Back);
@@ -1565,9 +1553,9 @@ mod tests {
             .expect("Sidebar enabled row should exist");
         state.selected_index = row_idx;
 
-        assert!(config.layout.base.sidebar.enabled);
+        assert!(config.layout.sidebar.enabled);
         let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(!config.layout.base.sidebar.enabled);
+        assert!(!config.layout.sidebar.enabled);
     }
 
     #[test]
@@ -1582,7 +1570,7 @@ mod tests {
             .expect("Similar songs count row should exist");
         state.selected_index = row_idx;
 
-        assert_eq!(config.layout.base.sidebar.similar_songs_count, 20);
+        assert_eq!(config.layout.sidebar.similar_songs_count, 20);
         let _ = handle_key(&mut state, &mut config, Action::Select);
         assert!(state.editing);
         // The buffer starts as "20"; clear it then type "50".
@@ -1593,6 +1581,6 @@ mod tests {
             let _ = handle_key(&mut state, &mut config, Action::Char(c));
         }
         let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert_eq!(config.layout.base.sidebar.similar_songs_count, 50);
+        assert_eq!(config.layout.sidebar.similar_songs_count, 50);
     }
 }

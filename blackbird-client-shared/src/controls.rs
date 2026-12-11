@@ -1,4 +1,11 @@
-//! Media controls (MPRIS / Windows SMTC) shared between the blackbird clients.
+//! Media controls (MPRIS on Linux, SMTC on Windows) for global playback keys
+//! and the system's now-playing display.
+//!
+//! The controls forward media keys to [`Logic`] as transport requests and
+//! mirror playback events back to the system. Windows SMTC needs a window to
+//! attach to; [`Controls::new`] creates a hidden one for frontends that have
+//! no native window of their own, while [`Controls::with_hwnd`] attaches to an
+//! existing window.
 use blackbird_core::{
     Logic, LogicRequestHandle, LogicRequestMessage, PlaybackState, PlaybackToLogicMessage,
     PlaybackToLogicRx, TrackDisplayDetails,
@@ -7,13 +14,31 @@ use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig, SeekDirection,
 };
 
+use crate::SEEK_STEP_SECS;
+
 pub struct Controls {
     controls: MediaControls,
     playback_to_logic_rx: PlaybackToLogicRx,
 }
 
 impl Controls {
+    /// Creates the controls for a frontend without a native window. On
+    /// Windows this creates a hidden window for SMTC to attach to, as console
+    /// windows don't support SMTC.
     pub fn new(
+        playback_to_logic_rx: PlaybackToLogicRx,
+        logic_request: LogicRequestHandle,
+    ) -> Result<Self, souvlaki::Error> {
+        #[cfg(target_os = "windows")]
+        let hwnd = create_hidden_window();
+        #[cfg(not(target_os = "windows"))]
+        let hwnd = None;
+        Self::with_hwnd(hwnd, playback_to_logic_rx, logic_request)
+    }
+
+    /// Creates the controls attached to the window `hwnd`, which SMTC requires
+    /// on Windows and other platforms ignore.
+    pub fn with_hwnd(
         hwnd: Option<*mut std::ffi::c_void>,
         playback_to_logic_rx: PlaybackToLogicRx,
         logic_request: LogicRequestHandle,
@@ -45,7 +70,7 @@ impl Controls {
             }
             MediaControlEvent::Seek(direction) => {
                 logic_request.send(LogicRequestMessage::SeekBy {
-                    seconds: 10 * seek_direction_to_sign(direction),
+                    seconds: SEEK_STEP_SECS * seek_direction_to_sign(direction),
                 });
             }
             MediaControlEvent::SeekBy(direction, duration) => {
@@ -125,5 +150,58 @@ fn seek_direction_to_sign(direction: SeekDirection) -> i64 {
         1
     } else {
         -1
+    }
+}
+
+/// Creates a hidden Win32 window to act as a proxy for SMTC media controls.
+#[cfg(target_os = "windows")]
+fn create_hidden_window() -> Option<*mut std::ffi::c_void> {
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let hinstance = HINSTANCE(instance.0);
+        let class_name = w!("BlackbirdMediaHidden");
+
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            w!("Blackbird"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .ok()?;
+
+        Some(hwnd.0)
     }
 }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use blackbird_client_shared::style as shared_style;
+use blackbird_client_shared::{SEEK_STEP_SECS, style as shared_style};
 use blackbird_core::{self as bc, Lyrics, util::seconds_to_hms_string};
 use ratatui::{
     Frame,
@@ -238,10 +238,10 @@ pub fn handle_key(
         ),
         Action::Select => seek_to_selected(lyrics, logic),
         Action::SeekForward => {
-            return Some(LyricsAction::SeekRelative(super::layout::SEEK_STEP_SECS));
+            return Some(LyricsAction::SeekRelative(SEEK_STEP_SECS));
         }
         Action::SeekBackward => {
-            return Some(LyricsAction::SeekRelative(-super::layout::SEEK_STEP_SECS));
+            return Some(LyricsAction::SeekRelative(-SEEK_STEP_SECS));
         }
         Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
         Action::Next => logic.handle(bc::LogicRequestMessage::Next),

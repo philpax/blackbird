@@ -1,11 +1,14 @@
 //! A minimal fixed-size worker pool for background jobs (image decodes,
-//! disk-cache writes) that should not block the client's render loop.
+//! disk-cache writes) that should not block a frontend's render loop.
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, mpsc::Sender},
 };
 
+/// A handle to a pool of worker threads. Clones share the same workers, which
+/// exit once every handle has been dropped.
+#[derive(Clone)]
 pub struct ThreadPool {
     tx: Sender<Box<dyn FnOnce() + Send>>,
 }

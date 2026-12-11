@@ -1,6 +1,9 @@
 use std::{collections::HashMap, path::Path};
 
-use blackbird_client_shared::{config::AlbumArtStyle, cover_art_cache::Resolution, library_scroll};
+use blackbird_client_shared::{
+    SEEK_STEP_SECS, config::AlbumArtStyle, cover_art_cache::Resolution, library_scroll,
+    style::HeartState,
+};
 use blackbird_core::{
     self as bc, SortOrder,
     blackbird_state::{CoverArtId, TrackId},
@@ -22,12 +25,12 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     app::App,
-    cover_art::{ArtColorGrid, QuadrantColors},
+    cover_art::{ArtColorGrid, THUMBNAIL_GRID_SIZE},
     keys::Action,
     ui::album_art_overlay::AlbumArtOverlay,
 };
 
-use super::{ToColor, string_to_color};
+use super::{ToColor, heart_to_tui, string_to_color};
 
 /// Context for rendering a single `LibraryEntry` into a `ListItem`.
 ///
@@ -54,7 +57,7 @@ pub(crate) struct EntryRenderContext<'a> {
     pub underline_index: Option<usize>,
     pub hovered_heart_index: Option<usize>,
     pub hovered_entry_index: Option<usize>,
-    pub art_colors: &'a HashMap<CoverArtId, QuadrantColors>,
+    pub art_colors: &'a HashMap<CoverArtId, Arc<ArtColorGrid>>,
     pub large_art_grids: &'a HashMap<CoverArtId, Arc<ArtColorGrid>>,
     /// When `true`, image protocols are available for visible groups —
     /// `render_library_entry` renders blank spaces in the art columns
@@ -86,10 +89,7 @@ pub(crate) fn render_library_entry<'a>(
             let is_heart_hovered =
                 ctx.hovered_heart_index == Some(i) || ctx.hovered_entry_index == Some(i);
             let (heart, heart_style) = heart_to_tui(
-                blackbird_client_shared::style::HeartState::from_interaction(
-                    *starred,
-                    is_heart_hovered,
-                ),
+                HeartState::from_interaction(*starred, is_heart_hovered),
                 ctx.track_duration_color,
             );
 
@@ -107,8 +107,13 @@ pub(crate) fn render_library_entry<'a>(
                     let colors = cover_art_id
                         .as_ref()
                         .and_then(|id| ctx.art_colors.get(id))
-                        .copied()
-                        .unwrap_or_default();
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            Arc::new(ArtColorGrid::empty(
+                                THUMBNAIL_GRID_SIZE,
+                                THUMBNAIL_GRID_SIZE,
+                            ))
+                        });
 
                     let thumbnail = super::layout::ArtColumn::thumbnail();
                     let mut line1_spans =
@@ -228,10 +233,7 @@ pub(crate) fn render_library_entry<'a>(
             let is_heart_hovered =
                 ctx.hovered_heart_index == Some(i) || ctx.hovered_entry_index == Some(i);
             let (heart, heart_style) = heart_to_tui(
-                blackbird_client_shared::style::HeartState::from_interaction(
-                    *starred,
-                    is_heart_hovered,
-                ),
+                HeartState::from_interaction(*starred, is_heart_hovered),
                 ctx.track_duration_color,
             );
 
@@ -467,12 +469,12 @@ fn large_art_row_spans<'a>(
             let color_row_top = term_row * 2;
             let color_row_bot = color_row_top + 1;
             for col in 0..art.cols as usize {
-                let fg = if color_row_top < grid.rows {
+                let fg = if color_row_top < grid.rows() {
                     grid.colors[color_row_top][col]
                 } else {
                     ctx.background_color
                 };
-                let bg = if color_row_bot < grid.rows {
+                let bg = if color_row_bot < grid.rows() {
                     grid.colors[color_row_bot][col]
                 } else {
                     ctx.background_color
@@ -1135,14 +1137,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Copy values we need before borrowing entries.
     let selected_index = app.library.selected_index;
     let playing_track_id = app.logic.get_playing_track_id();
-    let album_art_style = app.config.layout.base.album_art_style;
+    let album_art_style = app.config.layout.album_art_style;
 
     // Ensure the flat library cache is fresh and perform all library mutations
     // before taking an immutable borrow on entries.
     app.library.ensure_flat_library(&app.logic);
     app.library.set_album_art_style(album_art_style);
     app.library
-        .set_album_spacing(app.config.layout.base.album_spacing);
+        .set_album_spacing(app.config.layout.album_spacing);
 
     if app.library.flat_library().is_empty() {
         let empty =
@@ -1222,7 +1224,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Pre-compute quadrant colors only for visible group headers (used in LeftOfAlbum mode).
-    let mut art_colors: HashMap<CoverArtId, QuadrantColors> = HashMap::new();
+    let mut art_colors: HashMap<CoverArtId, Arc<ArtColorGrid>> = HashMap::new();
     if album_art_style == AlbumArtStyle::LeftOfAlbum {
         for entry in &entries[item_offset..visible_item_end] {
             if let LibraryEntry::GroupHeader {
@@ -1231,7 +1233,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             } = entry
                 && !art_colors.contains_key(id)
             {
-                let colors = app.cover_art_cache.get(Some(id));
+                let colors = app.cover_art_cache.thumbnail_colors(Some(id));
                 art_colors.insert(id.clone(), colors);
             }
         }
@@ -1262,17 +1264,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             };
             if let Some(id) = id {
                 if !large_art_grids.contains_key(id) {
-                    let (grid, _loading) = app.cover_art_cache.get_art_grid(
+                    let (grid, _loading) = app.cover_art_cache.art_grid(
                         Some(id),
                         large_art.cols as usize,
                         large_art_pixel_rows,
+                        Resolution::Library,
                     );
                     large_art_grids.insert(id.clone(), grid);
                 }
                 if has_picker && !sliced_protocols.contains_key(id) {
                     let proto = app
                         .cover_art_cache
-                        .get_sliced_protocol(Some(id), large_art.size());
+                        .sliced_protocol(Some(id), large_art.size());
                     sliced_protocols.insert(id.clone(), proto);
                 }
             }
@@ -1287,12 +1290,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             } = entry
                 && !thumbnail_protocols.contains_key(id)
             {
-                let proto = app.cover_art_cache.get_protocol(
-                    Some(id),
-                    Resolution::Library,
-                    thumbnail.cols,
-                    thumbnail.rows,
-                );
+                let proto =
+                    app.cover_art_cache
+                        .protocol(Some(id), Resolution::Library, thumbnail.size());
                 thumbnail_protocols.insert(id.clone(), proto);
             }
         }
@@ -1510,22 +1510,6 @@ fn render_left_of_album_thumbnails(
     }
 }
 
-/// Map a [`HeartState`] to a TUI string and style.
-/// The `dim_color` is used for the hidden state so that the space character
-/// inherits the surrounding dim style.
-fn heart_to_tui(
-    state: blackbird_client_shared::style::HeartState,
-    dim_color: Color,
-) -> (&'static str, Style) {
-    use blackbird_client_shared::style::HeartState;
-    match state {
-        HeartState::Hidden => (" ", Style::default().fg(dim_color)),
-        HeartState::Preview => ("\u{2661}", Style::default().fg(Color::Red)),
-        HeartState::Active => ("\u{2665}", Style::default().fg(Color::Red)),
-        HeartState::HoveredActive => ("\u{2665}", Style::default().fg(Color::White)),
-    }
-}
-
 /// Returns `true` if the given mouse X position falls within the art area
 /// for a track that is within the art rows in `BelowAlbum` mode.
 fn is_over_below_album_art(
@@ -1564,7 +1548,7 @@ fn compute_hovered_heart_index(app: &App, area: Rect) -> Option<usize> {
     }
 
     let scroll_offset = app.library.scroll_offset;
-    let album_art_style = app.config.layout.base.album_art_style;
+    let album_art_style = app.config.layout.album_art_style;
     let entries = app.library.flat_library();
 
     // Compute list_width and heart column.
@@ -1622,7 +1606,7 @@ fn compute_hovered_entry_index(app: &App, area: Rect) -> Option<usize> {
     }
 
     let scroll_offset = app.library.scroll_offset;
-    let album_art_style = app.config.layout.base.album_art_style;
+    let album_art_style = app.config.layout.album_art_style;
     let entries = app.library.flat_library();
 
     let inner_y = my.saturating_sub(area.y) as usize;
@@ -1718,14 +1702,14 @@ fn render_scrollbar_with_library_indicator(
         }
     }
 
-    let cluster_threshold = 1.0 / visible_height as f32;
-    let positions = library_scroll::compute_positions(groups.into_iter(), cluster_threshold);
+    let positions = library_scroll::compute_positions(groups.into_iter(), visible_height);
 
     // Build a map of screen row -> label for quick lookup.
     let mut label_at_row: HashMap<u16, &str> = HashMap::new();
-    for (label, fraction) in &positions {
-        let row = (fraction * visible_height as f32) as u16;
-        if row < area.height {
+    for (label, row) in &positions {
+        if let Ok(row) = u16::try_from(*row)
+            && row < area.height
+        {
             label_at_row.insert(row, label.as_str());
         }
     }
@@ -1828,8 +1812,8 @@ pub fn handle_key(app: &mut App, action: Action) {
                 app.library.scroll_to_track = Some(track_id);
             }
         }
-        Action::SeekBackward => app.seek_relative(-super::layout::SEEK_STEP_SECS),
-        Action::SeekForward => app.seek_relative(super::layout::SEEK_STEP_SECS),
+        Action::SeekBackward => app.seek_relative(-SEEK_STEP_SECS),
+        Action::SeekForward => app.seek_relative(SEEK_STEP_SECS),
         Action::Star => {
             if let Some(track_id) = app.logic.get_playing_track_id() {
                 let starred = app
@@ -1996,7 +1980,7 @@ pub fn handle_mouse_click(app: &mut App, library_area: Rect, x: u16, y: u16) {
     let geo = super::layout::library_geometry(library_area, total_lines, indicator_width);
     let heart_col = geo.heart_col;
     let is_heart_click = x as usize >= heart_col && x as usize <= heart_col + 1;
-    let album_art_style = app.config.layout.base.album_art_style;
+    let album_art_style = app.config.layout.album_art_style;
 
     // Extract the data we need from the entry before dropping the borrow.
     let entries = app.library.flat_library();
@@ -2644,7 +2628,7 @@ mod tests {
         };
 
         fn make_ctx(list_width: usize) -> EntryRenderContext<'static> {
-            static EMPTY_COLORS: std::sync::LazyLock<HashMap<CoverArtId, QuadrantColors>> =
+            static EMPTY_COLORS: std::sync::LazyLock<HashMap<CoverArtId, Arc<ArtColorGrid>>> =
                 std::sync::LazyLock::new(HashMap::new);
             static EMPTY_GRIDS: std::sync::LazyLock<HashMap<CoverArtId, Arc<ArtColorGrid>>> =
                 std::sync::LazyLock::new(HashMap::new);

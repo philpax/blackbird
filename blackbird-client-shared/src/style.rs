@@ -1,4 +1,4 @@
-//! Style definitions shared between the blackbird clients.
+//! Style definitions shared between the blackbird frontends.
 
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -31,8 +31,8 @@ pub fn string_to_hsv(s: &str) -> Hsv {
     [hue, 0.75, 0.75]
 }
 
-/// Converts an HSV colour to a gamma-corrected `Rgb` (adapted from the
-/// retired GUI, fusing together hsv conversion and gamma correction).
+/// Converts an HSV colour to a gamma-corrected `Rgb`, fusing together HSV
+/// conversion and gamma correction.
 pub fn hsv_to_rgb(hsv: Hsv) -> Rgb {
     /// All ranges in 0-1, rgb is linear.
     fn from_hsv([h, s, v]: Hsv) -> Rgb {

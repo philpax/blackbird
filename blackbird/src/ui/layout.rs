@@ -286,8 +286,8 @@ pub(crate) fn layout_for(app: &App, size: Rect) -> ScreenLayout {
     let main = split_main(size);
     let is_loading = !app.logic.has_loaded_all_tracks();
 
-    let sidebar_position = app.config.layout.base.sidebar.position;
-    let sidebar_enabled = app.config.layout.base.sidebar.enabled;
+    let sidebar_position = app.config.layout.sidebar.position;
+    let sidebar_enabled = app.config.layout.sidebar.enabled;
     let show_sidebar = sidebar_enabled && !is_loading;
 
     // Start with the content area minus the lyrics sidebar (if any).
@@ -470,7 +470,8 @@ pub const TRANSPORT_BTN_NEXT: u16 = 9;
 
 // ── Album art overlay ───────────────────────────────────────────────────────
 
-pub const OVERLAY_WIDTH_FRACTION: f32 = blackbird_client_shared::OVERLAY_WIDTH_FRACTION;
+/// Fraction of the terminal width used for the album art overlay.
+pub const OVERLAY_WIDTH_FRACTION: f32 = 0.9;
 pub const OVERLAY_MIN_WIDTH: u16 = 10;
 pub const OVERLAY_BORDER_OVERHEAD: u16 = 2;
 pub const OVERLAY_X_BUTTON_OFFSET: u16 = 4;
@@ -686,7 +687,6 @@ pub const INERTIA_STOP_THRESHOLD: f64 = 0.1;
 pub const INERTIA_INITIAL_BOOST: f64 = 0.7;
 /// Exponential smoothing factor for drag velocity (0 = no smoothing, 1 = ignore new samples).
 pub const DRAG_VELOCITY_SMOOTHING: f64 = 0.3;
-pub use blackbird_client_shared::{SEEK_STEP_SECS, VOLUME_STEP};
 
 // ── Log view ────────────────────────────────────────────────────────────────
 
@@ -810,8 +810,8 @@ mod tests {
         app.focused_panel = FocusedPanel::Settings;
         // Enable the lyrics sidebar on the left so the order is
         // [lyrics][border][settings][panel].
-        app.config.layout.base.sidebar.enabled = true;
-        app.config.layout.base.sidebar.position = SidebarPosition::Left;
+        app.config.layout.sidebar.enabled = true;
+        app.config.layout.sidebar.position = SidebarPosition::Left;
         let layout = layout_for(&app, Rect::new(0, 0, 160, 24));
         let settings = layout.settings.expect("settings sidebar should exist");
         let sidebar = layout.lyrics_sidebar.expect("lyrics sidebar should exist");
@@ -920,7 +920,7 @@ mod tests {
         // --- Library focus, sidebar enabled, inline off (sidebar shown) ---
         let mut app = test_app();
         app.focused_panel = FocusedPanel::Library;
-        app.config.layout.base.sidebar.enabled = true;
+        app.config.layout.sidebar.enabled = true;
         assert_visible_components(
             &mut app,
             &[VisibleComponent::MainPanel, VisibleComponent::LyricsSidebar],
@@ -955,7 +955,7 @@ mod tests {
         // --- Settings focus with lyrics sidebar ---
         let mut app = test_app();
         app.focused_panel = FocusedPanel::Settings;
-        app.config.layout.base.sidebar.enabled = true;
+        app.config.layout.sidebar.enabled = true;
         assert_visible_components(
             &mut app,
             &[
@@ -984,7 +984,7 @@ mod tests {
         // --- Lyrics full panel (no sidebar, components enabled) ---
         let mut app = test_app();
         app.focused_panel = FocusedPanel::Lyrics;
-        app.config.layout.base.sidebar.enabled = false;
+        app.config.layout.sidebar.enabled = false;
         // Give the sidebar a component so the full panel draws components.
         app.sidebar.order = smallvec::smallvec![crate::ui::sidebar::SidebarComponentId::Lyrics];
         assert_visible_components(
@@ -996,7 +996,7 @@ mod tests {
         // --- Lyrics-with-sidebar (renders the library, sidebar shown) ---
         let mut app = test_app();
         app.focused_panel = FocusedPanel::Lyrics;
-        app.config.layout.base.sidebar.enabled = true;
+        app.config.layout.sidebar.enabled = true;
         assert_visible_components(
             &mut app,
             &[VisibleComponent::MainPanel, VisibleComponent::LyricsSidebar],
@@ -1006,14 +1006,14 @@ mod tests {
         // --- Loading (nothing but the main panel) ---
         let mut app = test_app();
         app.focused_panel = FocusedPanel::Library;
-        app.config.layout.base.sidebar.enabled = true;
+        app.config.layout.sidebar.enabled = true;
         app.logic.set_has_loaded_all_tracks(false);
         assert_visible_components(&mut app, &[VisibleComponent::MainPanel], "Loading");
 
         // --- Library with sidebar + inline on + synced ---
         let mut app = test_app();
         app.focused_panel = FocusedPanel::Library;
-        app.config.layout.base.sidebar.enabled = true;
+        app.config.layout.sidebar.enabled = true;
         app.inline_lyrics_mode = true;
         inject_synced_lyrics(&mut app, &bc::blackbird_state::TrackId("t1".into()));
         assert_visible_components(

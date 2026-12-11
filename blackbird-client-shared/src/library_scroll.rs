@@ -1,24 +1,26 @@
-//! Library scroll indicator logic shared between the blackbird clients.
+//! The library's scroll indicator labels.
 //!
-//! This module computes scroll indicator positions based on the current sort order.
-//! For alphabetical sorting, it shows letters (A-Z). For year-based sorting (newest
-//! first or recently added), it shows full years (e.g., "2024").
+//! This module computes where the scroll indicator labels go based on the
+//! current sort order. For alphabetical sorting, it shows letters (A-Z). For
+//! year-based sorting (newest first or recently added), it shows full years
+//! (e.g., "2024").
 
 use std::borrow::Cow;
 
-/// Computes scroll indicator positions as fractions of total content.
+/// Computes the scroll indicator labels for an indicator `visible_height`
+/// rows (or pixels) tall.
 ///
-/// Takes an iterator of (label, line_count) pairs for each group/entry,
-/// and returns a list of (label, fraction) pairs representing where each
-/// section starts in the library.
-///
-/// The `cluster_threshold` parameter controls how close labels can be before
-/// they are merged (typically a fixed small threshold for the retired GUI, or
-/// 1.0/visible_height for the TUI).
+/// Takes an iterator of (label, line_count) pairs for each group/entry, and
+/// returns a list of (label, row) pairs, where `row` is the indicator row at
+/// which the label's section starts. Labels closer together than one row
+/// are merged, keeping the label with the most entries.
 pub fn compute_positions<'a>(
     entries: impl Iterator<Item = (Cow<'a, str>, usize)>,
-    cluster_threshold: f32,
-) -> Vec<(String, f32)> {
+    visible_height: usize,
+) -> Vec<(String, usize)> {
+    if visible_height == 0 {
+        return Vec::new();
+    }
     // Collect label positions with counts for clustering.
     let mut label_positions: Vec<(String, f32, usize)> = Vec::new();
     let mut current_line = 0usize;
@@ -56,8 +58,11 @@ pub fn compute_positions<'a>(
         return Vec::new();
     }
 
-    // Cluster nearby labels to avoid overlap.
-    cluster_labels(label_positions, cluster_threshold)
+    let height = visible_height as f32;
+    cluster_labels(label_positions, 1.0 / height)
+        .into_iter()
+        .map(|(label, fraction)| (label, (fraction * height) as usize))
+        .collect()
 }
 
 /// Clusters labels that are too close together, keeping the one with highest count.

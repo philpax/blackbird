@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-media-controls = ["dep:souvlaki"]
+media-controls = ["dep:souvlaki", "dep:windows"]
 
 [dependencies]
 blackbird-core = { path = "../blackbird-core", default-features = false }
@@ -14,6 +14,9 @@ image = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 souvlaki = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, optional = true }
 
 [dev-dependencies]
 blackbird-test-support = { path = "../blackbird-test-support" }

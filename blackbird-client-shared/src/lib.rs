@@ -1,11 +1,12 @@
+//! The frontend-agnostic layer shared by blackbird frontends: configuration,
+//! styles, the cover art byte cache, lyrics state, media controls, and the
+//! small helpers every frontend needs.
+
 /// Volume adjustment step (5%).
 pub const VOLUME_STEP: f32 = 0.05;
 
-/// Seek step in seconds.
+/// Seek step in seconds, for keyboard and media-control seeks alike.
 pub const SEEK_STEP_SECS: i64 = 5;
-
-/// Fraction of the window/terminal width used for the album art overlay.
-pub const OVERLAY_WIDTH_FRACTION: f32 = 0.9;
 
 pub mod config;
 pub mod cover_art_cache;

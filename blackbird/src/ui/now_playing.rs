@@ -1,9 +1,9 @@
-use blackbird_client_shared::cover_art_cache::Resolution;
+use blackbird_client_shared::{cover_art_cache::Resolution, style::HeartState};
 use blackbird_core::{self as bc, PlaybackMode, PlaybackState};
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
@@ -14,7 +14,7 @@ use crate::{
     ui::album_art_overlay::AlbumArtOverlay,
 };
 
-use super::{ToColor, string_to_color};
+use super::{ToColor, heart_to_tui, string_to_color};
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Extract style colors upfront to avoid borrow conflicts.
@@ -51,16 +51,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         mouse_pos.is_some_and(|(mx, my)| mx == info_area.x && my == area.y + 1);
 
     let (track_heart, track_heart_style) = heart_to_tui(
-        blackbird_client_shared::style::HeartState::from_interaction(
-            tdd.starred,
-            track_heart_hovered,
-        ),
+        HeartState::from_interaction(tdd.starred, track_heart_hovered),
+        track_duration_color,
     );
     let (album_heart, album_heart_style) = heart_to_tui(
-        blackbird_client_shared::style::HeartState::from_interaction(
-            album_starred,
-            album_heart_hovered,
-        ),
+        HeartState::from_interaction(album_starred, album_heart_hovered),
+        track_duration_color,
     );
 
     let artist_display = if let Some(ref track_artist) = tdd.track_artist {
@@ -165,15 +161,9 @@ fn draw_album_art(
         return;
     }
 
-    // Request a graphics-protocol image before calling `get()` (which takes
-    // `&mut self`), so we can use the result during rendering without a
-    // borrow conflict.
-    let protocol = app.cover_art_cache.get_protocol(
-        cover_art_id,
-        Resolution::Library,
-        thumbnail.cols,
-        thumbnail.rows,
-    );
+    let protocol =
+        app.cover_art_cache
+            .protocol(cover_art_id, Resolution::Library, thumbnail.size());
 
     if let Some(ref protocol) = protocol {
         // Graphics protocol available — render the actual image.
@@ -185,22 +175,12 @@ fn draw_album_art(
 
     // Fall back to the existing 4×4 half-block rendering.
     let left_x = area.x + thumbnail.left_margin;
-    let art = app.cover_art_cache.get(cover_art_id);
+    let art = app.cover_art_cache.thumbnail_colors(cover_art_id);
     for term_row in 0..thumbnail.rows.min(area.height) {
         let top = (term_row * 2) as usize;
         let spans = super::art_row_spans(&art, top, top + 1);
         let row_rect = Rect::new(left_x, top_y + term_row, thumbnail.cols, 1);
         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
-    }
-}
-
-/// Map a [`HeartState`] to a TUI string and style.
-fn heart_to_tui(state: blackbird_client_shared::style::HeartState) -> (&'static str, Style) {
-    use blackbird_client_shared::style::HeartState;
-    match state {
-        HeartState::Hidden => (" ", Style::default()),
-        HeartState::Preview | HeartState::Active => ("\u{2665}", Style::default().fg(Color::Red)),
-        HeartState::HoveredActive => ("\u{2665}", Style::default().fg(Color::White)),
     }
 }
 

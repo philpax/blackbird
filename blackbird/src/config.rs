@@ -1,38 +1,47 @@
-use std::path::Path;
+//! The TUI's configuration, read from `config.toml`.
+//!
+//! The TUI config embeds the sections every frontend shares
+//! ([`blackbird_client_shared::config::Config`]) with `#[serde(flatten)]` and
+//! adds the sections and fields only the TUI uses, following the convention in
+//! `CONTRIBUTING.md`. The wrappers deref to the shared structs they embed, so
+//! shared fields read as `config.layout.sidebar` rather than through the
+//! embedding fields. Unknown keys, such as settings only another frontend
+//! uses, are preserved via `#[serde(flatten)]` catch-all fields, so saving the
+//! config doesn't lose them.
+use std::{
+    ops::{Deref, DerefMut},
+    path::Path,
+};
 
+use blackbird_client_shared::config as shared;
 use blackbird_core as bc;
 use serde::{Deserialize, Serialize};
 
-/// Config is read from `config.toml`.
-/// Unknown fields (keybindings from the retired GUI, GUI style fields, etc.) are
-/// preserved via `#[serde(flatten)]` catch-all fields, allowing safe
-/// roundtripping between clients.
-///
-/// Fields from the shared config (`server`, `last_playback`, `layout`) are declared
-/// explicitly here rather than via `#[serde(flatten)]` so that `layout` can be replaced
-/// with the TUI-specific [`Layout`] wrapper.
+/// The TUI's configuration: the shared sections plus [`General`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Config {
-    #[serde(default)]
     pub general: General,
-    #[serde(default)]
-    pub style: blackbird_client_shared::style::Style,
-    /// Layout settings, extending the shared layout with TUI-specific fields.
-    #[serde(default)]
-    pub layout: Layout,
-    /// Server connection settings.
-    #[serde(default)]
-    pub server: blackbird_shared::config::Server,
-    /// Last playback state, persisted across sessions.
-    #[serde(default)]
-    pub last_playback: blackbird_client_shared::config::LastPlayback,
-    /// Playback-related settings shared across clients.
-    #[serde(default)]
-    pub playback: blackbird_client_shared::config::Playback,
-    /// Catch-all for unknown top-level sections (e.g. keybindings from GUI).
+    /// The shared sections, with the TUI's [`Layout`] as the layout section.
+    #[serde(flatten)]
+    pub shared: shared::Config<Layout>,
+    /// Catch-all for unknown top-level sections.
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+impl Deref for Config {
+    type Target = shared::Config<Layout>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+impl DerefMut for Config {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.shared
+    }
 }
 
 /// Controls how album art is rendered in the TUI.
@@ -51,58 +60,59 @@ pub enum AlbumArtProtocol {
     Halfblock,
 }
 
-/// TUI layout configuration, extending the shared [`blackbird_client_shared::config::Layout`]
-/// with TUI-specific fields. Unknown fields from other clients are preserved via the catch-all.
+/// TUI layout configuration, extending the shared [`shared::Layout`] with
+/// TUI-specific fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Layout {
     /// Use the terminal's native background color instead of the configured one.
-    #[serde(default)]
     pub use_terminal_background: bool,
     /// Controls how album art is rendered (graphics protocol vs. half-blocks).
-    #[serde(default)]
     pub album_art_protocol: AlbumArtProtocol,
-    /// Width of the sidebar in terminal columns, when visible. (Formerly
-    /// `lyrics_sidebar_width`; the old key still parses via `alias`.)
-    #[serde(default = "default_sidebar_width", alias = "lyrics_sidebar_width")]
+    /// Width of the sidebar in terminal columns, when visible. The key was
+    /// renamed from `lyrics_sidebar_width`, which still parses.
+    #[serde(alias = "lyrics_sidebar_width")]
     pub sidebar_width: u16,
     /// Width of the settings sidebar (the settings list) in columns.
-    #[serde(default = "default_settings_sidebar_width")]
     pub settings_sidebar_width: u16,
     /// Whether the inline lyrics overlay shows at the bottom of the content
-    /// area. Independent of the sidebar: `lyrics_display` decides sidebar
-    /// position, and this flag additionally shows the overlay whenever synced
-    /// lyrics are available. Kept for backwards compatibility with the retired
-    /// GUI's `show_inline_lyrics` key.
-    #[serde(default)]
+    /// area whenever synced lyrics are available, independently of the
+    /// sidebar.
     pub show_inline_lyrics: bool,
     /// Shared layout settings.
     #[serde(flatten)]
-    pub base: blackbird_client_shared::config::Layout,
-    /// Catch-all for unknown fields from other clients.
+    pub shared: shared::Layout,
+    /// Catch-all for unknown layout fields.
     #[serde(flatten)]
     pub extra: toml::Table,
 }
+
 impl Default for Layout {
     fn default() -> Self {
         Self {
             use_terminal_background: false,
             album_art_protocol: AlbumArtProtocol::default(),
-            sidebar_width: default_sidebar_width(),
-            settings_sidebar_width: default_settings_sidebar_width(),
+            sidebar_width: 30,
+            settings_sidebar_width: 40,
             show_inline_lyrics: false,
-            base: blackbird_client_shared::config::Layout::default(),
+            shared: shared::Layout::default(),
             extra: toml::Table::new(),
         }
     }
 }
 
-fn default_sidebar_width() -> u16 {
-    30
+impl Deref for Layout {
+    type Target = shared::Layout;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
 }
 
-fn default_settings_sidebar_width() -> u16 {
-    40
+impl DerefMut for Layout {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.shared
+    }
 }
 
 impl Config {
@@ -136,15 +146,17 @@ impl Config {
     }
 }
 
+/// General TUI settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct General {
     pub volume: f32,
     pub tick_rate_ms: u64,
-    /// Catch-all for unknown fields (e.g. GUI-specific window settings).
+    /// Catch-all for unknown fields.
     #[serde(flatten)]
     pub extra: toml::Table,
 }
+
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -158,6 +170,197 @@ impl Default for General {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config with a value for every field of every section, plus unknown
+    /// keys wherever a catch-all preserves them. Every float is exactly
+    /// representable as an `f32`, so values survive the roundtrip unchanged.
+    const FULL_CONFIG: &str = r#"
+top_level_unknown = "kept"
+
+[general]
+volume = 0.75
+tick_rate_ms = 50
+window_width = 1280
+
+[style.general]
+background = [0.015625, 0.5, 0.25]
+text = [0.03125, 0.5, 0.25]
+
+[style.library]
+album = [0.046875, 0.5, 0.25]
+album_length = [0.0625, 0.5, 0.25]
+album_year = [0.078125, 0.5, 0.25]
+track_number = [0.09375, 0.5, 0.25]
+track_length = [0.109375, 0.5, 0.25]
+track_name = [0.125, 0.5, 0.25]
+track_name_hovered = [0.140625, 0.5, 0.25]
+track_name_playing = [0.15625, 0.5, 0.25]
+track_duration = [0.171875, 0.5, 0.25]
+border = [0.1875, 0.5, 0.25]
+
+[style.sidebar]
+lyrics_text = [0.203125, 0.5, 0.25]
+lyrics_timestamp = [0.21875, 0.5, 0.25]
+similar_text = [0.234375, 0.5, 0.25]
+lyrics_border = [0.25, 0.5, 0.25]
+similar_border = [0.265625, 0.5, 0.25]
+queue_border = [0.28125, 0.5, 0.25]
+
+[style.now_playing]
+text = [0.296875, 0.5, 0.25]
+track_name = [0.3125, 0.5, 0.25]
+track_name_playing = [0.328125, 0.5, 0.25]
+duration = [0.34375, 0.5, 0.25]
+border = [0.359375, 0.5, 0.25]
+
+[style.panels]
+border = [0.375, 0.5, 0.25]
+search_highlight = [0.390625, 0.5, 0.25]
+
+[layout]
+use_terminal_background = true
+album_art_protocol = "halfblock"
+sidebar_width = 42
+settings_sidebar_width = 50
+show_inline_lyrics = true
+album_art_style = "below_album"
+album_spacing = 2
+scroll_multiplier = 25.0
+lyrics_display = "right"
+
+[layout.sidebar]
+enabled = false
+position = "left"
+components = ["queue", "lyrics", "similar_songs"]
+similar_songs_count = 35
+heights = [0.5, 0.25, 0.25]
+
+[server]
+base_url = "https://music.example.com"
+username = "listener"
+password = "hunter2"
+transcode = true
+
+[last_playback]
+track_id = "track-123"
+track_position_secs = 93.5
+playback_mode = "LikedGroupShuffle"
+sort_order = "RecentlyAdded"
+
+[playback]
+apply_replaygain = false
+replaygain_preamp_db = 4.5
+
+[keybindings]
+play = "space"
+"#;
+
+    /// Loading a config and saving it again writes back exactly the keys and
+    /// values that were read, in the same sections, including keys only the
+    /// catch-alls know about.
+    #[test]
+    fn loading_then_saving_preserves_every_key() {
+        let config: Config = toml::from_str(FULL_CONFIG).unwrap();
+        let saved = toml::to_string(&config).unwrap();
+
+        let read: toml::Table = toml::from_str(FULL_CONFIG).unwrap();
+        let written: toml::Table = toml::from_str(&saved).unwrap();
+        assert_eq!(read, written, "saved config:\n{saved}");
+
+        let reloaded: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(config, reloaded);
+    }
+
+    /// The fixture really does set every field: none of them is left at its
+    /// default, so the roundtrip above can't pass by writing defaults back.
+    #[test]
+    fn full_config_sets_every_field() {
+        let config: Config = toml::from_str(FULL_CONFIG).unwrap();
+        let default = Config::default();
+        assert_ne!(config.general.volume, default.general.volume);
+        assert_ne!(config.general.tick_rate_ms, default.general.tick_rate_ms);
+        assert_ne!(
+            config.layout.use_terminal_background,
+            default.layout.use_terminal_background
+        );
+        assert_ne!(
+            config.layout.album_art_protocol,
+            default.layout.album_art_protocol
+        );
+        assert_ne!(config.layout.sidebar_width, default.layout.sidebar_width);
+        assert_ne!(
+            config.layout.settings_sidebar_width,
+            default.layout.settings_sidebar_width
+        );
+        assert_ne!(
+            config.layout.show_inline_lyrics,
+            default.layout.show_inline_lyrics
+        );
+        assert_ne!(
+            config.layout.album_art_style,
+            default.layout.album_art_style
+        );
+        assert_ne!(config.layout.album_spacing, default.layout.album_spacing);
+        assert_ne!(
+            config.layout.scroll_multiplier,
+            default.layout.scroll_multiplier
+        );
+        assert_ne!(
+            config.layout.sidebar.enabled,
+            default.layout.sidebar.enabled
+        );
+        assert_ne!(
+            config.layout.sidebar.position,
+            default.layout.sidebar.position
+        );
+        assert_ne!(
+            config.layout.sidebar.components(),
+            default.layout.sidebar.components()
+        );
+        assert_ne!(
+            config.layout.sidebar.similar_songs_count,
+            default.layout.sidebar.similar_songs_count
+        );
+        assert_ne!(
+            config.layout.sidebar.heights(),
+            default.layout.sidebar.heights()
+        );
+        assert_ne!(config.server, default.server);
+        assert_ne!(
+            config.last_playback.track_id,
+            default.last_playback.track_id
+        );
+        assert_ne!(
+            config.last_playback.track_position_secs,
+            default.last_playback.track_position_secs
+        );
+        assert_ne!(
+            config.last_playback.playback_mode,
+            default.last_playback.playback_mode
+        );
+        assert_ne!(
+            config.last_playback.sort_order,
+            default.last_playback.sort_order
+        );
+        assert_ne!(
+            config.playback.apply_replaygain,
+            default.playback.apply_replaygain
+        );
+        assert_ne!(
+            config.playback.replaygain_preamp_db,
+            default.playback.replaygain_preamp_db
+        );
+        for field in blackbird_client_shared::style::GROUPS
+            .iter()
+            .flat_map(|group| group.fields)
+        {
+            assert!(
+                !field.is_default(&config.style),
+                "{} is left at its default",
+                field.label
+            );
+        }
+    }
 
     #[test]
     fn config_roundtrip() {
@@ -190,10 +393,10 @@ mod tests {
 [layout]
 lyrics_display = "right"
 use_terminal_background = false
-some_gui_only_field = 42
+another_frontends_field = 42
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        // `lyrics_display` (from the retired GUI) is now an unknown field and
+        // `lyrics_display` is an obsolete key, now an unknown field that
         // must be preserved in the catch-all rather than erroring.
         assert_eq!(
             config.layout.extra.get("lyrics_display"),
@@ -202,12 +405,12 @@ some_gui_only_field = 42
         assert!(!config.layout.use_terminal_background);
         // The unknown field should be preserved in the catch-all.
         assert_eq!(
-            config.layout.extra.get("some_gui_only_field"),
+            config.layout.extra.get("another_frontends_field"),
             Some(&toml::Value::Integer(42))
         );
         // And it roundtrips.
         let re_serialized = toml::to_string(&config).unwrap();
-        assert!(re_serialized.contains("some_gui_only_field = 42"));
+        assert!(re_serialized.contains("another_frontends_field = 42"));
     }
 
     #[test]
@@ -268,7 +471,7 @@ lyrics_sidebar_width = 42
 
     #[test]
     fn config_parses_legacy_show_inline_lyrics() {
-        // The retired GUI's `show_inline_lyrics` flag lives in `[layout]`; it
+        // `show_inline_lyrics` lives in `[layout]` next to obsolete keys; it
         // should parse into the explicit field (not the catch-all) so the TUI
         // honours it.
         let toml_str = r#"

@@ -12,7 +12,7 @@ pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
 
-use blackbird_client_shared::style as shared_style;
+use blackbird_client_shared::style::{self as shared_style, HeartState};
 use blackbird_core::{self as bc, TrackDisplayDetails, blackbird_state::TrackId};
 use ratatui::{
     Frame,
@@ -27,7 +27,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     app::{App, FocusedPanel},
-    cover_art::ArtColors,
+    cover_art::ArtColorGrid,
     keys,
 };
 
@@ -262,23 +262,43 @@ fn dimmed_style_color(hsv: shared_style::Hsv) -> Color {
     style_color([h, s, v * DIM_BRIGHTNESS])
 }
 
-/// Builds half-block art spans for one terminal row from a 4x4 color grid,
-/// stretching to [`layout::art_cols()`] display columns via nearest-neighbor
-/// mapping.
+/// Maps a [`HeartState`] to the heart glyph and style: filled when starred,
+/// an outline while hovered, red unless hovering would unstar. A hidden heart
+/// is a space in `hidden_color`, so it inherits the surrounding style.
+pub(crate) fn heart_to_tui(state: HeartState, hidden_color: Color) -> (&'static str, Style) {
+    if !state.visible() {
+        return (" ", Style::default().fg(hidden_color));
+    }
+    let glyph = if state.filled() {
+        "\u{2665}"
+    } else {
+        "\u{2661}"
+    };
+    let color = if state.is_red() {
+        Color::Red
+    } else {
+        Color::White
+    };
+    (glyph, Style::default().fg(color))
+}
+
+/// Builds half-block art spans for one terminal row from a thumbnail color
+/// grid, stretching to [`layout::art_cols()`] display columns via
+/// nearest-neighbor mapping.
 pub(crate) fn art_row_spans(
-    colors: &ArtColors,
+    grid: &ArtColorGrid,
     top_row: usize,
     bot_row: usize,
 ) -> Vec<Span<'static>> {
     let cols = layout::art_cols();
     let mut spans = Vec::with_capacity(cols as usize);
     for col in 0..cols {
-        let data_col = col as usize * 4 / cols as usize;
+        let data_col = col as usize * grid.cols() / cols as usize;
         spans.push(Span::styled(
             "\u{2580}",
             Style::default()
-                .fg(colors.colors[top_row][data_col])
-                .bg(colors.colors[bot_row][data_col]),
+                .fg(grid.colors[top_row][data_col])
+                .bg(grid.colors[bot_row][data_col]),
         ));
     }
     spans
@@ -455,8 +475,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// Hashes a string to produce a pleasing colour (uses shared implementation).
-/// Uses gamma-corrected version to match the retired GUI's color rendering.
+/// Hashes a string to produce a pleasing, gamma-corrected colour.
 pub fn string_to_color(s: &str) -> Color {
     style_color(shared_style::string_to_hsv(s))
 }

@@ -1,21 +1,19 @@
 //! Cover art caching and derived-artifact management for the TUI.
 //!
-//! Wraps the shared [`blackbird_client_shared::cover_art_cache`] cache
+//! Wraps the frontend-agnostic [`blackbird_client_shared::cover_art_cache`]
 //! (which owns fetching, resolution tiers, and eviction) with the
 //! TUI-specific artifacts derived from the raw image bytes: quantized color
 //! grids for half-block rendering ([`quantize`]), and ratatui-image
 //! protocols for terminals with a graphics protocol. Each artifact family
 //! lives in a [`derived_cache::DerivedCache`] keyed by cover art id and
 //! render size, which encodes the shared compute/upgrade/eviction
-//! lifecycle; background work runs on a
-//! [`blackbird_client_shared::thread_pool::ThreadPool`].
+//! lifecycle. The byte cache's disk writes and the artifact computes share
+//! one [`ThreadPool`].
 
 mod derived_cache;
 mod quantize;
 
-pub use quantize::{
-    ArtColorGrid, ArtColors, QuadrantColors, compute_art_grid, compute_quadrant_colors,
-};
+pub use quantize::ArtColorGrid;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -42,7 +40,7 @@ use ratatui_image::{
 };
 
 use derived_cache::DerivedCache;
-use quantize::image_aspect_ratio;
+use quantize::{compute_art_grid, image_aspect_ratio};
 
 const POOL_SIZE: usize = 4;
 /// Sized for the demand set: up to three pages of library entries (the
@@ -51,9 +49,14 @@ const POOL_SIZE: usize = 4;
 const MAX_CACHE_SIZE: usize = 150;
 const CACHE_ENTRY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The thumbnail colour grid's size in half-block pixels: 4 columns by 4
+/// rows, which is two terminal lines of half-blocks.
+pub const THUMBNAIL_GRID_SIZE: usize = 4;
+
+/// The TUI's data for a cached image, alongside the bytes the shared cache
+/// holds.
 #[derive(Clone)]
 pub struct TuiCoverArt {
-    raw_bytes: Arc<[u8]>,
     /// Aspect ratio (height / width) of the source image. Computed from the
     /// image header so it is available without a full decode.
     aspect_ratio: Option<f64>,
@@ -62,7 +65,6 @@ pub struct TuiCoverArt {
 impl ClientData for TuiCoverArt {
     fn from_image_data(data: &Arc<[u8]>, _id: &CoverArtId, _resolution: Resolution) -> Self {
         TuiCoverArt {
-            raw_bytes: data.clone(),
             aspect_ratio: image_aspect_ratio(data),
         }
     }
@@ -82,15 +84,15 @@ type GridKey = (CoverArtId, usize, usize);
 /// size in character cells.
 type ProtocolKey = (CoverArtId, u16, u16);
 
+/// Encoded image bytes, with the resolution they came from.
+type SourceBytes = (Resolution, Arc<[u8]>);
+
 pub struct CoverArtCache {
     inner: cover_art_cache::CoverArtCache<TuiCoverArt>,
     pool: ThreadPool,
-    /// 4×4 thumbnail colors for `LeftOfAlbum` mode. Always computed
-    /// synchronously from the 16px low-res image, so this cache is only ever
-    /// seeded, never spawns background computes.
-    colors: DerivedCache<CoverArtId, QuadrantColors>,
-    /// Color grids for the library BelowAlbum art and the overlay, keyed by
-    /// `(CoverArtId, cols, rows)`.
+    /// Color grids for half-block rendering, keyed by `(CoverArtId, cols,
+    /// rows)`: the 4×4 thumbnails, the library BelowAlbum art, and the
+    /// overlay.
     grids: DerivedCache<GridKey, ArtColorGrid>,
 
     // ── Image protocol (graphics protocol) caches ──────────────────────────
@@ -101,41 +103,16 @@ pub struct CoverArtCache {
     /// [`set_picker`]: CoverArtCache::set_picker
     protocol_picker: Option<Picker>,
     /// Fixed-size protocols for the now-playing thumbnail, library
-    /// thumbnails, and the overlay, keyed by `(CoverArtId, width, height)`
-    /// in character cells so that different render sizes get distinct
-    /// protocols.
-    protocols: DerivedCache<ProtocolKey, Protocol>,
-    /// Sliced protocols for the library BelowAlbum art (scrollable). Keyed
-    /// like `protocols`; the art area dimensions derive from the terminal
-    /// size (`large_art_cols()`), so a resize produces new keys and
-    /// recomputes the art.
-    sliced_protocols: DerivedCache<ProtocolKey, SlicedProtocol>,
-    /// Protocol keys drawn since the last [`begin_frame`]. An image protocol
-    /// transmits its image to the terminal once, then only emits lightweight
-    /// placeholder cells that reference it by id; the transmitted image
-    /// persists in the terminal's own store. [`update`] evicts protocols not
-    /// drawn in the most recent frame, and deletes their terminal images (see
-    /// `protocol_ids`), so the terminal's store stays bounded to what is on
-    /// screen. Tracked separately per cache because a fixed-size and a sliced
-    /// protocol can share a key.
-    ///
-    /// [`begin_frame`]: CoverArtCache::begin_frame
-    /// [`update`]: CoverArtCache::update
-    visible_protocols: HashSet<ProtocolKey>,
-    visible_sliced_protocols: HashSet<ProtocolKey>,
-    /// The kitty image id assigned to each live protocol, so its terminal
-    /// image can be deleted on eviction and overwritten (rather than
-    /// duplicated) when the same key is rebuilt at a higher resolution.
-    /// Without this bookkeeping the terminal accumulates an image per
-    /// distinct (art, size) ever shown until it hits its own storage limit
-    /// and evicts images that are still on screen, blanking them. Separate
-    /// maps mirror the two protocol caches; both draw ids from
-    /// `next_protocol_id`.
-    protocol_ids: HashMap<ProtocolKey, u32>,
-    sliced_protocol_ids: HashMap<ProtocolKey, u32>,
-    /// Monotonic source of kitty image ids. Starts at 0 and pre-increments,
-    /// so ids begin at 1 (id 0 is avoided) and never repeat within a session.
-    next_protocol_id: u32,
+    /// thumbnails, and the overlay.
+    fixed: ProtocolSet<Protocol>,
+    /// Sliced protocols for the library BelowAlbum art (scrollable). The art
+    /// area dimensions derive from the terminal size (`large_art_cols()`), so
+    /// a resize produces new keys and recomputes the art.
+    sliced: ProtocolSet<SlicedProtocol>,
+    /// Monotonic source of kitty image ids, shared by both protocol sets.
+    /// Starts at 0 and pre-increments, so ids begin at 1 (id 0 is avoided)
+    /// and never repeat within a session.
+    next_image_id: u32,
     /// Kitty image-deletion escape sequences accumulated during [`update`],
     /// drained by the render loop via [`take_pending_deletes`] and written to
     /// the terminal. Deferred rather than written inline because the cache
@@ -152,24 +129,21 @@ impl CoverArtCache {
         cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
         cache_dir: PathBuf,
     ) -> Self {
+        let pool = ThreadPool::new(POOL_SIZE);
         Self {
             inner: cover_art_cache::CoverArtCache::new(
                 cover_art_loaded_rx,
                 cache_dir,
                 MAX_CACHE_SIZE,
                 CACHE_ENTRY_TIMEOUT,
+                pool.clone(),
             ),
-            pool: ThreadPool::new(POOL_SIZE),
-            colors: DerivedCache::new("thumbnail colors"),
+            pool,
             grids: DerivedCache::new("color grid"),
             protocol_picker: None,
-            protocols: DerivedCache::new("image protocol"),
-            sliced_protocols: DerivedCache::new("sliced image protocol"),
-            visible_protocols: HashSet::new(),
-            visible_sliced_protocols: HashSet::new(),
-            protocol_ids: HashMap::new(),
-            sliced_protocol_ids: HashMap::new(),
-            next_protocol_id: 0,
+            fixed: ProtocolSet::new("image protocol"),
+            sliced: ProtocolSet::new("sliced image protocol"),
+            next_image_id: 0,
             pending_deletes: String::new(),
         }
     }
@@ -188,87 +162,45 @@ impl CoverArtCache {
 
     /// Start a new demand frame in the underlying cache, and reset the set
     /// of protocols considered visible. Call once at the start of each draw;
-    /// the `get*` methods then rebuild both the demand set and the visible-
+    /// the art getters then rebuild both the demand set and the visible-
     /// protocol set from the art that is actually rendered. Between draws
     /// the last frame's demand and visibility stay in effect, keeping
     /// visible art alive while the UI is idle (e.g. while paused).
     pub fn begin_frame(&mut self) {
         self.inner.begin_frame();
-        self.visible_protocols.clear();
-        self.visible_sliced_protocols.clear();
+        self.fixed.begin_frame();
+        self.sliced.begin_frame();
     }
 
     /// Reconciles the underlying cache against the current demand (fetches,
     /// eviction, prefetch) and drains completed color/grid computations.
     /// Returns `true` if any visual state changed.
     pub fn update(&mut self, logic: &Logic) -> bool {
-        let mut changed = false;
-
         let result = self.inner.update(logic);
-        if !result.evicted.is_empty() || !result.upgraded.is_empty() {
-            changed = true;
-        }
+        let mut changed = !result.evicted.is_empty() || !result.upgraded.is_empty();
+
         let is_tmux = self.protocol_picker.as_ref().is_some_and(Picker::is_tmux);
         for id in &result.evicted {
-            self.colors.evict_matching(|color_id| color_id == id);
             self.grids.evict_matching(|(grid_id, _, _)| grid_id == id);
-            let evicted = self
-                .protocols
-                .evict_matching(|(proto_id, _, _)| proto_id == id);
-            forget_protocol_images(
-                &mut self.pending_deletes,
-                &mut self.protocol_ids,
-                is_tmux,
-                &evicted,
-            );
-            let evicted = self
-                .sliced_protocols
-                .evict_matching(|(sliced_id, _, _)| sliced_id == id);
-            forget_protocol_images(
-                &mut self.pending_deletes,
-                &mut self.sliced_protocol_ids,
-                is_tmux,
-                &evicted,
-            );
+            self.fixed.evict_art(id, &mut self.pending_deletes, is_tmux);
+            self.sliced
+                .evict_art(id, &mut self.pending_deletes, is_tmux);
         }
 
-        // Evict image protocols whose art was not drawn in the most recent
-        // frame, so re-entering the viewport rebuilds and re-transmits them,
-        // and delete their terminal images so the terminal's store stays
-        // bounded to what is on screen (see the `protocol_ids` field).
         // Undrawn protocols aren't visible, so dropping them changes nothing
         // on screen — hence no `changed` update here. Color grids have no
         // terminal-side state and are left tied to the byte cache above.
-        let evicted = {
-            let visible = &self.visible_protocols;
-            self.protocols.evict_matching(|key| !visible.contains(key))
-        };
-        forget_protocol_images(
-            &mut self.pending_deletes,
-            &mut self.protocol_ids,
-            is_tmux,
-            &evicted,
-        );
-        let evicted = {
-            let visible = &self.visible_sliced_protocols;
-            self.sliced_protocols
-                .evict_matching(|key| !visible.contains(key))
-        };
-        forget_protocol_images(
-            &mut self.pending_deletes,
-            &mut self.sliced_protocol_ids,
-            is_tmux,
-            &evicted,
-        );
+        self.fixed.evict_undrawn(&mut self.pending_deletes, is_tmux);
+        self.sliced
+            .evict_undrawn(&mut self.pending_deletes, is_tmux);
 
         // Upgraded entries need no explicit invalidation: `changed` above
-        // forces a redraw, and the `get*` methods compare the cached source
+        // forces a redraw, and the getters compare the cached source
         // resolution against the best available bytes on every call.
 
-        changed |= self.colors.drain();
         changed |= self.grids.drain();
-        changed |= self.protocols.drain();
-        changed |= self.sliced_protocols.drain();
+        changed |= self.fixed.cache.drain();
+        changed |= self.sliced.cache.drain();
 
         changed
     }
@@ -291,67 +223,26 @@ impl CoverArtCache {
             .demand(cover_art_id, Resolution::Library, CachePriority::Nearby);
     }
 
-    /// Get quadrant colors for a cover art entry at low resolution.
-    /// Used for LeftOfAlbum thumbnail colors.
-    pub fn get(&mut self, cover_art_id: Option<&CoverArtId>) -> QuadrantColors {
-        let Some(id) = cover_art_id else {
-            return QuadrantColors::default();
-        };
-
-        let _ = self
-            .inner
-            .get(Some(id), Resolution::Low, CachePriority::Visible);
-
-        // The colors always come from the 16px low-res image, which is
-        // trivially cheap to process — compute synchronously so the first
-        // frame shows colors instead of gray.
-        if !self.colors.has_value(id)
-            && let Some(low_res) = self
-                .inner
-                .get_resolution(id, Resolution::Low)
-                .map(|data| data.raw_bytes.clone())
-        {
-            self.colors.insert(
-                id.clone(),
-                Resolution::Low,
-                Arc::new(compute_quadrant_colors(&low_res)),
-            );
-        }
-
-        self.colors
-            .get(id)
-            .map(|colors| *colors)
-            .unwrap_or_default()
+    /// Returns the 4×4 thumbnail colour grid for LeftOfAlbum headers and the
+    /// now-playing thumbnail. It always comes from the 16px low-res image,
+    /// which is cheap enough to process synchronously.
+    pub fn thumbnail_colors(&mut self, cover_art_id: Option<&CoverArtId>) -> Arc<ArtColorGrid> {
+        self.art_grid(
+            cover_art_id,
+            THUMBNAIL_GRID_SIZE,
+            THUMBNAIL_GRID_SIZE,
+            Resolution::Low,
+        )
+        .0
     }
 
-    /// Returns a variable-size color grid for library BelowAlbum display.
-    /// Demands library-resolution data and computes a grid in a background
-    /// thread; returns a fallback grid while computing.
-    pub fn get_art_grid(
-        &mut self,
-        cover_art_id: Option<&CoverArtId>,
-        cols: usize,
-        rows: usize,
-    ) -> (Arc<ArtColorGrid>, bool) {
-        self.art_grid_at(cover_art_id, cols, rows, Resolution::Library)
-    }
-
-    /// Returns a variable-size color grid for the overlay using full-resolution
-    /// data. Falls back to lower resolutions while full-res is loading.
-    pub fn get_full_res_art_grid(
-        &mut self,
-        cover_art_id: Option<&CoverArtId>,
-        cols: usize,
-        rows: usize,
-    ) -> (Arc<ArtColorGrid>, bool) {
-        self.art_grid_at(cover_art_id, cols, rows, Resolution::Full)
-    }
-
-    /// Returns a color grid computed from the best available data at or
-    /// below `resolution`, demanding that resolution from the cache (which
-    /// fetches it on the next `update`). The boolean is `true` while better
-    /// data is loading or a recompute is in flight.
-    fn art_grid_at(
+    /// Returns a `cols`×`rows` color grid computed from the best available
+    /// data at or below `resolution`, demanding that resolution from the
+    /// cache (which fetches it on the next `update`). Better data is
+    /// processed in a background thread; until then a grid from lower
+    /// resolution data, or an empty grid, is returned. The boolean is `true`
+    /// while better data is loading or a recompute is in flight.
+    pub fn art_grid(
         &mut self,
         cover_art_id: Option<&CoverArtId>,
         cols: usize,
@@ -362,38 +253,36 @@ impl CoverArtCache {
             return (Arc::new(ArtColorGrid::empty(cols, rows)), false);
         };
 
-        // Record demand at the target resolution; `update()` fetches it.
-        let _ = self.inner.get(Some(id), resolution, CachePriority::Visible);
-
+        let source = self
+            .inner
+            .get(Some(id), resolution, CachePriority::Visible)
+            .map(|art| (art.resolution, art.bytes.clone()));
         let key = (id.clone(), cols, rows);
 
         // Seed the cache synchronously from the low-res image (16×16 pixels,
         // sub-millisecond) so the first frame shows colors instead of gray.
         if !self.grids.has_value(&key)
-            && let Some(low_res) = self
-                .inner
-                .get_resolution(id, Resolution::Low)
-                .map(|data| data.raw_bytes.clone())
+            && let Some(low_res) = self.inner.best_up_to(id, Resolution::Low)
         {
             self.grids.insert(
                 key.clone(),
                 Resolution::Low,
-                Arc::new(compute_art_grid(&low_res, cols, rows)),
+                Arc::new(compute_art_grid(low_res.bytes, cols, rows)),
             );
         }
 
-        let source = best_raw_bytes_up_to(&mut self.inner, id, resolution);
+        let loading = source
+            .as_ref()
+            .is_none_or(|(source_resolution, _)| *source_resolution != resolution);
         let lookup = self
             .grids
             .get_or_compute(&self.pool, &key, source, move |bytes| {
                 Ok(compute_art_grid(&bytes, cols, rows))
             });
-
-        let loading = lookup.stale || !self.inner.is_resolution_loaded(id, resolution);
         let grid = lookup
             .value
             .unwrap_or_else(|| Arc::new(ArtColorGrid::empty(cols, rows)));
-        (grid, loading)
+        (grid, lookup.stale || loading)
     }
 
     /// Populate the background prefetch queue with cover art IDs.
@@ -403,13 +292,10 @@ impl CoverArtCache {
 
     /// Returns the aspect ratio (height / width) of the source image, or 1.0
     /// if the image is not in the cache or the dimensions are unknown.
-    pub fn get_aspect_ratio(&mut self, cover_art_id: Option<&CoverArtId>) -> f64 {
-        let Some(id) = cover_art_id else {
-            return 1.0;
-        };
-        self.inner
-            .with_client_data_mut(id, |data, _raw| data.aspect_ratio)
-            .flatten()
+    pub fn aspect_ratio(&self, cover_art_id: Option<&CoverArtId>) -> f64 {
+        cover_art_id
+            .and_then(|id| self.inner.best_up_to(id, Resolution::Full))
+            .and_then(|art| art.client_data.aspect_ratio)
             .unwrap_or(1.0)
     }
 
@@ -417,120 +303,189 @@ impl CoverArtCache {
     ///
     /// Used by the now-playing thumbnail, library thumbnails, and the album
     /// art overlay. `resolution` is the source resolution to request from the
-    /// server (`Library` for thumbnails, `Full` for the overlay). The protocol
-    /// is decoded in a background thread and cached by
-    /// `(CoverArtId, width, height)`; while better source data is loading, a
-    /// protocol from the best currently-available resolution is served and
-    /// replaced once the better decode completes. Returns `None` before the
+    /// server (`Library` for thumbnails, `Full` for the overlay), and `size`
+    /// is the render size in character cells. See [`ProtocolSet::get`] for
+    /// how the protocol is built and upgraded. Returns `None` before the
     /// first decode completes or when no picker is configured, so the caller
-    /// can fall back to the existing half-block rendering.
-    pub fn get_protocol(
+    /// can fall back to half-block rendering.
+    pub fn protocol(
         &mut self,
         cover_art_id: Option<&CoverArtId>,
         resolution: Resolution,
-        width: u16,
-        height: u16,
+        size: Size,
     ) -> Option<Arc<Protocol>> {
-        let picker = self.protocol_picker.clone()?;
-        let id = cover_art_id?;
-
-        // Record demand at the requested resolution; `update()` fetches it.
-        let _ = self.inner.get(Some(id), resolution, CachePriority::Visible);
-
-        let key = (id.clone(), width, height);
-        self.visible_protocols.insert(key.clone());
-        let image_id = alloc_id(&mut self.protocol_ids, &mut self.next_protocol_id, &key);
-        let source = best_raw_bytes_up_to(&mut self.inner, id, resolution);
-        let size = Size { width, height };
-
-        self.protocols
-            .get_or_compute(&self.pool, &key, source, move |bytes| {
-                let dyn_img = decode_centered(&bytes, picker.font_size(), size)?;
-                build_protocol(&picker, dyn_img, size, image_id)
-            })
-            .value
+        let (picker, key, source) = self.protocol_source(cover_art_id, resolution, size)?;
+        self.fixed
+            .get(&self.pool, picker, &mut self.next_image_id, key, source)
     }
 
     /// Returns a sliced image protocol for scrollable rendering via
-    /// `ratatui_image::sliced::SlicedImage`.
+    /// `ratatui_image::sliced::SlicedImage`, from library-resolution art.
     ///
-    /// Used by the library BelowAlbum art. `size` is the art area in
-    /// character cells; the protocol is decoded in a background thread and
-    /// cached by `(CoverArtId, width, height)`, so a terminal resize (which
-    /// changes the art area) produces a new key and recomputes the art.
-    /// While better source data is loading, a protocol from the best
-    /// currently-available resolution is served and replaced once the better
-    /// decode completes. Returns `None` before the first decode completes or
-    /// when no picker is configured.
-    pub fn get_sliced_protocol(
+    /// Used by the library BelowAlbum art, where `size` is the art area in
+    /// character cells. Otherwise like [`Self::protocol`].
+    pub fn sliced_protocol(
         &mut self,
         cover_art_id: Option<&CoverArtId>,
         size: Size,
     ) -> Option<Arc<SlicedProtocol>> {
+        let (picker, key, source) =
+            self.protocol_source(cover_art_id, Resolution::Library, size)?;
+        self.sliced
+            .get(&self.pool, picker, &mut self.next_image_id, key, source)
+    }
+
+    /// Demands art for an image protocol and returns what building it needs:
+    /// the picker, the protocol's key, and the best bytes available so far.
+    /// Returns `None` when there is no art or no picker.
+    fn protocol_source(
+        &mut self,
+        cover_art_id: Option<&CoverArtId>,
+        resolution: Resolution,
+        size: Size,
+    ) -> Option<(Picker, ProtocolKey, Option<SourceBytes>)> {
         let picker = self.protocol_picker.clone()?;
         let id = cover_art_id?;
-
-        // Record a library-res demand; `update()` fetches it.
-        let _ = self
+        let source = self
             .inner
-            .get(Some(id), Resolution::Library, CachePriority::Visible);
+            .get(Some(id), resolution, CachePriority::Visible)
+            .map(|art| (art.resolution, art.bytes.clone()));
+        Some((picker, (id.clone(), size.width, size.height), source))
+    }
+}
 
-        let key = (id.clone(), size.width, size.height);
-        self.visible_sliced_protocols.insert(key.clone());
-        let image_id = alloc_id(
-            &mut self.sliced_protocol_ids,
-            &mut self.next_protocol_id,
-            &key,
-        );
-        let source = best_raw_bytes_up_to(&mut self.inner, id, Resolution::Library);
+/// A kind of image protocol that [`ProtocolSet`] can build.
+trait ProtocolKind: Sized + Send + 'static {
+    /// Builds the protocol for the picker's terminal graphics protocol from
+    /// an image already sized to the exact pixel area of `size`.
+    ///
+    /// For kitty, the protocol is constructed directly with `image_id` (a
+    /// blackbird-managed id) so its terminal image can be reused across
+    /// rebuilds and deleted on eviction — the only protocol with a persistent
+    /// terminal-side image store to manage. Other protocols go through the
+    /// picker, which embeds their image data inline per render and has no id
+    /// to manage.
+    fn build(
+        picker: &Picker,
+        image: DynamicImage,
+        size: Size,
+        image_id: u32,
+    ) -> Result<Self, String>;
+}
 
-        self.sliced_protocols
-            .get_or_compute(&self.pool, &key, source, move |bytes| {
-                let dyn_img = decode_centered(&bytes, picker.font_size(), size)?;
-                build_sliced_protocol(&picker, dyn_img, size, image_id)
+impl ProtocolKind for Protocol {
+    fn build(
+        picker: &Picker,
+        image: DynamicImage,
+        size: Size,
+        image_id: u32,
+    ) -> Result<Self, String> {
+        match picker.protocol_type() {
+            ProtocolType::Kitty => Kitty::new(image, size, image_id, picker.is_tmux())
+                .map(Protocol::Kitty)
+                .map_err(|e| e.to_string()),
+            _ => picker
+                .new_protocol(image, size, Resize::Fit(None))
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl ProtocolKind for SlicedProtocol {
+    fn build(
+        picker: &Picker,
+        image: DynamicImage,
+        size: Size,
+        image_id: u32,
+    ) -> Result<Self, String> {
+        match picker.protocol_type() {
+            ProtocolType::Kitty => Kitty::new(image, size, image_id, picker.is_tmux())
+                .map(SlicedProtocol::Kitty)
+                .map_err(|e| e.to_string()),
+            _ => SlicedProtocol::new_with_resize(picker, image, size, Resize::Fit(None))
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// The image protocols of one kind, with the bookkeeping that keeps the
+/// terminal's image store bounded to what is on screen.
+///
+/// An image protocol transmits its image to the terminal once, then only
+/// emits lightweight placeholder cells that reference it by id; the
+/// transmitted image persists in the terminal's own store. Without the
+/// bookkeeping here, the terminal accumulates an image per distinct (art,
+/// size) ever shown until it hits its own storage limit and evicts images
+/// that are still on screen, blanking them.
+struct ProtocolSet<P> {
+    /// The protocols, keyed by `(CoverArtId, width, height)` in character
+    /// cells so that different render sizes get distinct protocols.
+    cache: DerivedCache<ProtocolKey, P>,
+    /// Protocol keys drawn since the last [`Self::begin_frame`]. Protocols
+    /// not drawn in the most recent frame are evicted by
+    /// [`Self::evict_undrawn`]. Tracked per set because a fixed-size and a
+    /// sliced protocol can share a key.
+    drawn: HashSet<ProtocolKey>,
+    /// The kitty image id assigned to each live protocol, so its terminal
+    /// image can be deleted on eviction and overwritten (rather than
+    /// duplicated) when the same key is rebuilt at a higher resolution.
+    ids: HashMap<ProtocolKey, u32>,
+}
+
+impl<P: ProtocolKind> ProtocolSet<P> {
+    fn new(name: &'static str) -> Self {
+        Self {
+            cache: DerivedCache::new(name),
+            drawn: HashSet::new(),
+            ids: HashMap::new(),
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.drawn.clear();
+    }
+
+    /// Returns the protocol for `key`, marking it drawn this frame. The
+    /// protocol is decoded from `source` in a background thread; while
+    /// better source data is loading, a protocol from the best
+    /// currently-available resolution is served and replaced once the better
+    /// decode completes. Returns `None` before the first decode completes.
+    fn get(
+        &mut self,
+        pool: &ThreadPool,
+        picker: Picker,
+        next_image_id: &mut u32,
+        key: ProtocolKey,
+        source: Option<SourceBytes>,
+    ) -> Option<Arc<P>> {
+        self.drawn.insert(key.clone());
+        let image_id = alloc_id(&mut self.ids, next_image_id, &key);
+        let size = Size {
+            width: key.1,
+            height: key.2,
+        };
+        self.cache
+            .get_or_compute(pool, &key, source, move |bytes| {
+                let image = decode_centered(&bytes, picker.font_size(), size)?;
+                P::build(&picker, image, size, image_id)
             })
             .value
     }
-}
 
-/// Builds a fixed-size protocol for the picker's terminal graphics protocol.
-///
-/// For kitty, the protocol is constructed directly with `image_id` (a
-/// blackbird-managed id) so its terminal image can be reused across rebuilds
-/// and deleted on eviction — the only protocol with a persistent terminal-side
-/// image store to manage. `decode_centered` already sizes the image to the
-/// exact target pixel area, so no further resizing is needed; other protocols
-/// go through the picker, which embeds their image data inline per render and
-/// has no id to manage.
-fn build_protocol(
-    picker: &Picker,
-    image: DynamicImage,
-    size: Size,
-    image_id: u32,
-) -> Result<Protocol, String> {
-    match picker.protocol_type() {
-        ProtocolType::Kitty => Kitty::new(image, size, image_id, picker.is_tmux())
-            .map(Protocol::Kitty)
-            .map_err(|e| e.to_string()),
-        _ => picker
-            .new_protocol(image, size, Resize::Fit(None))
-            .map_err(|e| e.to_string()),
+    /// Evicts every protocol for the art `id`, queueing deletions of their
+    /// terminal images onto `pending`.
+    fn evict_art(&mut self, id: &CoverArtId, pending: &mut String, is_tmux: bool) {
+        let evicted = self.cache.evict_matching(|(key_id, _, _)| key_id == id);
+        forget_protocol_images(pending, &mut self.ids, is_tmux, &evicted);
     }
-}
 
-/// The [`build_protocol`] equivalent for scrollable [`SlicedProtocol`] art.
-fn build_sliced_protocol(
-    picker: &Picker,
-    image: DynamicImage,
-    size: Size,
-    image_id: u32,
-) -> Result<SlicedProtocol, String> {
-    match picker.protocol_type() {
-        ProtocolType::Kitty => Kitty::new(image, size, image_id, picker.is_tmux())
-            .map(SlicedProtocol::Kitty)
-            .map_err(|e| e.to_string()),
-        _ => SlicedProtocol::new_with_resize(picker, image, size, Resize::Fit(None))
-            .map_err(|e| e.to_string()),
+    /// Evicts the protocols not drawn in the most recent frame, so
+    /// re-entering the viewport rebuilds and re-transmits them, queueing
+    /// deletions of their terminal images onto `pending`.
+    fn evict_undrawn(&mut self, pending: &mut String, is_tmux: bool) {
+        let drawn = &self.drawn;
+        let evicted = self.cache.evict_matching(|key| !drawn.contains(key));
+        forget_protocol_images(pending, &mut self.ids, is_tmux, &evicted);
     }
 }
 
@@ -587,28 +542,10 @@ fn decode_centered(bytes: &[u8], font_size: FontSize, size: Size) -> Result<Dyna
     Ok(DynamicImage::ImageRgba8(canvas))
 }
 
-/// Returns the raw encoded bytes of the best cached image at or below
-/// `resolution`, together with the resolution they came from. A free function
-/// (rather than a method) so callers can hold a borrow of another
-/// `CoverArtCache` field across the call.
-fn best_raw_bytes_up_to(
-    inner: &mut cover_art_cache::CoverArtCache<TuiCoverArt>,
-    id: &CoverArtId,
-    resolution: Resolution,
-) -> Option<(Resolution, Arc<[u8]>)> {
-    [Resolution::Full, Resolution::Library, Resolution::Low]
-        .into_iter()
-        .filter(|res| *res <= resolution)
-        .find_map(|res| {
-            inner
-                .with_client_data_mut_at(id, res, |data, _raw| data.raw_bytes.clone())
-                .map(|bytes| (res, bytes))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use blackbird_test_support::TestDir;
+    use image::{ImageBuffer, ImageEncoder, codecs::png::PngEncoder};
 
     use super::*;
 
@@ -652,16 +589,44 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// Creates a small 2×2 PNG test image (solid red).
-    fn test_png() -> Vec<u8> {
-        use image::{ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
-        let mut buf = Vec::new();
-        PngEncoder::new(&mut buf)
-            .write_image(img.as_raw(), 2, 2, image::ExtendedColorType::Rgba8)
-            .unwrap();
-        buf
+    /// A protocol drawn in the most recent frame survives
+    /// [`ProtocolSet::evict_undrawn`]; one that wasn't drawn is evicted and
+    /// its terminal image deleted. Evicting the art deletes the rest.
+    #[test]
+    fn test_protocol_set_evicts_undrawn_protocols() {
+        let pool = ThreadPool::new(1);
+        let mut set = ProtocolSet::<Protocol>::new("test protocol");
+        let mut next_image_id = 0;
+        let (drawn, undrawn) = (key("drawn"), key("undrawn"));
+        for key in [&drawn, &undrawn] {
+            set.get(
+                &pool,
+                Picker::halfblocks(),
+                &mut next_image_id,
+                key.clone(),
+                None,
+            );
+        }
+        let undrawn_id = set.ids[&undrawn];
+
+        set.begin_frame();
+        set.get(
+            &pool,
+            Picker::halfblocks(),
+            &mut next_image_id,
+            drawn.clone(),
+            None,
+        );
+        let mut pending = String::new();
+        set.evict_undrawn(&mut pending, false);
+        assert!(pending.contains(&format!("i={undrawn_id}")));
+        assert!(!set.ids.contains_key(&undrawn));
+
+        let drawn_id = set.ids[&drawn];
+        let mut pending = String::new();
+        set.evict_art(&drawn.0, &mut pending, false);
+        assert!(pending.contains(&format!("i={drawn_id}")));
+        assert!(set.ids.is_empty());
     }
 
     /// Verifies that the `ratatui-image` dependency can decode images with the
@@ -670,7 +635,7 @@ mod tests {
     #[test]
     fn test_dependency_image_format_unification() {
         let picker = Picker::halfblocks();
-        let png_bytes = test_png();
+        let png_bytes = red_png(2, 2);
         let dyn_img = image::load_from_memory(&png_bytes).expect("failed to decode test PNG");
         let size = Size::new(2, 2);
         let protocol = picker
@@ -694,7 +659,6 @@ mod tests {
 
     /// Encodes a solid red PNG of the given dimensions.
     fn red_png(width: u32, height: u32) -> Vec<u8> {
-        use image::{ImageBuffer, ImageEncoder, codecs::png::PngEncoder};
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_pixel(width, height, Rgba([255, 0, 0, 255]));
         let mut buf = Vec::new();

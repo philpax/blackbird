@@ -200,7 +200,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
- "windows 0.62.2",
 ]
 
 [[package]]
@@ -215,6 +214,7 @@ dependencies = [
  "souvlaki",
  "toml",
  "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-use blackbird_client_shared::config::SidebarComponent;
+use blackbird_client_shared::{SEEK_STEP_SECS, config::SidebarComponent};
 use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{
     Frame,
@@ -51,9 +51,8 @@ impl SidebarState {
     pub fn from_config(config: &crate::config::Config) -> Self {
         let order = config
             .layout
-            .base
             .sidebar
-            .components
+            .components()
             .iter()
             .map(|c| SidebarComponentId::from(*c))
             .collect();
@@ -64,14 +63,12 @@ impl SidebarState {
     }
 
     /// Rebuilds the order from the shared config, re-mapping the focused
-    /// component to the new order so focus doesn't drift. Also rebalances the
-    /// proportional heights when the component list changed.
-    pub fn update_from_config(&mut self, config: &mut crate::config::Config) {
+    /// component to the new order so focus doesn't drift.
+    pub fn update_from_config(&mut self, config: &crate::config::Config) {
         let order: SmallVec<[SidebarComponentId; 4]> = config
             .layout
-            .base
             .sidebar
-            .components
+            .components()
             .iter()
             .map(|c| SidebarComponentId::from(*c))
             .collect();
@@ -79,12 +76,6 @@ impl SidebarState {
             self.focused_component = 0;
         } else {
             self.focused_component = self.focused_component.min(order.len() - 1);
-        }
-        // Rebalance the proportional heights when the component count changed
-        // (e.g. the config was edited externally), so `heights` always matches
-        // the order.
-        if order.len() != self.order.len() {
-            config.layout.base.sidebar.rebalance_heights();
         }
         self.order = order;
     }
@@ -587,7 +578,7 @@ pub fn layout_for(app: &App, area: Rect) -> SmallVec<[Rect; 4]> {
 }
 
 /// Splits `area` vertically among the sidebar components by proportional
-/// height. The fractions come from `config.layout.base.sidebar.heights`; when
+/// height. The fractions come from `config.layout.sidebar.heights`; when
 /// they're missing or mismatched, falls back to equal shares.
 fn sidebar_layout(area: Rect, app: &App) -> SmallVec<[Rect; 4]> {
     let order = &app.sidebar.order;
@@ -595,7 +586,7 @@ fn sidebar_layout(area: Rect, app: &App) -> SmallVec<[Rect; 4]> {
     if order.is_empty() || area.height == 0 {
         return rects;
     }
-    let heights = &app.config.layout.base.sidebar.heights;
+    let heights = app.config.layout.sidebar.heights();
     let fractions: SmallVec<[f32; 4]> = if heights.len() == order.len() {
         let sum: f32 = heights.iter().sum();
         if sum <= 0.0 {
@@ -861,12 +852,8 @@ pub fn handle_key(app: &mut App, action: Action) -> Option<SidebarKeyAction> {
             // returned as an action for main.rs to apply (like lyrics).
             match action {
                 Action::Back => Some(SidebarKeyAction::TogglePanel),
-                Action::SeekForward => Some(SidebarKeyAction::SeekRelative(
-                    super::layout::SEEK_STEP_SECS,
-                )),
-                Action::SeekBackward => Some(SidebarKeyAction::SeekRelative(
-                    -super::layout::SEEK_STEP_SECS,
-                )),
+                Action::SeekForward => Some(SidebarKeyAction::SeekRelative(SEEK_STEP_SECS)),
+                Action::SeekBackward => Some(SidebarKeyAction::SeekRelative(-SEEK_STEP_SECS)),
                 _ => {
                     app.similar_songs.handle_key(&app.logic, action);
                     None
@@ -877,12 +864,8 @@ pub fn handle_key(app: &mut App, action: Action) -> Option<SidebarKeyAction> {
             // Transport and navigation keys work in the queue sidebar.
             match action {
                 Action::Back => Some(SidebarKeyAction::TogglePanel),
-                Action::SeekForward => Some(SidebarKeyAction::SeekRelative(
-                    super::layout::SEEK_STEP_SECS,
-                )),
-                Action::SeekBackward => Some(SidebarKeyAction::SeekRelative(
-                    -super::layout::SEEK_STEP_SECS,
-                )),
+                Action::SeekForward => Some(SidebarKeyAction::SeekRelative(SEEK_STEP_SECS)),
+                Action::SeekBackward => Some(SidebarKeyAction::SeekRelative(-SEEK_STEP_SECS)),
                 _ => {
                     app.queue_sidebar.handle_key(&app.logic, action);
                     None
@@ -1005,33 +988,12 @@ pub fn boundary_at_y(app: &App, sidebar_area: Rect, y: u16) -> Option<usize> {
     None
 }
 
-/// Adjusts the proportional heights of components `boundary` and
-/// `boundary + 1` so the boundary row tracks the drag `y`. The change is
-/// applied to `config.layout.base.sidebar.heights`.
+/// Moves the boundary below component `boundary` so that it tracks the drag
+/// row `y`, resizing the components on either side of it.
 pub fn adjust_component_heights(app: &mut App, sidebar_area: Rect, boundary: usize, y: u16) {
-    let heights = &mut app.config.layout.base.sidebar.heights;
-    if boundary + 1 >= heights.len() {
-        return;
-    }
-    // The boundary's fractional position within the sidebar.
-    let inner_top = sidebar_area.y;
     let inner_height = sidebar_area.height.saturating_sub(2).max(1) as f32;
-    let frac = ((y.saturating_sub(inner_top)) as f32 / inner_height).clamp(0.0, 1.0);
-    // The current boundary fraction (cumulative up to and including component
-    // `boundary`).
-    let current_frac: f32 = heights[..=boundary].iter().sum();
-    let delta = frac - current_frac;
-    // Move the boundary by `delta`: component `boundary` grows/shrinks by
-    // `delta`, component `boundary + 1` absorbs the opposite.
-    heights[boundary] = (heights[boundary] + delta).clamp(0.05, 0.95);
-    heights[boundary + 1] = (heights[boundary + 1] - delta).clamp(0.05, 0.95);
-    // Normalize so the sum stays 1.
-    let sum: f32 = heights.iter().sum();
-    if sum > 0.0 {
-        for h in heights.iter_mut() {
-            *h /= sum;
-        }
-    }
+    let fraction = y.saturating_sub(sidebar_area.y) as f32 / inner_height;
+    app.config.layout.sidebar.move_boundary(boundary, fraction);
 }
 
 /// Handle a mouse click inside the sidebar content, hit-testing the component
@@ -1148,7 +1110,14 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        app.config.layout.base.sidebar.heights = vec![0.95, 0.95, 0.95];
+        // Proportions like these can only come from a hand-edited config.
+        app.config.layout.sidebar = toml::from_str(
+            r#"
+components = ["lyrics", "similar_songs", "queue"]
+heights = [0.95, 0.95, 0.95]
+"#,
+        )
+        .unwrap();
 
         let rects = sidebar_layout(area, &app);
         assert_eq!(rects.len(), 3);
@@ -1189,8 +1158,10 @@ mod tests {
     #[test]
     fn sidebar_component_order_from_config() {
         let mut config = crate::config::Config::default();
-        config.layout.base.sidebar.components =
-            vec![SidebarComponent::SimilarSongs, SidebarComponent::Lyrics];
+        config.layout.sidebar.set_components(vec![
+            SidebarComponent::SimilarSongs,
+            SidebarComponent::Lyrics,
+        ]);
         let state = SidebarState::from_config(&config);
         assert_eq!(
             state.order.as_slice(),
@@ -1208,11 +1179,11 @@ mod tests {
 
         // Config with queue enabled.
         let mut config_with_queue = crate::config::Config::default();
-        config_with_queue.layout.base.sidebar.components = vec![
+        config_with_queue.layout.sidebar.set_components(vec![
             SidebarComponent::Lyrics,
             SidebarComponent::Queue,
             SidebarComponent::SimilarSongs,
-        ];
+        ]);
         let state_queue = SidebarState::from_config(&config_with_queue);
         assert!(state_queue.queue_enabled());
         assert!(state_queue.similar_songs_enabled());

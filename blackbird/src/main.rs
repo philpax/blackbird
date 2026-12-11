@@ -11,6 +11,7 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use app::{App, FocusedPanel};
+use blackbird_client_shared::{SEEK_STEP_SECS, VOLUME_STEP};
 use blackbird_core as bc;
 use config::Config;
 use cover_art::CoverArtCache;
@@ -83,16 +84,6 @@ fn main() -> anyhow::Result<()> {
     // Initialize media controls (MPRIS on Linux, SMTC on Windows) for global playback keys.
     #[cfg(feature = "media-controls")]
     let mut media_controls = blackbird_client_shared::controls::Controls::new(
-        {
-            #[cfg(target_os = "windows")]
-            {
-                create_hidden_media_window()
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                None
-            }
-        },
         logic.subscribe_to_playback_events(),
         logic.request_handle(),
     )
@@ -428,8 +419,8 @@ fn handle_key_event(app: &mut App, key: &event::KeyEvent) {
     if app.volume_editing {
         if let Some(action) = keys::volume_action(key) {
             match action {
-                Action::VolumeUp => app.adjust_volume(ui::layout::VOLUME_STEP),
-                Action::VolumeDown => app.adjust_volume(-ui::layout::VOLUME_STEP),
+                Action::VolumeUp => app.adjust_volume(VOLUME_STEP),
+                Action::VolumeDown => app.adjust_volume(-VOLUME_STEP),
                 Action::Back => app.volume_editing = false,
                 _ => {}
             }
@@ -511,7 +502,7 @@ fn apply_settings_action(app: &mut App, action: keys::Action) {
     }
     // Sync the runtime sidebar order immediately so the next draw reflects
     // component additions/removals without waiting for the next tick.
-    app.sidebar.update_from_config(&mut app.config);
+    app.sidebar.update_from_config(&app.config);
     // Config changes are applied in-memory for live preview;
     // disk save is deferred to settings exit or app exit.
     if let Some(sa) = settings_action {
@@ -597,7 +588,7 @@ fn handle_mouse_event(app: &mut App, mouse: &MouseEvent, size: Rect) {
             if app.album_art_overlay.is_some() {
                 let aspect_ratio = app
                     .cover_art_cache
-                    .get_aspect_ratio(app.album_art_overlay.as_ref().map(|o| &o.cover_art_id));
+                    .aspect_ratio(app.album_art_overlay.as_ref().map(|o| &o.cover_art_id));
                 let rect = ui::layout::overlay_rect(size, aspect_ratio);
                 if ui::album_art_overlay::is_x_button_click(size, aspect_ratio, x, y) {
                     app.album_art_overlay = None;
@@ -895,8 +886,8 @@ fn handle_help_bar_click(app: &mut App, x: u16) {
                 app.library.mark_dirty();
             }
         }
-        Action::SeekForward => app.seek_relative(ui::layout::SEEK_STEP_SECS),
-        Action::SeekBackward => app.seek_relative(-ui::layout::SEEK_STEP_SECS),
+        Action::SeekForward => app.seek_relative(SEEK_STEP_SECS),
+        Action::SeekBackward => app.seek_relative(-SEEK_STEP_SECS),
         Action::GotoPlaying => {
             if let Some(track_id) = app.logic.get_playing_track_id() {
                 app.logic.set_scroll_target(&track_id);
@@ -1034,59 +1025,5 @@ fn apply_scroll(app: &mut App, scroll_delta: i32, size: Rect) {
         FocusedPanel::Settings => {
             ui::settings::scroll_selection(&mut app.settings, direction * steps as i32);
         }
-    }
-}
-
-/// Create a hidden Win32 window to act as a proxy for SMTC media controls.
-/// Console windows don't support SMTC, so we create our own invisible window.
-#[cfg(all(target_os = "windows", feature = "media-controls"))]
-fn create_hidden_media_window() -> Option<*mut std::ffi::c_void> {
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
-    };
-    use windows::core::w;
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    unsafe {
-        let instance = GetModuleHandleW(None).ok()?;
-        let hinstance = HINSTANCE(instance.0);
-        let class_name = w!("BlackbirdMediaHidden");
-
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance,
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            class_name,
-            w!("Blackbird"),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        )
-        .ok()?;
-
-        Some(hwnd.0)
     }
 }

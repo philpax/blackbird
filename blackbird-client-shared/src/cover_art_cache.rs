@@ -1,13 +1,13 @@
-//! Cover art cache shared between the blackbird clients.
+//! The cover art byte cache.
 //!
-//! The cache is demand-driven. Each draw, the client starts a new demand
+//! The cache is demand-driven. Each draw, the frontend starts a new demand
 //! frame with [`CoverArtCache::begin_frame`] and declares the art it wants
 //! via [`CoverArtCache::get`], which is a pure read plus a demand record.
 //! Once per tick, [`CoverArtCache::update`] reconciles the cache against
 //! the accumulated demand: it fetches demanded art that is missing, keeps
 //! demanded art alive, and evicts art whose demand has lapsed. Between
 //! draws the last frame's demand stays in effect, so a lazily redrawing
-//! client keeps its visible art alive without further bookkeeping.
+//! frontend keeps its visible art alive without further bookkeeping.
 //!
 //! Each cache entry holds up to three resolution tiers (low, library, full)
 //! that load on demand and degrade when no longer demanded.
@@ -47,8 +47,9 @@ pub enum Resolution {
     Full = 2,
 }
 
-/// Clients implement this to produce their own data from raw cover art bytes.
-/// Called when image data first arrives or transitions to a new resolution.
+/// Frontends implement this to keep their own data alongside the raw cover
+/// art bytes (for example, the image dimensions). Called when image data first
+/// arrives at a resolution.
 pub trait ClientData: Clone {
     /// Create client data from raw image bytes at a given resolution.
     fn from_image_data(data: &Arc<[u8]>, cover_art_id: &CoverArtId, resolution: Resolution)
@@ -92,12 +93,25 @@ impl CoverArtSource for Logic {
     }
 }
 
-/// Result of a `get()` call, containing the best available client data
-/// and the resolution tier it came from.
-pub struct GetResult<'a, T> {
-    pub data: &'a T,
+/// Cached cover art at one resolution tier: the encoded image bytes and the
+/// frontend's data for them.
+#[derive(Debug)]
+pub struct CachedArt<'a, T> {
+    /// The resolution tier the art came from.
     pub resolution: Resolution,
+    /// The encoded image bytes, as received from the server or disk cache.
+    pub bytes: &'a Arc<[u8]>,
+    /// The frontend's data for these bytes.
+    pub client_data: &'a T,
 }
+
+impl<T> Clone for CachedArt<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for CachedArt<'_, T> {}
 
 /// Result of an `update()` call.
 pub struct UpdateResult {
@@ -189,23 +203,19 @@ impl<T> CacheEntry<T> {
         }
     }
 
-    /// Returns the best available client data up to (and including) the
-    /// requested resolution, along with its tier.
-    fn best_up_to(&self, resolution: Resolution) -> Option<(&T, Resolution)> {
-        if resolution >= Resolution::Full
-            && let Some(ref slot) = self.full_res
-        {
-            return Some((&slot.client_data, Resolution::Full));
-        }
-        if resolution >= Resolution::Library
-            && let Some(ref slot) = self.library_res
-        {
-            return Some((&slot.client_data, Resolution::Library));
-        }
-        if let Some(ref slot) = self.low_res {
-            return Some((&slot.client_data, Resolution::Low));
-        }
-        None
+    /// Returns the best available art up to (and including) the requested
+    /// resolution.
+    fn best_up_to(&self, resolution: Resolution) -> Option<CachedArt<'_, T>> {
+        [Resolution::Full, Resolution::Library, Resolution::Low]
+            .into_iter()
+            .filter(|tier| *tier <= resolution)
+            .find_map(|tier| {
+                self.slot(tier).as_ref().map(|slot| CachedArt {
+                    resolution: tier,
+                    bytes: &slot.data,
+                    client_data: &slot.client_data,
+                })
+            })
     }
 
     /// Returns a mutable reference to the slot for a given resolution.
@@ -237,25 +247,32 @@ pub struct CoverArtCache<T: ClientData> {
     resolution_stale_timeout: Duration,
     /// How long an id must be demanded before a library-res fetch is issued.
     load_debounce: Duration,
-    /// The art demanded by the client's most recent frame, rebuilt by `get`
+    /// The art demanded by the frontend's most recent frame, rebuilt by `get`
     /// calls after each `begin_frame`. Persists between frames, so a lazily
-    /// redrawing client's visible art stays demanded while it isn't drawing.
+    /// redrawing frontend's visible art stays demanded while it isn't drawing.
     frame_demand: HashMap<CoverArtId, Demand>,
     prefetcher: BackgroundPrefetcher,
-    /// A single worker for disk-cache writes, so bursts of incoming art
-    /// don't spawn a thread per write.
-    disk_write_pool: ThreadPool,
+    /// Runs the disk-cache writes, so bursts of incoming art don't block the
+    /// update or spawn a thread per write. Shared with the frontend's own
+    /// background work.
+    pool: ThreadPool,
+    /// Ids whose disk-cache write has been issued this session. A write is
+    /// issued at most once per id, so that two responses for the same id
+    /// (e.g. library and full resolution) can't write the same file from two
+    /// workers at once.
+    disk_writes_issued: HashSet<CoverArtId>,
 }
 
 impl<T: ClientData> CoverArtCache<T> {
     /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`
     /// (normally [`blackbird_shared::paths::album_art_cache_dir`]), creating
-    /// the directory if needed.
+    /// the directory if needed, and writes them from `pool`.
     pub fn new(
         cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
         cache_dir: PathBuf,
         max_cache_size: usize,
         cache_entry_timeout: Duration,
+        pool: ThreadPool,
     ) -> Self {
         if let Err(e) = std::fs::create_dir_all(&cache_dir) {
             panic!("Failed to create cache directory: {e}");
@@ -271,7 +288,8 @@ impl<T: ClientData> CoverArtCache<T> {
             load_debounce: TIME_BEFORE_LOAD_ATTEMPT,
             frame_demand: HashMap::new(),
             prefetcher: BackgroundPrefetcher::new(),
-            disk_write_pool: ThreadPool::new(1),
+            pool,
+            disk_writes_issued: HashSet::new(),
         }
     }
 
@@ -309,23 +327,24 @@ impl<T: ClientData> CoverArtCache<T> {
     }
 
     /// Record demand for an id at a resolution and priority, and return the
-    /// best already-loaded data at or below that resolution. A pure read
-    /// plus a demand record — see [`demand`](Self::demand). Returns `None`
-    /// when no image data is loaded yet.
+    /// best already-loaded art at or below that resolution. A pure read plus
+    /// a demand record — see [`demand`](Self::demand). Returns `None` when no
+    /// image data is loaded yet.
     pub fn get(
         &mut self,
         id: Option<&CoverArtId>,
         resolution: Resolution,
         priority: CachePriority,
-    ) -> Option<GetResult<'_, T>> {
+    ) -> Option<CachedArt<'_, T>> {
         let cover_art_id = id?;
         self.demand(id, resolution, priority);
+        self.best_up_to(cover_art_id, resolution)
+    }
 
-        let (data, res) = self.cache.get(cover_art_id)?.best_up_to(resolution)?;
-        Some(GetResult {
-            data,
-            resolution: res,
-        })
+    /// Returns the best already-loaded art at or below `resolution` without
+    /// recording any demand.
+    pub fn best_up_to(&self, id: &CoverArtId, resolution: Resolution) -> Option<CachedArt<'_, T>> {
+        self.cache.get(id)?.best_up_to(resolution)
     }
 
     /// Reconcile the cache against the current demand: process incoming
@@ -386,9 +405,13 @@ impl<T: ClientData> CoverArtCache<T> {
 
             // Save a low-res version to disk cache for future use.
             let cache_path = disk_cache_path(&self.cache_dir, &incoming.cover_art_id);
-            if !cache_path.exists() {
+            if !cache_path.exists()
+                && self
+                    .disk_writes_issued
+                    .insert(incoming.cover_art_id.clone())
+            {
                 let cover_art = incoming.cover_art.clone();
-                self.disk_write_pool.spawn(move || {
+                self.pool.spawn(move || {
                     save_to_disk_cache(&cache_path, &cover_art);
                 });
             }
@@ -587,59 +610,6 @@ impl<T: ClientData> CoverArtCache<T> {
         UpdateResult {
             evicted: removal_candidates.into_iter().collect(),
             upgraded,
-        }
-    }
-
-    /// Read-only access to the client data at a specific resolution tier.
-    /// No demand is recorded.
-    pub fn get_resolution(&self, id: &CoverArtId, resolution: Resolution) -> Option<&T> {
-        let entry = self.cache.get(id)?;
-        entry
-            .slot(resolution)
-            .as_ref()
-            .map(|slot| &slot.client_data)
-    }
-
-    /// Returns true if the given resolution tier is fully loaded for the entry.
-    pub fn is_resolution_loaded(&self, id: &CoverArtId, resolution: Resolution) -> bool {
-        self.cache
-            .get(id)
-            .is_some_and(|entry| entry.slot(resolution).is_some())
-    }
-
-    /// Mutable access to the client data and raw bytes at the best available
-    /// resolution. No demand is recorded. Returns `None` if the entry has
-    /// no loaded data.
-    pub fn with_client_data_mut<R>(
-        &mut self,
-        id: &CoverArtId,
-        f: impl FnOnce(&mut T, &Arc<[u8]>) -> R,
-    ) -> Option<R> {
-        let entry = self.cache.get_mut(id)?;
-
-        // Try full > library > low.
-        for res in [Resolution::Full, Resolution::Library, Resolution::Low] {
-            if let Some(slot) = entry.slot_mut(res) {
-                return Some(f(&mut slot.client_data, &slot.data));
-            }
-        }
-        None
-    }
-
-    /// Mutable access to the client data and raw bytes at a specific
-    /// resolution tier. No demand is recorded. Returns `None` if the slot
-    /// is not populated.
-    pub fn with_client_data_mut_at<R>(
-        &mut self,
-        id: &CoverArtId,
-        resolution: Resolution,
-        f: impl FnOnce(&mut T, &Arc<[u8]>) -> R,
-    ) -> Option<R> {
-        let entry = self.cache.get_mut(id)?;
-        if let Some(slot) = entry.slot_mut(resolution) {
-            Some(f(&mut slot.client_data, &slot.data))
-        } else {
-            None
         }
     }
 
@@ -851,13 +821,25 @@ mod tests {
     ) -> (CoverArtCache<TestData>, mpsc::Sender<CoverArt>, TestDir) {
         let (tx, rx) = mpsc::channel();
         let dir = TestDir::new();
-        let mut cache =
-            CoverArtCache::new(rx, dir.to_path_buf(), max_cache_size, cache_entry_timeout);
+        let mut cache = CoverArtCache::new(
+            rx,
+            dir.to_path_buf(),
+            max_cache_size,
+            cache_entry_timeout,
+            ThreadPool::new(1),
+        );
         cache.load_debounce = Duration::ZERO;
         (cache, tx, dir)
     }
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    /// Whether `id`'s art is loaded at exactly `resolution`.
+    fn is_loaded(cache: &CoverArtCache<TestData>, id: &CoverArtId, resolution: Resolution) -> bool {
+        cache
+            .best_up_to(id, resolution)
+            .is_some_and(|art| art.resolution == resolution)
+    }
 
     /// Demanding an id issues a library-res fetch on the next update, and
     /// the response becomes readable at that resolution.
@@ -891,6 +873,7 @@ mod tests {
             .get(Some(&a), Resolution::Library, CachePriority::Visible)
             .expect("art should be loaded");
         assert_eq!(got.resolution, Resolution::Library);
+        assert_eq!(**got.bytes, [1, 2, 3, 4]);
     }
 
     /// `get` is a pure read plus demand record: it never creates cache
@@ -1119,7 +1102,7 @@ mod tests {
         cache.update(&source);
         tx.send(response(&a, None)).unwrap();
         cache.update(&source);
-        assert!(cache.is_resolution_loaded(&a, Resolution::Full));
+        assert!(is_loaded(&cache, &a, Resolution::Full));
 
         // A new frame demands only library resolution; the full slot goes
         // stale and is dropped.
@@ -1127,7 +1110,7 @@ mod tests {
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
         std::thread::sleep(Duration::from_millis(40));
         cache.update(&source);
-        assert!(!cache.is_resolution_loaded(&a, Resolution::Full));
+        assert!(!is_loaded(&cache, &a, Resolution::Full));
         assert!(cache.cache.contains_key(&a));
     }
 
@@ -1152,7 +1135,7 @@ mod tests {
         cache.get(Some(&a), Resolution::Full, CachePriority::Visible);
         std::thread::sleep(Duration::from_millis(40));
         cache.update(&source);
-        assert!(cache.is_resolution_loaded(&a, Resolution::Library));
+        assert!(is_loaded(&cache, &a, Resolution::Library));
     }
 
     /// At most `FULL_RES_MAX_CACHE_SIZE` full-res slots are kept.
@@ -1176,7 +1159,7 @@ mod tests {
 
         let loaded = ids
             .iter()
-            .filter(|i| cache.is_resolution_loaded(i, Resolution::Full))
+            .filter(|i| is_loaded(&cache, i, Resolution::Full))
             .count();
         assert_eq!(loaded, FULL_RES_MAX_CACHE_SIZE);
     }

@@ -2,7 +2,7 @@ use blackbird_client_shared::cover_art_cache::Resolution;
 use blackbird_core::blackbird_state::CoverArtId;
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
@@ -33,7 +33,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
     let background_color = super::effective_bg(&app.config);
     let text_color = app.config.style.general.text().to_color();
 
-    let aspect_ratio = app.cover_art_cache.get_aspect_ratio(Some(&cover_art_id));
+    let aspect_ratio = app.cover_art_cache.aspect_ratio(Some(&cover_art_id));
     let overlay_rect = super::layout::overlay_rect(size, aspect_ratio);
 
     // Art area inside border: subtract 2 for left/right border.
@@ -83,19 +83,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
     frame.render_widget(Paragraph::new(x_button), x_button_area);
 
     // Compute art color grid using full-resolution data when available.
-    let (grid, loading) = app.cover_art_cache.get_full_res_art_grid(
+    let (grid, loading) = app.cover_art_cache.art_grid(
         Some(&cover_art_id),
         art_cols,
         actual_art_pixel_rows,
+        Resolution::Full,
     );
 
     // Request a graphics-protocol image (Kitty/iTerm2/Sixel/halfblocks).
     // Returns None while computing or when no picker is configured.
-    let protocol = app.cover_art_cache.get_protocol(
+    let protocol = app.cover_art_cache.protocol(
         Some(&cover_art_id),
         Resolution::Full,
-        art_cols as u16,
-        actual_art_term_rows as u16,
+        Size::new(art_cols as u16, actual_art_term_rows as u16),
     );
 
     // Render art using half-block characters inside the border.
@@ -117,12 +117,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
 
             let mut spans = Vec::with_capacity(art_cols);
             for col in 0..art_cols {
-                let fg = if color_row_top < grid.rows {
+                let fg = if color_row_top < grid.rows() {
                     grid.colors[color_row_top][col]
                 } else {
                     background_color
                 };
-                let bg = if color_row_bot < grid.rows {
+                let bg = if color_row_bot < grid.rows() {
                     grid.colors[color_row_bot][col]
                 } else {
                     background_color
