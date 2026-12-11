@@ -1,4 +1,5 @@
 use rand::seq::IndexedRandom as _;
+use reqwest::{Response as HttpResponse, header::CONTENT_TYPE};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{Client, ClientError, ClientResult};
@@ -11,21 +12,68 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or the response is not valid.
+    /// Returns an error if the request fails, the server answers with an
+    /// HTTP error status or a Subsonic error, or the response is not valid.
     pub async fn request<T: DeserializeOwned>(
         &self,
         endpoint: &str,
         parameters: &[(&str, String)],
     ) -> ClientResult<T> {
-        let bytes = self.request_raw(endpoint, parameters).await?;
+        let (_, bytes) = self.fetch(endpoint, parameters).await?;
         Self::parse_response::<T>(&bytes)
     }
 
-    pub(crate) async fn request_raw(
+    /// Requests binary data (audio or an image) from `endpoint`. The server
+    /// answers a failed request with a Subsonic error instead of the data,
+    /// which is told apart from the data by its content type, so that an
+    /// error is never mistaken for the data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails, the server answers with an
+    /// HTTP error status or a Subsonic error, or the response isn't binary
+    /// data (e.g. an HTML page from a proxy in front of the server).
+    pub(crate) async fn request_binary(
         &self,
         endpoint: &str,
         parameters: &[(&str, String)],
     ) -> ClientResult<Vec<u8>> {
+        let (content_type, bytes) = self.fetch(endpoint, parameters).await?;
+        match content_type {
+            ContentType::Json => Err(match Self::parse_response::<()>(&bytes) {
+                Err(error) => error,
+                Ok(()) => ClientError::UnexpectedContentType("application/json".to_string()),
+            }),
+            ContentType::Text(content_type) => {
+                Err(ClientError::UnexpectedContentType(content_type))
+            }
+            ContentType::Binary => Ok(bytes),
+        }
+    }
+
+    /// The error for a response with the HTTP error `status`: the Subsonic
+    /// error in its body, if it carries one, as that says more.
+    fn error_for_status(
+        status: reqwest::StatusCode,
+        content_type: ContentType,
+        bytes: &[u8],
+    ) -> ClientError {
+        if content_type == ContentType::Json
+            && let Err(error @ ClientError::SubsonicError { .. }) =
+                Self::parse_response::<()>(bytes)
+        {
+            return error;
+        }
+        ClientError::HttpStatus(status)
+    }
+
+    /// Requests `endpoint`, returning the response's content type and body,
+    /// or an error for an HTTP error status.
+    async fn fetch(
+        &self,
+        endpoint: &str,
+        parameters: &[(&str, String)],
+    ) -> ClientResult<(ContentType, Vec<u8>)> {
         let (salt, token) = self.generate_salt_and_token();
         let request = self
             .client
@@ -40,22 +88,14 @@ impl Client {
             ])
             .query(parameters);
 
-        Ok(request.send().await?.bytes().await?.into())
-    }
-
-    /// Check if the response contains a Subsonic error. Used for
-    /// binary data endpoints.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the response contains a Subsonic error.
-    pub(crate) fn check_for_subsonic_error_in_bytes(
-        bytes: Vec<u8>,
-    ) -> Result<Vec<u8>, ClientError> {
-        match Self::parse_response::<()>(&bytes) {
-            Err(err @ ClientError::SubsonicError { .. }) => Err(err),
-            _ => Ok(bytes),
+        let response = request.send().await?;
+        let content_type = ContentType::of(&response);
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if status.is_client_error() || status.is_server_error() {
+            return Err(Self::error_for_status(status, content_type, &bytes));
         }
+        Ok((content_type, bytes.into()))
     }
 
     fn parse_response<T: DeserializeOwned>(bytes: &[u8]) -> ClientResult<T> {
@@ -94,6 +134,44 @@ impl Client {
         let token = format!("{:x}", md5::compute(token));
 
         (salt, token)
+    }
+}
+
+/// What a response's `Content-Type` says it holds.
+#[derive(Debug, PartialEq, Eq)]
+enum ContentType {
+    /// JSON, which is what Subsonic responses (including errors) are, as
+    /// every request asks for JSON.
+    Json,
+    /// Text that isn't JSON, such as an HTML error page or a Subsonic
+    /// response in XML, with its MIME type.
+    Text(String),
+    /// Anything else, which is taken to be the binary data requested. A
+    /// response without a content type is taken to be binary data too.
+    Binary,
+}
+
+impl ContentType {
+    fn of(response: &HttpResponse) -> Self {
+        let Some(value) = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+        else {
+            return ContentType::Binary;
+        };
+        let mime = value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match mime.as_str() {
+            "application/json" | "text/json" => ContentType::Json,
+            "application/xml" => ContentType::Text(mime),
+            _ if mime.starts_with("text/") => ContentType::Text(mime),
+            _ => ContentType::Binary,
+        }
     }
 }
 

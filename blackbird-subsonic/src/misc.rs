@@ -39,7 +39,7 @@ impl Client {
             parameters.push(("size", size.to_string()));
         }
 
-        Self::check_for_subsonic_error_in_bytes(self.request_raw("getCoverArt", &parameters).await?)
+        self.request_binary("getCoverArt", &parameters).await
     }
 
     /// Star the given items. Starring nothing does not contact the server.

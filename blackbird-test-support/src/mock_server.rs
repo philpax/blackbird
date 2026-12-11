@@ -2,7 +2,9 @@
 //!
 //! The server listens on a local port and answers each request with the
 //! response registered for its endpoint, recording every request it receives.
-//! Unregistered endpoints get a Subsonic error. A server can also be spawned
+//! Responses are usually Subsonic envelopes, but can also be raw HTTP
+//! responses (binary data, or an error page from a proxy in front of the
+//! server). Unregistered endpoints get a Subsonic error. A server can also be spawned
 //! that accepts and records requests but never answers them, which keeps a
 //! client's requests in flight for as long as the server lives.
 
@@ -61,7 +63,27 @@ struct Shared {
 struct Route {
     endpoint: String,
     required_param: Option<String>,
-    body: String,
+    reply: Reply,
+}
+
+/// The HTTP response to a request.
+#[derive(Clone)]
+struct Reply {
+    /// The status code and reason, e.g. `200 OK`.
+    status: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    /// A successful Subsonic response with the JSON `body`.
+    fn envelope(body: String) -> Self {
+        Self {
+            status: "200 OK".to_string(),
+            content_type: "application/json".to_string(),
+            body: body.into_bytes(),
+        }
+    }
 }
 
 impl MockServer {
@@ -124,11 +146,35 @@ impl MockServer {
         self.add_route(endpoint, Some(param), fields);
     }
 
+    /// Answers requests to `endpoint` with a raw HTTP response: `status`
+    /// (e.g. `404 Not Found`), `content_type`, and `body`, rather than a
+    /// Subsonic envelope. A later registration for the same endpoint takes
+    /// precedence.
+    pub fn respond_raw(&self, endpoint: &str, status: &str, content_type: &str, body: &[u8]) {
+        self.push_route(
+            endpoint,
+            None,
+            Reply {
+                status: status.to_string(),
+                content_type: content_type.to_string(),
+                body: body.to_vec(),
+            },
+        );
+    }
+
     fn add_route(&self, endpoint: &str, required_param: Option<&str>, fields: &str) {
+        self.push_route(
+            endpoint,
+            required_param,
+            Reply::envelope(envelope::ok(fields)),
+        );
+    }
+
+    fn push_route(&self, endpoint: &str, required_param: Option<&str>, reply: Reply) {
         self.shared.routes.lock().unwrap().push(Route {
             endpoint: endpoint.to_string(),
             required_param: required_param.map(str::to_string),
-            body: envelope::ok(fields),
+            reply,
         });
     }
 
@@ -173,7 +219,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared, behaviour: Behaviou
             shared.held_connections.lock().unwrap().push(stream);
         }
         Behaviour::Respond => {
-            let body = shared
+            let reply = shared
                 .routes
                 .lock()
                 .unwrap()
@@ -186,13 +232,16 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared, behaviour: Behaviou
                             .as_deref()
                             .is_none_or(|param| request.has_param(param))
                 })
-                .map(|route| route.body.clone())
-                .unwrap_or_else(envelope::not_stubbed);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                .map(|route| route.reply.clone())
+                .unwrap_or_else(|| Reply::envelope(envelope::not_stubbed()));
+            let head = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.status,
+                reply.content_type,
+                reply.body.len()
             );
-            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&reply.body);
             let _ = stream.flush();
         }
     }

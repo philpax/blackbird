@@ -130,9 +130,7 @@ pub struct Child {
 impl Client {
     /// Download a file from the server.
     pub async fn download(&self, id: impl Into<String>) -> ClientResult<Vec<u8>> {
-        Self::check_for_subsonic_error_in_bytes(
-            self.request_raw("download", &[("id", id.into())]).await?,
-        )
+        self.request_binary("download", &[("id", id.into())]).await
     }
 
     /// Download a media file for playback, optionally transcoded.
@@ -156,7 +154,7 @@ impl Client {
             parameters.push(("maxBitRate", max_bitrate_kbps.to_string()));
         }
 
-        Self::check_for_subsonic_error_in_bytes(self.request_raw("stream", &parameters).await?)
+        self.request_binary("stream", &parameters).await
     }
 
     /// Get a song by ID.

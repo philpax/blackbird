@@ -5,7 +5,7 @@ use crate::{Child, Client, ClientResult};
 /// Similar-songs functionality.
 impl Client {
     /// Get a random selection of songs by the artist of the given song,
-    /// album, or artist and by similar artists (`getSimilarSongs`, Subsonic.
+    /// album, or artist and by similar artists (`getSimilarSongs`, Subsonic
     /// 1.11).
     ///
     /// The server decides how similarity is computed, typically from external

@@ -9,6 +9,12 @@ pub enum ClientError {
     ReqwestError(reqwest::Error),
     /// An error that occurred when deserializing a response.
     DeserializationError(serde_json::Error),
+    /// The server answered with an HTTP error status, e.g. from a wrong base
+    /// URL or a proxy in front of the server.
+    HttpStatus(reqwest::StatusCode),
+    /// The server answered a request for binary data (audio or an image)
+    /// with something else, of this MIME type, such as an HTML page.
+    UnexpectedContentType(String),
     /// The server returned an error.
     SubsonicError {
         /// The error code.
@@ -22,6 +28,16 @@ impl std::fmt::Display for ClientError {
         match self {
             ClientError::ReqwestError(e) => write!(f, "perform the HTTP request: {e}"),
             ClientError::DeserializationError(e) => write!(f, "parse the server response: {e}"),
+            ClientError::HttpStatus(status) => {
+                write!(
+                    f,
+                    "complete the request: the server responded with HTTP {status}"
+                )
+            }
+            ClientError::UnexpectedContentType(content_type) => write!(
+                f,
+                "complete the request: the server responded with `{content_type}` instead of the requested data"
+            ),
             ClientError::SubsonicError { code, message } => {
                 write!(f, "complete the request: the server returned error {code}")?;
                 if let Some(message) = message {
@@ -37,13 +53,17 @@ impl std::error::Error for ClientError {
         match self {
             ClientError::ReqwestError(e) => Some(e),
             ClientError::DeserializationError(e) => Some(e),
-            ClientError::SubsonicError { .. } => None,
+            ClientError::HttpStatus(_)
+            | ClientError::UnexpectedContentType(_)
+            | ClientError::SubsonicError { .. } => None,
         }
     }
 }
 impl From<reqwest::Error> for ClientError {
     fn from(e: reqwest::Error) -> Self {
-        ClientError::ReqwestError(e)
+        // Request URLs carry the authentication token and salt as query
+        // parameters, so they must not reach logs through error messages.
+        ClientError::ReqwestError(e.without_url())
     }
 }
 impl From<serde_json::Error> for ClientError {
