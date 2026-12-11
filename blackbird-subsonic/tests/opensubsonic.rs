@@ -1,11 +1,12 @@
 //! End-to-end tests for the OpenSubsonic-specific endpoints, exercised
-//! against the [`common::mock_server`] harness.
+//! against the [`blackbird_test_support::MockServer`].
 #![cfg(feature = "opensubsonic")]
 
 mod common;
 
 use blackbird_subsonic::{OpenSubsonicExtension, Search3Request};
-use common::{block_on, mock_server::MockServer};
+use blackbird_test_support::{MockServer, block_on, envelope};
+use common::client;
 
 /// Parses `getOpenSubsonicExtensions` responses, which list the extensions as
 /// a bare array, into the extension list.
@@ -14,10 +15,10 @@ fn test_get_open_subsonic_extensions_parses() {
     let server = MockServer::spawn();
     server.respond(
         "getOpenSubsonicExtensions",
-        r#""openSubsonicExtensions":[{"name":"sonicSimilarity","versions":[1]},{"name":"songLyrics","versions":[1,2]}]"#,
+        &envelope::open_subsonic_extensions(&[("sonicSimilarity", &[1]), ("songLyrics", &[1, 2])]),
     );
 
-    let extensions = block_on(server.client().get_open_subsonic_extensions()).unwrap();
+    let extensions = block_on(client(&server).get_open_subsonic_extensions()).unwrap();
 
     assert_eq!(
         extensions,
@@ -41,10 +42,10 @@ fn test_get_open_subsonic_extensions_empty() {
     let server = MockServer::spawn();
     server.respond(
         "getOpenSubsonicExtensions",
-        r#""openSubsonicExtensions":[]"#,
+        &envelope::open_subsonic_extensions(&[]),
     );
 
-    let extensions = block_on(server.client().get_open_subsonic_extensions()).unwrap();
+    let extensions = block_on(client(&server).get_open_subsonic_extensions()).unwrap();
     assert!(extensions.is_empty());
 }
 
@@ -54,7 +55,7 @@ fn test_get_open_subsonic_extensions_missing_field_ok() {
     let server = MockServer::spawn();
     server.respond("getOpenSubsonicExtensions", "");
 
-    let extensions = block_on(server.client().get_open_subsonic_extensions()).unwrap();
+    let extensions = block_on(client(&server).get_open_subsonic_extensions()).unwrap();
     assert!(extensions.is_empty());
 }
 
@@ -68,7 +69,7 @@ fn test_get_sonic_similar_tracks_parses() {
         r#""sonicSimilarTracks":{"track":[{"id":"a","isDir":false,"title":"Alpha","duration":180,"artist":"Some Artist"}]}"#,
     );
 
-    let tracks = block_on(server.client().get_sonic_similar_tracks("seed-id", Some(5))).unwrap();
+    let tracks = block_on(client(&server).get_sonic_similar_tracks("seed-id", Some(5))).unwrap();
 
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].id, "a");
@@ -85,7 +86,7 @@ fn test_search3_parses_artists_without_album_count() {
         r#""searchResult3":{"artist":[{"id":"ar1","name":"Artist","sortName":"artist"}]}"#,
     );
 
-    let response = block_on(server.client().search3(&Search3Request {
+    let response = block_on(client(&server).search3(&Search3Request {
         artist_count: Some(1),
         ..Default::default()
     }))

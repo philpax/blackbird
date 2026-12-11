@@ -453,9 +453,8 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, size: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::layout::tests::test_app;
+    use crate::test_support::test_app;
     use blackbird_core::blackbird_state::TrackId;
-    use std::time::Duration;
 
     /// Computes the transport area the same way the draw path does, then
     /// clicks the cell at `group_offset` within the right-aligned button
@@ -470,15 +469,11 @@ mod tests {
         super::handle_mouse_click(app, main.now_playing, x, y);
     }
 
-    /// Builds a queue after the initial fetch fails, so its failure cannot
-    /// reject or cancel a transport action's playback request.
+    /// Builds a queue. The test server never responds, so the initial fetch
+    /// can't fail and reject or cancel a transport action's playback request.
     fn queue_with(app: &mut App, tracks: &[&str], index: usize) {
-        app.library_populated_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the initial fetch should report its failure");
         let state = app.logic.get_state();
         let mut st = state.write().unwrap();
-        st.server_unreachable = None;
         st.queue.ordered_tracks = tracks.iter().map(|t| TrackId((*t).into())).collect();
         st.queue.current_index = index;
     }

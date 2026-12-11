@@ -12,5 +12,8 @@ icu_collator = { workspace = true }
 serde = { workspace = true }
 smol_str = { workspace = true }
 
+[features]
+test-support = []
+
 [dev-dependencies]
 proptest = { workspace = true }

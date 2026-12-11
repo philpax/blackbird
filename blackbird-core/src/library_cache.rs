@@ -203,85 +203,38 @@ impl std::error::Error for LibraryCacheError {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use blackbird_state::{Album, AlbumId, ArtistId, Track, TrackId, bs};
+    use blackbird_test_support::TestDir;
     use smol_str::SmolStr;
 
     use super::*;
-
-    /// A fresh per-test directory, so that tests neither touch the user's real
-    /// cache nor observe each other's writes. Removed when dropped.
-    pub(crate) struct TestDir(PathBuf);
-    impl TestDir {
-        pub fn new(prefix: &str, test_name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "blackbird-{prefix}-test-{}-{test_name}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            Self(dir)
-        }
-    }
-    impl std::ops::Deref for TestDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn test_dir(test_name: &str) -> TestDir {
-        TestDir::new("library-cache", test_name)
-    }
-
-    fn album(id: &str) -> Album {
-        Album {
-            id: AlbumId(id.into()),
-            name: format!("Album {id}").into(),
-            artist: "Artist".into(),
-            artist_id: Some(ArtistId("artist".into())),
-            cover_art_id: None,
-            track_count: 1,
-            duration: 180,
-            year: Some(2001),
-            _genre: None,
-            starred: false,
-            created: "2024-01-01T00:00:00Z".into(),
-        }
-    }
-
-    fn track(id: &str, album_id: &str) -> Track {
-        Track {
-            id: TrackId(id.into()),
-            title: format!("Track {id}").into(),
-            artist: None,
-            track: Some(1),
-            year: None,
-            _genre: None,
-            duration: Some(180),
-            disc_number: None,
-            album_id: Some(AlbumId(album_id.into())),
-            starred: true,
-            play_count: Some(3),
-            // Only some fields set, to cover `skip_serializing_if` fields.
-            replay_gain: Some(bs::ReplayGain {
-                track_gain: Some(-6.5),
-                ..Default::default()
-            }),
-        }
-    }
+    use crate::test_support::{album, track};
 
     fn library(track_ids: &[&str]) -> RawLibrary {
         let mut library = RawLibrary::default();
-        library.albums.insert(AlbumId("a1".into()), album("a1"));
+        library.albums.insert(
+            AlbumId("a1".into()),
+            Album {
+                artist_id: Some(ArtistId("artist".into())),
+                year: Some(2001),
+                ..album("a1")
+            },
+        );
         for id in track_ids {
-            library
-                .tracks
-                .insert(TrackId((*id).into()), track(id, "a1"));
+            let track = Track {
+                track: Some(1),
+                album_id: Some(AlbumId("a1".into())),
+                starred: true,
+                play_count: Some(3),
+                // Only some fields set, to cover `skip_serializing_if` fields.
+                replay_gain: Some(bs::ReplayGain {
+                    track_gain: Some(-6.5),
+                    ..Default::default()
+                }),
+                ..track(id)
+            };
+            library.tracks.insert(track.id.clone(), track);
         }
         library
             .artist_sort_names
@@ -291,7 +244,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stored_library_loads_back_identically() {
-        let dir = test_dir("roundtrip");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         let original = library(&["t1", "t2"]);
         let encoded = encode(&original);
@@ -315,14 +268,14 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_cache_is_not_an_error() {
-        let dir = test_dir("missing");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         assert!(cache.load().unwrap().is_none());
     }
 
     #[test]
     fn corrupt_cache_is_a_decode_error() {
-        let dir = test_dir("corrupt");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         cache.store(br#"{"albums": {"#).unwrap();
         assert!(matches!(
@@ -333,7 +286,7 @@ pub(crate) mod tests {
 
     #[test]
     fn store_replaces_the_cache_without_leaving_a_temporary_file() {
-        let dir = test_dir("replace");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         cache.store(&encode(&library(&["t1"]))).unwrap();
         let updated = encode(&library(&["t1", "t2"]));

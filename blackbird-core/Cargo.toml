@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = ["audio"]
 audio = ["dep:rodio"]
+test-support = ["blackbird-state/test-support"]
 
 [dependencies]
 rand = { workspace = true }
@@ -23,3 +24,7 @@ icu_properties = { workspace = true }
 rodio = { workspace = true, optional = true }
 smallvec = { workspace = true }
 smol_str = { workspace = true }
+
+[dev-dependencies]
+blackbird-state = { path = "../blackbird-state", features = ["test-support"] }
+blackbird-test-support = { path = "../blackbird-test-support" }

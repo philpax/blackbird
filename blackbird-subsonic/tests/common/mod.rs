@@ -1,12 +1,14 @@
 //! Shared helpers for the integration tests in this crate.
 
-pub mod mock_server;
+use blackbird_subsonic::Client;
+use blackbird_test_support::MockServer;
 
-/// Runs an async client future to completion on a current-thread runtime.
-pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(future)
+/// Returns a client pointed at the given server.
+pub fn client(server: &MockServer) -> Client {
+    Client::new(
+        server.base_url().to_string(),
+        "user".to_string(),
+        "password".to_string(),
+        "test".to_string(),
+    )
 }

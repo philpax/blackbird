@@ -188,6 +188,7 @@ dependencies = [
  "blackbird-client-shared",
  "blackbird-core",
  "blackbird-shared",
+ "blackbird-test-support",
  "crossterm",
  "image",
  "ratatui",
@@ -208,6 +209,7 @@ version = "0.1.0"
 dependencies = [
  "blackbird-core",
  "blackbird-shared",
+ "blackbird-test-support",
  "image",
  "serde",
  "souvlaki",
@@ -221,6 +223,7 @@ version = "0.1.0"
 dependencies = [
  "blackbird-state",
  "blackbird-subsonic",
+ "blackbird-test-support",
  "icu_normalizer",
  "icu_properties",
  "rand 0.9.5",
@@ -238,6 +241,7 @@ dependencies = [
 name = "blackbird-shared"
 version = "0.1.0"
 dependencies = [
+ "blackbird-test-support",
  "etcetera",
  "serde",
  "toml",
@@ -276,11 +280,20 @@ dependencies = [
 name = "blackbird-subsonic"
 version = "0.1.0"
 dependencies = [
+ "blackbird-test-support",
  "md5",
  "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "blackbird-test-support"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 

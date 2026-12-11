@@ -42,6 +42,9 @@ use initial_fetch::{Generation, InitialFetch};
 mod library_cache;
 use library_cache::LibraryCache;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 pub struct Logic {
     // N.B. `playback_thread` must be declared before `tokio_thread` so that it
     // drops first. `TokioThread` drop blocks while spawned tasks (which hold
@@ -1433,47 +1436,28 @@ impl Logic {
 
 #[cfg(test)]
 mod tests {
+    use blackbird_test_support::MockServer;
+
     use super::*;
 
     /// Builds a `Logic` whose initial fetch is stale from the start, so that
-    /// it never touches the state, against a server that accepts connections
-    /// but never responds (so that requests stay in flight). The listener
-    /// must be kept alive for the duration of the test.
-    fn quiet_logic() -> (Logic, std::net::TcpListener) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let (cover_art_loaded_tx, _) = std::sync::mpsc::channel::<CoverArt>();
-        let (lyrics_loaded_tx, _) = std::sync::mpsc::channel::<LyricsData>();
-        let (similar_songs_loaded_tx, _) = std::sync::mpsc::channel::<SimilarSongsData>();
-        let (library_populated_tx, _) = std::sync::mpsc::channel::<()>();
-        let (track_updated_tx, _) = std::sync::mpsc::channel::<()>();
-        let logic = Logic::new(LogicArgs {
-            base_url: format!("http://{}", listener.local_addr().unwrap()),
-            username: String::new(),
-            password: String::new(),
-            transcode: false,
-            volume: 0.0,
-            apply_replaygain: false,
-            replaygain_preamp_db: 0.0,
-            sort_order: SortOrder::default(),
-            playback_mode: PlaybackMode::default(),
-            last_playback: None,
-            library_cache_dir: None,
-            cover_art_loaded_tx,
-            lyrics_loaded_tx,
-            similar_songs_loaded_tx,
-            library_populated_tx,
-            track_updated_tx,
-        });
+    /// it never touches the state, against a server that never responds (so
+    /// that requests stay in flight). The server must be kept alive for the
+    /// duration of the test.
+    fn quiet_logic() -> (Logic, MockServer) {
+        let server = MockServer::never_responding();
+        let (args, _receivers) = LogicArgs::for_test(server.base_url());
+        let logic = Logic::new(args);
         logic.library_generation.fetch_add(1, Ordering::SeqCst);
         // Anything the initial fetch did before it went stale is undone; it
         // can't write again once the generation has moved on.
         *logic.write_state() = AppState::default();
-        (logic, listener)
+        (logic, server)
     }
 
     #[test]
     fn play_requested_before_the_playback_thread_is_loaded_once_it_arrives() {
-        let (mut logic, _listener) = quiet_logic();
+        let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
         {
             let mut st = logic.write_state();
@@ -1500,7 +1484,7 @@ mod tests {
 
     #[test]
     fn play_is_refused_while_the_server_is_unreachable() {
-        let (logic, _listener) = quiet_logic();
+        let (logic, _server) = quiet_logic();
         logic.write_state().server_unreachable = Some("connection refused".into());
 
         logic.schedule_play_track(&TrackId("t".into()));
@@ -1516,7 +1500,7 @@ mod tests {
 
     #[test]
     fn toggle_after_stop_reschedules_the_current_target() {
-        let (mut logic, _listener) = quiet_logic();
+        let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
         {
             let mut st = logic.write_state();
@@ -1548,7 +1532,7 @@ mod tests {
 
     #[test]
     fn play_after_stop_reschedules_the_current_target() {
-        let (mut logic, _listener) = quiet_logic();
+        let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
         {
             let mut st = logic.write_state();
@@ -1576,7 +1560,7 @@ mod tests {
 
     #[test]
     fn toggle_while_paused_does_not_reschedule() {
-        let (mut logic, _listener) = quiet_logic();
+        let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
         {
             let mut st = logic.write_state();
@@ -1606,7 +1590,7 @@ mod tests {
 
     #[test]
     fn library_replacement_drops_the_gapless_next_track() {
-        let (mut logic, _listener) = quiet_logic();
+        let (mut logic, _server) = quiet_logic();
         logic.write_state().queue.next_track_appended = Some(TrackId("next".into()));
         logic.library_replaced.store(true, Ordering::SeqCst);
 
@@ -1645,8 +1629,6 @@ mod tests {
 
     #[test]
     fn test_similar_error_variant_clearing() {
-        use blackbird_state::TrackId;
-
         // The two similar-related variants are recognized...
         let similar = AppStateError::SimilarSongsFetchFailed {
             track_id: TrackId("1".into()),
@@ -1678,176 +1660,69 @@ mod tests {
     //
     // Belt-and-braces: the endpoint *selection* is already pinned by
     // `test_similar_endpoint_selection_by_capability` and the client *parse*
-    // paths by the opensubsonic integration tests. This test additionally
-    // drives the full `Logic::request_similar_songs` dispatch against a local
-    // HTTP server and asserts the endpoint that actually gets hit matches the
+    // paths by the subsonic integration tests. These tests additionally drive
+    // the full `Logic::request_similar_songs` dispatch against a mock server
+    // and assert that the endpoint that actually gets hit matches the
     // extension advertised in state.
     //
-    // The Logic's `initial_fetch` also hits the server (ping, extensions,
-    // fetch-all); the server returns error bodies for those so they fail
-    // non-fatally, and we wait on the delivered similar-songs channel for the
-    // request to complete.
+    // The Logic's initial fetch also hits the server; `ping` isn't stubbed,
+    // so the fetch fails at its first request without touching the injected
+    // extensions.
 
-    /// Minimal canned-HTTP server recording the endpoints hit, mirroring the
-    /// subsonic crate's mock server. Serves a canned body for the given
-    /// endpoint and a Subsonic error for everything else.
-    struct TestServer {
-        hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        base_url: String,
-    }
-
-    impl TestServer {
-        fn spawn(similar_endpoint: &str) -> Self {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let base_url = format!("http://{}", listener.local_addr().unwrap());
-            let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let hits_thread = hits.clone();
-            // The inner list key differs per endpoint: getSonicSimilarTracks
-            // uses `track`, getSimilarSongs2 uses `song`. Only the dispatched
-            // endpoint matters here; the parse shapes are pinned elsewhere.
-            let (inner_key, expected_endpoint) = if similar_endpoint == "sonicSimilarTracks" {
-                ("track", "getSonicSimilarTracks")
-            } else {
-                ("song", "getSimilarSongs2")
-            };
-            let similar_body = format!(
-                r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1","{similar_endpoint}":{{"{inner_key}":[]}}}}}}"#
-            );
-            let expected_endpoint = expected_endpoint.to_string();
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else {
-                        break;
-                    };
-                    let hits = hits_thread.clone();
-                    let similar_body = similar_body.clone();
-                    let expected_endpoint = expected_endpoint.clone();
-                    std::thread::spawn(move || {
-                        use std::io::{BufRead, BufReader, Write};
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut request_line = String::new();
-                        if reader.read_line(&mut request_line).is_err() {
-                            return;
-                        }
-                        let Some(path) = request_line.split_whitespace().nth(1) else {
-                            return;
-                        };
-                        let path = path.trim_start_matches('/');
-                        let path = path.strip_prefix("rest/").unwrap_or(path);
-                        let (endpoint, _query) = match path.split_once('?') {
-                            Some((e, q)) => (e.to_string(), q.to_string()),
-                            None => (path.to_string(), String::new()),
-                        };
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                                break;
-                            }
-                        }
-                        hits.lock().unwrap().push(endpoint.clone());
-                        let body = if endpoint == expected_endpoint {
-                            similar_body.clone()
-                        } else {
-                            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":0,"message":"not stubbed"}}}"#.to_string()
-                        };
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    });
-                }
-            });
-            Self { hits, base_url }
-        }
-    }
-
-    /// Builds a Logic with a test server, injects the given extensions into
-    /// state, and returns (logic, similar-songs receiver, server).
+    /// Builds a Logic against a mock server that answers only `endpoint`,
+    /// with `fields`, injects the given extensions into state, and returns
+    /// (logic, similar-songs receiver, server).
     fn logic_with_extensions(
         extensions: Vec<bs::OpenSubsonicExtension>,
-        similar_endpoint: &str,
+        endpoint: &str,
+        fields: &str,
     ) -> (
         Logic,
         std::sync::mpsc::Receiver<SimilarSongsData>,
-        TestServer,
+        MockServer,
     ) {
-        let server = TestServer::spawn(similar_endpoint);
-        let (cover_art_loaded_tx, _) = std::sync::mpsc::channel::<CoverArt>();
-        let (lyrics_loaded_tx, _) = std::sync::mpsc::channel::<LyricsData>();
-        let (similar_songs_loaded_tx, similar_songs_loaded_rx) =
-            std::sync::mpsc::channel::<SimilarSongsData>();
-        let (library_populated_tx, _) = std::sync::mpsc::channel::<()>();
-        let (track_updated_tx, _) = std::sync::mpsc::channel::<()>();
-        let logic = Logic::new(LogicArgs {
-            base_url: server.base_url.clone(),
-            username: String::new(),
-            password: String::new(),
-            transcode: false,
-            volume: 0.0,
-            apply_replaygain: false,
-            replaygain_preamp_db: 0.0,
-            sort_order: SortOrder::default(),
-            playback_mode: PlaybackMode::default(),
-            last_playback: None,
-            library_cache_dir: None,
-            cover_art_loaded_tx,
-            lyrics_loaded_tx,
-            similar_songs_loaded_tx,
-            library_populated_tx,
-            track_updated_tx,
-        });
-        // Inject the advertised extensions directly into state.
+        let server = MockServer::spawn();
+        server.respond(endpoint, fields);
+        let (args, receivers) = LogicArgs::for_test(server.base_url());
+        let logic = Logic::new(args);
         logic.get_state().write().unwrap().open_subsonic_extensions = extensions;
-        (logic, similar_songs_loaded_rx, server)
+        (logic, receivers.similar_songs_loaded_rx, server)
     }
 
     #[test]
     fn test_request_similar_songs_dispatches_to_advertised_endpoint() {
-        use blackbird_state::TrackId;
-
-        // sonicSimilarity advertised → getSonicSimilarTracks (canned response
-        // uses the sonic shape `song` for the empty list; the parse is pinned
-        // elsewhere, this only checks the dispatched endpoint).
-        let (logic, rx, server) =
-            logic_with_extensions(vec![extension("sonicSimilarity")], "sonicSimilarTracks");
+        // sonicSimilarity advertised → getSonicSimilarTracks.
+        let (logic, rx, server) = logic_with_extensions(
+            vec![extension("sonicSimilarity")],
+            "getSonicSimilarTracks",
+            r#""sonicSimilarTracks":{"track":[]}"#,
+        );
         logic.request_similar_songs(&TrackId("seed".into()), 5);
         let delivered = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("similar-songs delivery should arrive");
         assert_eq!(delivered.similar.len(), 0);
+        let hits = server.hit_endpoints();
         assert!(
-            server
-                .hits
-                .lock()
-                .unwrap()
-                .contains(&"getSonicSimilarTracks".to_string()),
-            "expected getSonicSimilarTracks to be hit, got {:?}",
-            server.hits.lock().unwrap()
+            hits.iter().any(|e| e == "getSonicSimilarTracks"),
+            "expected getSonicSimilarTracks to be hit, got {hits:?}"
         );
     }
 
     #[test]
     fn test_request_similar_songs_falls_back_without_extension() {
-        use blackbird_state::TrackId;
-
         // No sonicSimilarity → getSimilarSongs2.
-        let (logic, rx, server) = logic_with_extensions(vec![], "similarSongs2");
+        let (logic, rx, server) =
+            logic_with_extensions(vec![], "getSimilarSongs2", r#""similarSongs2":{"song":[]}"#);
         logic.request_similar_songs(&TrackId("seed".into()), 5);
         let delivered = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("similar-songs delivery should arrive");
         assert_eq!(delivered.similar.len(), 0);
+        let hits = server.hit_endpoints();
         assert!(
-            server
-                .hits
-                .lock()
-                .unwrap()
-                .contains(&"getSimilarSongs2".to_string()),
-            "expected getSimilarSongs2 to be hit, got {:?}",
-            server.hits.lock().unwrap()
+            hits.iter().any(|e| e == "getSimilarSongs2"),
+            "expected getSimilarSongs2 to be hit, got {hits:?}"
         );
     }
 }

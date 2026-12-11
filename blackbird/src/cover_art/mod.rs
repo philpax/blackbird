@@ -19,6 +19,7 @@ pub use quantize::{
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -146,10 +147,15 @@ pub struct CoverArtCache {
 }
 
 impl CoverArtCache {
-    pub fn new(cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>) -> Self {
+    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`.
+    pub fn new(
+        cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
+        cache_dir: PathBuf,
+    ) -> Self {
         Self {
             inner: cover_art_cache::CoverArtCache::new(
                 cover_art_loaded_rx,
+                cache_dir,
                 MAX_CACHE_SIZE,
                 CACHE_ENTRY_TIMEOUT,
             ),
@@ -602,6 +608,8 @@ fn best_raw_bytes_up_to(
 
 #[cfg(test)]
 mod tests {
+    use blackbird_test_support::TestDir;
+
     use super::*;
 
     fn key(name: &str) -> ProtocolKey {
@@ -677,7 +685,8 @@ mod tests {
     #[test]
     fn test_no_picker_disables_protocols() {
         let (_tx, rx) = std::sync::mpsc::channel::<CoverArt>();
-        let cache = CoverArtCache::new(rx);
+        let dir = TestDir::new();
+        let cache = CoverArtCache::new(rx, dir.to_path_buf());
         // No picker set — has_picker() returns false, which is the guard
         // the protocol getters check first before touching Logic.
         assert!(!cache.has_picker());

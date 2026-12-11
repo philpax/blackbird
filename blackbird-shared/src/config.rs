@@ -166,8 +166,7 @@ impl Default for Server {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
+    use blackbird_test_support::TestDir;
     use serde::{Deserialize, Serialize};
 
     use super::{ConfigErrorKind, Server, load_from, save_to};
@@ -178,35 +177,17 @@ mod tests {
         server: Server,
     }
 
-    /// A directory under the system temp dir that is removed on drop.
-    struct TestDir(PathBuf);
-    impl TestDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "blackbird-shared-config-test-{}-{name}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            Self(path)
-        }
-    }
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn a_missing_file_loads_the_default() {
-        let dir = TestDir::new("missing");
-        let config: TestConfig = load_from(&dir.0.join("config.toml")).unwrap();
+        let dir = TestDir::new();
+        let config: TestConfig = load_from(&dir.join("config.toml")).unwrap();
         assert_eq!(config, TestConfig::default());
     }
 
     #[test]
     fn a_saved_config_loads_back_and_creates_its_directory() {
-        let dir = TestDir::new("roundtrip");
-        let path = dir.0.join("nested").join("config.toml");
+        let dir = TestDir::new();
+        let path = dir.join("nested").join("config.toml");
         let config = TestConfig {
             server: Server {
                 username: "someone".to_string(),
@@ -219,9 +200,8 @@ mod tests {
 
     #[test]
     fn a_malformed_file_is_a_parse_error() {
-        let dir = TestDir::new("malformed");
-        let path = dir.0.join("config.toml");
-        std::fs::create_dir_all(&dir.0).unwrap();
+        let dir = TestDir::new();
+        let path = dir.join("config.toml");
         std::fs::write(&path, "[server\nusername = ").unwrap();
 
         let error = load_from::<TestConfig>(&path).unwrap_err();

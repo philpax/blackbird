@@ -3,6 +3,8 @@ mod config;
 mod cover_art;
 mod keys;
 mod log_buffer;
+#[cfg(test)]
+mod test_support;
 mod ui;
 
 use std::io::Write as _;
@@ -101,7 +103,10 @@ fn main() -> anyhow::Result<()> {
     .ok();
 
     let playback_rx = logic.subscribe_to_playback_events();
-    let cover_art_cache = CoverArtCache::new(cover_art_loaded_rx);
+    let cover_art_cache = CoverArtCache::new(
+        cover_art_loaded_rx,
+        blackbird_shared::paths::album_art_cache_dir(),
+    );
 
     let mut app = App::new(
         config,

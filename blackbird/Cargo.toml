@@ -27,6 +27,10 @@ smallvec = { workspace = true }
 unicode-width = { workspace = true }
 image = { workspace = true }
 
+[dev-dependencies]
+blackbird-core = { path = "../blackbird-core", default-features = false, features = ["test-support"] }
+blackbird-test-support = { path = "../blackbird-test-support" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true }
 

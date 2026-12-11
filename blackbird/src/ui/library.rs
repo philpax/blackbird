@@ -2280,58 +2280,19 @@ mod tests {
     use smol_str::format_smolstr;
 
     use super::*;
-    use blackbird_core::blackbird_state::{Album, AlbumId, RawLibrary, Track};
+    use blackbird_core::test_support::raw_library;
 
-    use crate::ui::layout::tests::test_app;
+    use crate::test_support::test_app;
 
     // -----------------------------------------------------------------------
     // Keeping the selection across library replacements
     // -----------------------------------------------------------------------
 
-    /// Replaces the app's library with the given albums, each a name and its
-    /// track IDs.
+    /// Replaces the app's library with the given albums, each an album ID and
+    /// its track IDs.
     fn set_library(app: &crate::app::App, albums: &[(&str, &[&str])]) {
-        let mut raw = RawLibrary::default();
-        for (name, track_ids) in albums {
-            let album_id = AlbumId((*name).into());
-            raw.albums.insert(
-                album_id.clone(),
-                Album {
-                    id: album_id.clone(),
-                    name: (*name).into(),
-                    artist: "Artist".into(),
-                    artist_id: None,
-                    cover_art_id: None,
-                    track_count: track_ids.len() as u32,
-                    duration: 0,
-                    year: None,
-                    _genre: None,
-                    starred: false,
-                    created: "2024-01-01T00:00:00Z".into(),
-                },
-            );
-            for (i, id) in track_ids.iter().enumerate() {
-                raw.tracks.insert(
-                    TrackId((*id).into()),
-                    Track {
-                        id: TrackId((*id).into()),
-                        title: format!("Track {id}").into(),
-                        artist: None,
-                        track: Some(i as u32 + 1),
-                        year: None,
-                        _genre: None,
-                        duration: Some(180),
-                        disc_number: None,
-                        album_id: Some(album_id.clone()),
-                        starred: false,
-                        play_count: None,
-                        replay_gain: None,
-                    },
-                );
-            }
-        }
         app.logic.get_state().write().unwrap().library.replace(
-            raw.build(),
+            raw_library(albums).build(),
             bc::SortOrder::Alphabetical,
             None,
         );
@@ -2353,22 +2314,24 @@ mod tests {
 
     #[test]
     fn replacement_keeps_the_selected_track_on_the_same_row() {
-        let mut app = test_app();
+        // Reborrowed, so that the app's fields can be borrowed separately.
+        let mut test_app = test_app();
+        let app = &mut *test_app;
         app.library.viewport.visible_height = 10;
         let b_ids: Vec<String> = (1..=40).map(|i| format!("b{i}")).collect();
         let b: Vec<&str> = b_ids.iter().map(String::as_str).collect();
-        set_library(&app, &[("B", &b)]);
-        select_track(&mut app, "b20");
+        set_library(app, &[("B", &b)]);
+        select_track(app, "b20");
         // Scroll so that the selection is a few rows down the screen.
         app.library.viewport.line = app.library.line_of_entry(app.library.selected_index) - 3;
         let row = app.library.line_of_entry(app.library.selected_index) as isize
             - app.library.viewport.line as isize;
 
         // An album is added before the selection.
-        set_library(&app, &[("A", &["a1", "a2"]), ("B", &b)]);
+        set_library(app, &[("A", &["a1", "a2"]), ("B", &b)]);
         app.library.rebuild_keeping_selection(&app.logic);
 
-        assert_eq!(selected(&app).as_deref(), Some("b20"));
+        assert_eq!(selected(app).as_deref(), Some("b20"));
         let new_row = app.library.line_of_entry(app.library.selected_index) as isize
             - app.library.viewport.line as isize;
         assert_eq!(new_row, row);
@@ -2376,44 +2339,50 @@ mod tests {
 
     #[test]
     fn replacement_moves_the_selection_to_the_nearest_surviving_track() {
-        let mut app = test_app();
-        set_library(&app, &[("A", &["a1", "a2", "a3"]), ("B", &["b1"])]);
-        select_track(&mut app, "a2");
+        // Reborrowed, so that the app's fields can be borrowed separately.
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        set_library(app, &[("A", &["a1", "a2", "a3"]), ("B", &["b1"])]);
+        select_track(app, "a2");
 
-        set_library(&app, &[("A", &["a1", "a3"]), ("B", &["b1"])]);
+        set_library(app, &[("A", &["a1", "a3"]), ("B", &["b1"])]);
         app.library.rebuild_keeping_selection(&app.logic);
-        assert_eq!(selected(&app).as_deref(), Some("a3"));
+        assert_eq!(selected(app).as_deref(), Some("a3"));
 
         // With nothing after it, the track before it is next nearest.
-        select_track(&mut app, "b1");
-        set_library(&app, &[("A", &["a1", "a3"])]);
+        select_track(app, "b1");
+        set_library(app, &[("A", &["a1", "a3"])]);
         app.library.rebuild_keeping_selection(&app.logic);
-        assert_eq!(selected(&app).as_deref(), Some("a3"));
+        assert_eq!(selected(app).as_deref(), Some("a3"));
     }
 
     #[test]
     fn replacement_with_an_empty_library_clamps_the_selection() {
-        let mut app = test_app();
-        set_library(&app, &[("A", &["a1", "a2"])]);
-        select_track(&mut app, "a2");
+        // Reborrowed, so that the app's fields can be borrowed separately.
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        set_library(app, &[("A", &["a1", "a2"])]);
+        select_track(app, "a2");
 
-        set_library(&app, &[]);
+        set_library(app, &[]);
         app.library.rebuild_keeping_selection(&app.logic);
         assert_eq!(app.library.selected_index, 0);
-        assert_eq!(selected(&app), None);
+        assert_eq!(selected(app), None);
     }
 
     #[test]
     fn search_refresh_keeps_the_selected_result() {
-        let mut app = test_app();
-        set_library(&app, &[("A", &["a1", "a2", "a3"])]);
+        // Reborrowed, so that the app's fields can be borrowed separately.
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        set_library(app, &[("A", &["a1", "a2", "a3"])]);
         app.search.query = "track".into();
         app.search.update(&app.logic);
         app.search.selected_index = 2;
         assert_eq!(app.search.results[2], TrackId("a3".into()));
 
         // A track before the selected result is removed.
-        set_library(&app, &[("A", &["a2", "a3"])]);
+        set_library(app, &[("A", &["a2", "a3"])]);
         app.search.refresh(&app.logic);
         assert_eq!(
             app.search.results,

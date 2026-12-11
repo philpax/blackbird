@@ -3,7 +3,8 @@
 
 mod common;
 
-use common::{block_on, mock_server::MockServer};
+use blackbird_test_support::{MockServer, block_on};
+use common::client;
 
 /// `ping` must succeed even when the `subsonic-response` envelope carries
 /// extra top-level fields (Navidrome-style), because `ping` uses the unit type
@@ -16,7 +17,7 @@ fn ping_with_extra_server_fields_succeeds() {
         r#""type":"navidrome","serverVersion":"0.53.0","openSubsonic":true"#,
     );
 
-    let result = block_on(server.client().ping());
+    let result = block_on(client(&server).ping());
     assert!(
         result.is_ok(),
         "ping failed against an envelope with extra fields: {result:?}"
@@ -30,7 +31,7 @@ fn ping_with_plain_envelope_succeeds() {
     let server = MockServer::spawn();
     server.respond("ping", "");
 
-    let result = block_on(server.client().ping());
+    let result = block_on(client(&server).ping());
     assert!(result.is_ok(), "ping failed: {result:?}");
     assert_eq!(server.hit_endpoints(), vec!["ping"]);
 }

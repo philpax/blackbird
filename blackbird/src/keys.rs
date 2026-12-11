@@ -497,35 +497,7 @@ pub const LOGS_HELP: &[HelpEntry] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Build a minimal `Logic` for help-label resolution tests. The mpsc
-    /// senders are dummy (dropped immediately); `help_label` only reads
-    /// playback state from the internal `AppState`.
-    fn test_logic() -> bc::Logic {
-        let (cover_art_loaded_tx, _) = std::sync::mpsc::channel::<bc::CoverArt>();
-        let (lyrics_loaded_tx, _) = std::sync::mpsc::channel::<bc::LyricsData>();
-        let (similar_songs_loaded_tx, _) = std::sync::mpsc::channel::<bc::SimilarSongsData>();
-        let (library_populated_tx, _) = std::sync::mpsc::channel::<()>();
-        let (track_updated_tx, _) = std::sync::mpsc::channel::<()>();
-        bc::Logic::new(bc::LogicArgs {
-            base_url: String::new(),
-            username: String::new(),
-            password: String::new(),
-            transcode: false,
-            volume: 0.0,
-            apply_replaygain: false,
-            replaygain_preamp_db: 0.0,
-            sort_order: bc::SortOrder::default(),
-            playback_mode: bc::PlaybackMode::default(),
-            last_playback: None,
-            library_cache_dir: None,
-            cover_art_loaded_tx,
-            lyrics_loaded_tx,
-            similar_songs_loaded_tx,
-            library_populated_tx,
-            track_updated_tx,
-        })
-    }
+    use crate::test_support::test_app;
 
     /// Every entry in every `SETTINGS_HELP*` list must resolve to a label via
     /// `help_label`; a `None` here would render a dangling help entry (this
@@ -533,7 +505,8 @@ mod tests {
     /// regression and missing `PageUp`/`PageDown` arms).
     #[test]
     fn settings_help_labels_resolve() {
-        let logic = test_logic();
+        let app = test_app();
+        let logic = &app.logic;
         let lists: &[&[HelpEntry]] = &[
             SETTINGS_HELP,
             SETTINGS_HELP_EDITING,
@@ -544,11 +517,9 @@ mod tests {
         for (list_idx, list) in lists.iter().enumerate() {
             for entry in *list {
                 let resolved = match entry {
-                    HelpEntry::Single(a) => a.help_label(&logic),
-                    HelpEntry::Custom(a, _) => a.help_label(&logic),
-                    HelpEntry::Pair(a, b, _) => {
-                        a.help_label(&logic).or_else(|| b.help_label(&logic))
-                    }
+                    HelpEntry::Single(a) => a.help_label(logic),
+                    HelpEntry::Custom(a, _) => a.help_label(logic),
+                    HelpEntry::Pair(a, b, _) => a.help_label(logic).or_else(|| b.help_label(logic)),
                 };
                 assert!(
                     resolved.is_some(),
@@ -557,17 +528,16 @@ mod tests {
             }
         }
         // Spot-check the labels that changed in the fix.
-        let logic = test_logic();
         assert_eq!(
-            Action::Select.help_label(&logic),
+            Action::Select.help_label(logic),
             Some((key_label(KEY_SELECT), "play".into()))
         );
         assert_eq!(
-            Action::PageUp.help_label(&logic),
+            Action::PageUp.help_label(logic),
             Some((key_label(KEY_PAGE_UP), "pgup".into()))
         );
         assert_eq!(
-            Action::PageDown.help_label(&logic),
+            Action::PageDown.help_label(logic),
             Some((key_label(KEY_PAGE_DOWN), "pgdn".into()))
         );
     }

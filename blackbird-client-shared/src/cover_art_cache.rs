@@ -248,25 +248,14 @@ pub struct CoverArtCache<T: ClientData> {
 }
 
 impl<T: ClientData> CoverArtCache<T> {
+    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`
+    /// (normally [`blackbird_shared::paths::album_art_cache_dir`]), creating
+    /// the directory if needed.
     pub fn new(
         cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
-        max_cache_size: usize,
-        cache_entry_timeout: Duration,
-    ) -> Self {
-        let cache_dir = blackbird_shared::paths::album_art_cache_dir();
-        Self::with_cache_dir(
-            cover_art_loaded_rx,
-            max_cache_size,
-            cache_entry_timeout,
-            cache_dir,
-        )
-    }
-
-    fn with_cache_dir(
-        cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
-        max_cache_size: usize,
-        cache_entry_timeout: Duration,
         cache_dir: PathBuf,
+        max_cache_size: usize,
+        cache_entry_timeout: Duration,
     ) -> Self {
         if let Err(e) = std::fs::create_dir_all(&cache_dir) {
             panic!("Failed to create cache directory: {e}");
@@ -806,6 +795,8 @@ fn save_to_disk_cache(cache_path: &Path, image_data: &[u8]) {
 mod tests {
     use std::{cell::RefCell, sync::mpsc};
 
+    use blackbird_test_support::TestDir;
+
     use super::*;
 
     #[derive(Clone)]
@@ -852,23 +843,18 @@ mod tests {
         }
     }
 
-    /// Creates a cache with a fresh per-test disk-cache directory (so tests
-    /// neither touch the user's real cache nor observe each other's writes)
-    /// and a zero load debounce.
+    /// Creates a cache with a zero load debounce and its own disk-cache
+    /// directory, which is removed when the returned [`TestDir`] is dropped.
     fn test_cache(
-        test_name: &str,
         max_cache_size: usize,
         cache_entry_timeout: Duration,
-    ) -> (CoverArtCache<TestData>, mpsc::Sender<CoverArt>) {
+    ) -> (CoverArtCache<TestData>, mpsc::Sender<CoverArt>, TestDir) {
         let (tx, rx) = mpsc::channel();
-        let dir = std::env::temp_dir().join(format!(
-            "blackbird-cover-art-cache-test-{}-{test_name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut cache = CoverArtCache::with_cache_dir(rx, max_cache_size, cache_entry_timeout, dir);
+        let dir = TestDir::new();
+        let mut cache =
+            CoverArtCache::new(rx, dir.to_path_buf(), max_cache_size, cache_entry_timeout);
         cache.load_debounce = Duration::ZERO;
-        (cache, tx)
+        (cache, tx, dir)
     }
 
     const LONG: Duration = Duration::from_secs(3600);
@@ -877,7 +863,7 @@ mod tests {
     /// the response becomes readable at that resolution.
     #[test]
     fn test_demand_fetches_and_loads() {
-        let (mut cache, tx) = test_cache("fetch", 10, LONG);
+        let (mut cache, tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
 
@@ -911,7 +897,7 @@ mod tests {
     /// entries or issues fetches by itself.
     #[test]
     fn test_get_never_fetches() {
-        let (mut cache, _tx) = test_cache("pure-get", 10, LONG);
+        let (mut cache, _tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
 
         cache.begin_frame();
@@ -924,7 +910,7 @@ mod tests {
     /// for longer than the debounce before the request is issued.
     #[test]
     fn test_library_fetch_debounced() {
-        let (mut cache, _tx) = test_cache("debounce", 10, LONG);
+        let (mut cache, _tx, _dir) = test_cache(10, LONG);
         cache.load_debounce = Duration::from_millis(30);
         let source = MockSource::default();
         let a = id("a");
@@ -946,7 +932,7 @@ mod tests {
     /// imply a library-res fetch.
     #[test]
     fn test_full_res_fetch_immediate_and_independent() {
-        let (mut cache, _tx) = test_cache("full-res", 10, LONG);
+        let (mut cache, _tx, _dir) = test_cache(10, LONG);
         cache.load_debounce = Duration::from_secs(3600);
         let source = MockSource::default();
         let a = id("a");
@@ -961,7 +947,7 @@ mod tests {
     /// but stay warm within the grace period (recently offscreen art).
     #[test]
     fn test_undemanded_entry_evicted_after_grace() {
-        let (mut cache, _tx) = test_cache("grace", 10, Duration::from_millis(30));
+        let (mut cache, _tx, _dir) = test_cache(10, Duration::from_millis(30));
         let source = MockSource::default();
         let a = id("a");
 
@@ -986,7 +972,7 @@ mod tests {
     /// A continuously demanded entry survives past the timeout.
     #[test]
     fn test_demanded_entry_stays_alive() {
-        let (mut cache, _tx) = test_cache("keepalive", 10, Duration::from_millis(30));
+        let (mut cache, _tx, _dir) = test_cache(10, Duration::from_millis(30));
         let source = MockSource::default();
         let a = id("a");
 
@@ -1006,7 +992,7 @@ mod tests {
     /// least-recently-demanded first, while `Visible` demand is protected.
     #[test]
     fn test_size_eviction_prefers_undemanded_lru() {
-        let (mut cache, _tx) = test_cache("size-lru", 2, LONG);
+        let (mut cache, _tx, _dir) = test_cache(2, LONG);
         let source = MockSource::default();
         let (a, b, c) = (id("a"), id("b"), id("c"));
 
@@ -1035,7 +1021,7 @@ mod tests {
     /// for size eviction.
     #[test]
     fn test_next_track_demand() {
-        let (mut cache, _tx) = test_cache("next-track", 2, LONG);
+        let (mut cache, _tx, _dir) = test_cache(2, LONG);
         let n = id("next");
         let s = id("surrounding");
         let o = id("old");
@@ -1067,7 +1053,7 @@ mod tests {
     /// demand.
     #[test]
     fn test_nearby_evicts_before_next_track() {
-        let (mut cache, _tx) = test_cache("nearby-order", 1, LONG);
+        let (mut cache, _tx, _dir) = test_cache(1, LONG);
         let n = id("next");
         let s = id("surrounding");
         let source = MockSource {
@@ -1086,7 +1072,7 @@ mod tests {
     /// next update just as if it had been drawn.
     #[test]
     fn test_demand_only_fetches() {
-        let (mut cache, _tx) = test_cache("demand-only", 10, LONG);
+        let (mut cache, _tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
 
@@ -1103,7 +1089,7 @@ mod tests {
     /// the higher priority: it is never size-evicted.
     #[test]
     fn test_priorities_merge_to_max() {
-        let (mut cache, _tx) = test_cache("priority-merge", 0, LONG);
+        let (mut cache, _tx, _dir) = test_cache(0, LONG);
         let a = id("a");
         let source = MockSource {
             next_track_id: Some(a.clone()),
@@ -1123,7 +1109,7 @@ mod tests {
     /// demanded, while the still-demanded entry survives.
     #[test]
     fn test_resolution_degrades_when_undemanded() {
-        let (mut cache, tx) = test_cache("degrade", 10, LONG);
+        let (mut cache, tx, _dir) = test_cache(10, LONG);
         cache.resolution_stale_timeout = Duration::from_millis(30);
         let source = MockSource::default();
         let a = id("a");
@@ -1149,7 +1135,7 @@ mod tests {
     /// its fallback.
     #[test]
     fn test_higher_demand_covers_lower_slots() {
-        let (mut cache, tx) = test_cache("covers-lower", 10, LONG);
+        let (mut cache, tx, _dir) = test_cache(10, LONG);
         cache.resolution_stale_timeout = Duration::from_millis(30);
         let source = MockSource::default();
         let a = id("a");
@@ -1172,7 +1158,7 @@ mod tests {
     /// At most `FULL_RES_MAX_CACHE_SIZE` full-res slots are kept.
     #[test]
     fn test_full_res_slot_cap() {
-        let (mut cache, tx) = test_cache("full-cap", 20, LONG);
+        let (mut cache, tx, _dir) = test_cache(20, LONG);
         let source = MockSource::default();
         let ids: Vec<CoverArtId> = (0..FULL_RES_MAX_CACHE_SIZE + 1)
             .map(|i| id(&format!("full-{i}")))
@@ -1199,7 +1185,7 @@ mod tests {
     /// slot on the next update and reports it as an upgrade.
     #[test]
     fn test_disk_cache_seeds_low_res() {
-        let (mut cache, _tx) = test_cache("disk-seed", 10, LONG);
+        let (mut cache, _tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
         std::fs::write(disk_cache_path(&cache.cache_dir, &a), [9, 9, 9]).unwrap();

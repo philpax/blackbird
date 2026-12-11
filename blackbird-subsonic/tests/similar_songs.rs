@@ -1,10 +1,11 @@
 //! End-to-end tests for `getSimilarSongs2`, exercised against the
-//! [`common::mock_server`] harness.
+//! [`blackbird_test_support::MockServer`].
 
 mod common;
 
 use blackbird_subsonic::ClientError;
-use common::{block_on, mock_server::MockServer};
+use blackbird_test_support::{MockServer, Request, block_on};
+use common::client;
 
 /// Parses `getSimilarSongs2` responses.
 #[test]
@@ -15,7 +16,7 @@ fn test_get_similar_songs2_parses() {
         r#""similarSongs2":{"song":[{"id":"1","isDir":false,"title":"First"},{"id":"2","isDir":false,"title":"Second"}]}"#,
     );
 
-    let songs = block_on(server.client().get_similar_songs2("seed-id", Some(10))).unwrap();
+    let songs = block_on(client(&server).get_similar_songs2("seed-id", Some(10))).unwrap();
 
     assert_eq!(songs.len(), 2);
     assert_eq!(songs[0].id, "1");
@@ -30,9 +31,9 @@ fn test_similar_songs_count_parameter() {
     let server = MockServer::spawn();
     server.respond("getSimilarSongs2", r#""similarSongs2":{"song":[]}"#);
 
-    let _ = block_on(server.client().get_similar_songs2("seed-id", Some(17))).unwrap();
+    let _ = block_on(client(&server).get_similar_songs2("seed-id", Some(17))).unwrap();
 
-    let (endpoint, query) = server.requests.lock().unwrap().first().unwrap().clone();
+    let Request { endpoint, query } = server.requests().remove(0);
     assert_eq!(endpoint, "getSimilarSongs2");
     assert!(query.contains("id=seed-id"), "query: {query}");
     assert!(query.contains("count=17"), "query: {query}");
@@ -43,7 +44,7 @@ fn test_similar_songs_count_parameter() {
 fn test_similar_songs_error_is_subsonic_error() {
     let server = MockServer::spawn();
     // No canned response: the harness returns a "failed" Subsonic response.
-    let result = block_on(server.client().get_similar_songs2("seed-id", None));
+    let result = block_on(client(&server).get_similar_songs2("seed-id", None));
     assert_eq!(server.hit_endpoints(), vec!["getSimilarSongs2"]);
 
     assert!(

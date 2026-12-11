@@ -1117,48 +1117,7 @@ fn results_area(area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Builds a minimal `App` for layout/geometry tests. The logic's mpsc
-    /// senders and the app's receivers are dummy (dropped immediately);
-    /// `sidebar_layout` only reads the sidebar order and configured heights.
-    fn test_app() -> App {
-        let (cover_art_loaded_tx, cover_art_loaded_rx) = std::sync::mpsc::channel::<bc::CoverArt>();
-        let (lyrics_loaded_tx, lyrics_loaded_rx) = std::sync::mpsc::channel::<bc::LyricsData>();
-        let (similar_songs_loaded_tx, similar_songs_loaded_rx) =
-            std::sync::mpsc::channel::<bc::SimilarSongsData>();
-        let (library_populated_tx, library_populated_rx) = std::sync::mpsc::channel::<()>();
-        let (track_updated_tx, track_updated_rx) = std::sync::mpsc::channel::<()>();
-        let logic = bc::Logic::new(bc::LogicArgs {
-            base_url: String::new(),
-            username: String::new(),
-            password: String::new(),
-            transcode: false,
-            volume: 0.0,
-            apply_replaygain: false,
-            replaygain_preamp_db: 0.0,
-            sort_order: bc::SortOrder::default(),
-            playback_mode: bc::PlaybackMode::default(),
-            last_playback: None,
-            library_cache_dir: None,
-            cover_art_loaded_tx,
-            lyrics_loaded_tx,
-            similar_songs_loaded_tx,
-            library_populated_tx,
-            track_updated_tx,
-        });
-        let playback_to_logic_rx = logic.subscribe_to_playback_events();
-        App::new(
-            crate::config::Config::default(),
-            logic,
-            playback_to_logic_rx,
-            crate::cover_art::CoverArtCache::new(cover_art_loaded_rx),
-            lyrics_loaded_rx,
-            similar_songs_loaded_rx,
-            library_populated_rx,
-            track_updated_rx,
-            crate::log_buffer::LogBuffer::new(),
-        )
-    }
+    use crate::test_support::test_app;
 
     /// The component rects from `sidebar_layout` tile `[area.y, area.y +
     /// area.height)` exactly: each rect starts where the previous ended, and

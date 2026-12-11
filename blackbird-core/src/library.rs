@@ -607,37 +607,13 @@ fn normalize_variants(s: &str) -> SmallVec<[SmolStr; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
 
     fn track(id: &str, album_id: &str) -> Track {
         Track {
-            id: TrackId(id.into()),
-            title: SmolStr::new(format!("Track {id}")),
-            artist: None,
-            track: None,
-            year: None,
-            _genre: None,
-            duration: Some(180),
-            disc_number: None,
             album_id: Some(AlbumId(album_id.into())),
-            starred: false,
             play_count: Some(1),
-            replay_gain: None,
-        }
-    }
-
-    fn album(id: &str) -> Album {
-        Album {
-            id: AlbumId(id.into()),
-            name: SmolStr::new(format!("Album {id}")),
-            artist: "Artist".into(),
-            artist_id: None,
-            cover_art_id: None,
-            track_count: 1,
-            duration: 180,
-            year: None,
-            _genre: None,
-            starred: false,
-            created: SmolStr::default(),
+            ..test_support::track(id)
         }
     }
 
@@ -646,7 +622,7 @@ mod tests {
         let mut raw = blackbird_state::RawLibrary::default();
         for (track_id, album_id) in tracks {
             raw.albums
-                .insert(AlbumId((*album_id).into()), album(album_id));
+                .insert(AlbumId((*album_id).into()), test_support::album(album_id));
             raw.tracks
                 .insert(TrackId((*track_id).into()), track(track_id, album_id));
         }
@@ -738,11 +714,10 @@ mod tests {
                 album_id.clone(),
                 Album {
                     created: created.into(),
-                    ..album(id)
+                    ..test_support::album(id)
                 },
             );
             groups.push(Arc::new(Group {
-                album_id,
                 // Album names order g4 before g2 within the same artist and year.
                 album: match id {
                     "g2" => "y",
@@ -753,10 +728,8 @@ mod tests {
                 artist: artist.into(),
                 sort_artist: artist.to_lowercase().into(),
                 year,
-                duration: 0,
                 tracks: vec![track_id],
-                cover_art_id: None,
-                starred: false,
+                ..test_support::group(id)
             }));
         }
 
@@ -1009,32 +982,20 @@ mod tests {
             track_map.insert(
                 track_id.clone(),
                 Track {
-                    id: track_id.clone(),
                     title: (*title).into(),
                     artist: Some((*artist).into()),
-                    track: None,
-                    year: None,
-                    _genre: None,
                     duration: None,
-                    disc_number: None,
                     album_id: Some(album_id.clone()),
-                    starred: false,
-                    play_count: None,
-                    replay_gain: None,
+                    ..test_support::track(tid)
                 },
             );
             albums.entry(album_id.clone()).or_insert_with(|| Album {
-                id: album_id.clone(),
                 name: (*aname).into(),
                 artist: (*artist).into(),
-                artist_id: None,
-                cover_art_id: None,
                 track_count: 0,
                 duration: 0,
-                year: None,
-                _genre: None,
-                starred: false,
                 created: "".into(),
+                ..test_support::album(aid)
             });
             group_tracks.entry(album_id).or_default().push(track_id);
         }
@@ -1047,12 +1008,8 @@ mod tests {
                     artist: album.artist.clone(),
                     sort_artist: album.artist.clone(),
                     album: album.name.clone(),
-                    year: None,
-                    duration: 0,
                     tracks,
-                    cover_art_id: None,
-                    album_id,
-                    starred: false,
+                    ..test_support::group(&album_id.0)
                 })
             })
             .collect();

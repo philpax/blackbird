@@ -701,7 +701,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::{MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL};
-    use crate::ui::layout::tests::test_app;
+    use crate::test_support::test_app;
 
     /// Sets whether the library reports itself as fully loaded, which is what
     /// selects the animated loading screen over the track list.
@@ -776,16 +776,10 @@ mod tests {
     #[test]
     fn the_loading_screen_sustains_its_own_animation() {
         let mut app = test_app();
-
-        // The test `Logic` has an empty base URL, so its initial fetch fails
-        // and the library area would render the connection error instead of
-        // the loading screen. That failure is one-shot, so waiting for it and
-        // clearing it leaves the error slot empty for the rest of the test.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while app.logic.get_error().is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        app.logic.clear_error();
+        // The test server never responds, so the initial fetch can't report
+        // an error that the library area would draw instead of the loading
+        // screen.
+        assert!(app.logic.get_error().is_none());
 
         set_loaded(&mut app, false);
 

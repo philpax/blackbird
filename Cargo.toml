@@ -7,6 +7,7 @@ members = [
     "blackbird-spotcheck",
     "blackbird-state",
     "blackbird-subsonic",
+    "blackbird-test-support",
 ]
 resolver = "2"
 default-members = ["blackbird"]
@@ -38,6 +39,7 @@ serde_json = "1.0"
 smallvec = "1.15"
 smol_str = { version = "0.3.5", features = ["serde"] }
 souvlaki = "0.8.3"
+tempfile = "3"
 tokio = { version = "1.43.1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
 toml = "0.8.20"
 tracing = "0.1.41"

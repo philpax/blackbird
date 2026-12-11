@@ -694,7 +694,7 @@ pub const LOG_TARGET_WIDTH: usize = 24;
 pub const LOG_TARGET_SUFFIX_LEN: usize = 21;
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -759,68 +759,11 @@ pub(crate) mod tests {
 
     // ── Unified screen layout tests ──────────────────────────────────────────
 
-    use crate::app::{App, FocusedPanel};
+    use crate::{
+        app::{App, FocusedPanel},
+        test_support::test_app,
+    };
     use blackbird_core::{self as bc};
-
-    /// Builds a minimal `App` for layout, visibility, and animation tests. The
-    /// logic's mpsc senders and the app's receivers are dummy (dropped
-    /// immediately), and the library is marked loaded so the loading branch is
-    /// not exercised; layout tests care only about that flag and lyrics data.
-    ///
-    /// The base URL is empty, so the logic's initial fetch fails once shortly
-    /// after construction and leaves an `InitialFetchFailed` in the error slot.
-    /// A caller that clears the loaded flag to reach the loading screen must
-    /// wait for that failure and clear it, or it will render the connection
-    /// error instead.
-    pub(crate) fn test_app() -> App {
-        let (cover_art_loaded_tx, cover_art_loaded_rx) = std::sync::mpsc::channel::<bc::CoverArt>();
-        let (lyrics_loaded_tx, lyrics_loaded_rx) = std::sync::mpsc::channel::<bc::LyricsData>();
-        let (similar_songs_loaded_tx, similar_songs_loaded_rx) =
-            std::sync::mpsc::channel::<bc::SimilarSongsData>();
-        let (library_populated_tx, library_populated_rx) = std::sync::mpsc::channel::<()>();
-        let (track_updated_tx, track_updated_rx) = std::sync::mpsc::channel::<()>();
-        let logic = bc::Logic::new(bc::LogicArgs {
-            base_url: String::new(),
-            username: String::new(),
-            password: String::new(),
-            transcode: false,
-            volume: 0.0,
-            apply_replaygain: false,
-            replaygain_preamp_db: 0.0,
-            sort_order: bc::SortOrder::default(),
-            playback_mode: bc::PlaybackMode::default(),
-            last_playback: None,
-            library_cache_dir: None,
-            cover_art_loaded_tx,
-            lyrics_loaded_tx,
-            similar_songs_loaded_tx,
-            library_populated_tx,
-            track_updated_tx,
-        });
-        let playback_to_logic_rx = logic.subscribe_to_playback_events();
-        let mut app = App::new(
-            crate::config::Config::default(),
-            logic,
-            playback_to_logic_rx,
-            crate::cover_art::CoverArtCache::new(cover_art_loaded_rx),
-            lyrics_loaded_rx,
-            similar_songs_loaded_rx,
-            library_populated_rx,
-            track_updated_rx,
-            crate::log_buffer::LogBuffer::new(),
-        );
-        // Mark the library loaded so the loading branch is not exercised.
-        app.logic
-            .get_state()
-            .write()
-            .unwrap()
-            .library
-            .has_loaded_all_tracks = true;
-        // Disable the lyrics sidebar by default so layout tests exercise a
-        // clean settings-only geometry; the compose test re-enables it.
-        app.config.layout.base.sidebar.enabled = false;
-        app
-    }
 
     /// Injects synced lyrics into the app's shared lyrics state for the given
     /// track ID so `has_synced_lyrics()` returns true.

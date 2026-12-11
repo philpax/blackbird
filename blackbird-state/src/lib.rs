@@ -25,6 +25,9 @@ pub use group::Group;
 mod track;
 pub use track::{Track, TrackId};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 /// Creates a collator configured for sorting artist and album names.
 ///
 /// The collator is configured with:
@@ -435,34 +438,17 @@ mod tests {
 
     fn album(id: &str, name: &str) -> Album {
         Album {
-            id: AlbumId(id.into()),
             name: name.into(),
-            artist: "Artist".into(),
-            artist_id: None,
-            cover_art_id: None,
-            track_count: 1,
-            duration: 180,
             year: Some(2001),
-            _genre: None,
-            starred: false,
-            created: "2024-01-01T00:00:00Z".into(),
+            ..test_support::album(id)
         }
     }
 
     fn track(id: &str, album_id: Option<&str>, number: u32) -> Track {
         Track {
-            id: TrackId(id.into()),
-            title: format!("Track {id}").into(),
-            artist: None,
             track: Some(number),
-            year: None,
-            _genre: None,
-            duration: Some(180),
-            disc_number: None,
             album_id: album_id.map(|id| AlbumId(id.into())),
-            starred: false,
-            play_count: None,
-            replay_gain: None,
+            ..test_support::track(id)
         }
     }
 
@@ -472,11 +458,7 @@ mod tests {
             sort_artist: sort_artist.into(),
             album: album.into(),
             year,
-            duration: 0,
-            tracks: vec![],
-            cover_art_id: None,
-            album_id: AlbumId(album_id.into()),
-            starred: false,
+            ..test_support::group(album_id)
         }
     }
 

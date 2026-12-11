@@ -797,41 +797,29 @@ fn next_seed(seed: u64) -> u64 {
 mod tests {
     use std::sync::Arc;
 
-    use blackbird_state::{AlbumId, Group, Track, TrackId};
+    use blackbird_state::{Group, Track, TrackId};
     use rustc_hash::FxHashMap;
-    use smol_str::{SmolStr, format_smolstr};
+    use smol_str::SmolStr;
 
     use super::*;
-    use crate::{Library, SortOrder};
+    use crate::{Library, SortOrder, test_support};
 
     fn make_track(idx: usize) -> Track {
         Track {
-            id: TrackId(format_smolstr!("t{idx}")),
             title: SmolStr::new(format!("Track {idx}")),
-            artist: None,
-            track: None,
-            year: None,
-            _genre: None,
-            duration: Some(180),
-            disc_number: None,
             starred: idx.is_multiple_of(3), // every 3rd track is starred
-            play_count: None,
-            album_id: None,
-            replay_gain: None,
+            ..test_support::track(&format!("t{idx}"))
         }
     }
 
     fn make_group(g: usize, track_ids: Vec<TrackId>) -> Arc<Group> {
         Arc::new(Group {
-            album_id: AlbumId(SmolStr::new(format!("album{g}"))),
             album: SmolStr::new(format!("Album {g}")),
             artist: SmolStr::new(format!("Artist {g}")),
             sort_artist: SmolStr::new(format!("Artist {g}")),
-            year: None,
-            duration: 0,
             tracks: track_ids,
-            cover_art_id: None,
             starred: g.is_multiple_of(2), // every other group is starred
+            ..test_support::group(&format!("album{g}"))
         })
     }
 

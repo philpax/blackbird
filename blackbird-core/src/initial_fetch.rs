@@ -437,105 +437,44 @@ async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static)
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        sync::mpsc,
-    };
+    use std::sync::mpsc;
+
+    use blackbird_test_support::{MockServer, TestDir, block_on, envelope, unreachable_base_url};
 
     use super::*;
-    use crate::library_cache::tests::TestDir;
+    use crate::test_support::raw_library;
 
-    /// A canned Subsonic server serving a library of the given tracks, all on
-    /// one album. Every other endpoint returns a Subsonic error.
-    struct MockServer {
-        base_url: String,
-    }
-
-    impl MockServer {
-        fn spawn(track_ids: &[&str]) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let base_url = format!("http://{}", listener.local_addr().unwrap());
-            let songs: Vec<String> = track_ids
-                .iter()
-                .enumerate()
-                .map(|(i, id)| {
-                    format!(
-                        r#"{{"id":"{id}","isDir":false,"title":"Track {id}","track":{},"albumId":"a1","duration":180}}"#,
-                        i + 1
-                    )
-                })
-                .collect();
-            let songs = songs.join(",");
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else {
-                        break;
-                    };
-                    let songs = songs.clone();
-                    std::thread::spawn(move || serve(stream, &songs));
-                }
-            });
-            Self { base_url }
-        }
-    }
-
-    fn serve(mut stream: std::net::TcpStream, songs: &str) {
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut request_line = String::new();
-        if reader.read_line(&mut request_line).is_err() {
-            return;
-        }
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                break;
-            }
-        }
-
-        let path = request_line.split_whitespace().nth(1).unwrap_or_default();
-        let path = path.trim_start_matches('/');
-        let path = path.strip_prefix("rest/").unwrap_or(path);
-        let (endpoint, query) = path.split_once('?').unwrap_or((path, ""));
-        let has_param = |param: &str| query.split('&').any(|p| p == param);
-
-        let inner = match endpoint {
-            "ping" => Some(String::new()),
-            "getOpenSubsonicExtensions" => Some(r#","openSubsonicExtensions":[]"#.to_string()),
-            "getAlbumList2" => Some(
-                r#","albumList2":{"album":[{"id":"a1","name":"Album","artist":"Artist","songCount":1,"duration":180,"created":"2024-01-01T00:00:00Z"}]}"#
-                    .to_string(),
-            ),
-            "search3" if has_param("songOffset=0") => {
-                Some(format!(r#","searchResult3":{{"song":[{songs}]}}"#))
-            }
-            "search3" => Some(r#","searchResult3":{}"#.to_string()),
-            _ => None,
-        };
-        let body = match inner {
-            Some(inner) => format!(
-                r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1"{inner}}}}}"#
-            ),
-            None => r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":0,"message":"not stubbed"}}}"#.to_string(),
-        };
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+    /// Spawns a server holding a library of the given tracks, all on one
+    /// album. Every other endpoint returns a Subsonic error.
+    fn library_server(track_ids: &[&str]) -> MockServer {
+        let songs: Vec<String> = track_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                format!(
+                    r#"{{"id":"{id}","isDir":false,"title":"Track {id}","track":{},"albumId":"a1","duration":180}}"#,
+                    i + 1
+                )
+            })
+            .collect();
+        let server = MockServer::spawn();
+        server.respond("ping", "");
+        server.respond(
+            "getOpenSubsonicExtensions",
+            &envelope::open_subsonic_extensions(&[]),
         );
-        let _ = stream.write_all(response.as_bytes());
-    }
-
-    /// Returns a base URL that refuses connections.
-    fn unreachable_base_url() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        base_url
-    }
-
-    fn test_dir(test_name: &str) -> TestDir {
-        TestDir::new("initial-fetch", test_name)
+        server.respond(
+            "getAlbumList2",
+            r#""albumList2":{"album":[{"id":"a1","name":"Album","artist":"Artist","songCount":1,"duration":180,"created":"2024-01-01T00:00:00Z"}]}"#,
+        );
+        // The songs are walked a page at a time until a page comes back empty.
+        server.respond("search3", r#""searchResult3":{}"#);
+        server.respond_when(
+            "search3",
+            "songOffset=0",
+            &format!(r#""searchResult3":{{"song":[{}]}}"#, songs.join(",")),
+        );
+        server
     }
 
     struct Harness {
@@ -575,14 +514,6 @@ mod tests {
         }
     }
 
-    fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(future)
-    }
-
     fn library_track_ids(state: &RwLock<AppState>) -> Vec<String> {
         let st = state.read().unwrap();
         let mut ids: Vec<String> = st
@@ -597,16 +528,16 @@ mod tests {
 
     /// Fetches the library from `server` into the cache in `cache_dir`.
     fn warm_cache(server: &MockServer, cache_dir: &std::path::Path) {
-        let h = harness(&server.base_url, cache_dir);
+        let h = harness(server.base_url(), cache_dir);
         block_on(h.run.run(None));
         assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
     }
 
     #[test]
     fn first_run_fetches_the_library_and_caches_it() {
-        let dir = test_dir("first-run");
-        let server = MockServer::spawn(&["t1", "t2"]);
-        let h = harness(&server.base_url, &dir);
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
+        let h = harness(server.base_url(), &dir);
         let cache = h.run.cache.clone().unwrap();
 
         block_on(h.run.run(None));
@@ -621,13 +552,13 @@ mod tests {
 
     #[test]
     fn cached_library_is_shown_when_the_server_is_unreachable() {
-        let dir = test_dir("offline");
-        let server = MockServer::spawn(&["t1", "t2"]);
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
         warm_cache(&server, &dir);
 
         // The cache is keyed by server, so point the unreachable client at it.
         let mut h = harness(&unreachable_base_url(), &dir);
-        h.run.cache = Some(LibraryCache::new(&dir, &server.base_url, "user"));
+        h.run.cache = Some(LibraryCache::new(&dir, server.base_url(), "user"));
         block_on(h.run.run(None));
 
         assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
@@ -640,7 +571,7 @@ mod tests {
 
     #[test]
     fn unreachable_server_without_a_cache_fails_the_initial_fetch() {
-        let dir = test_dir("offline-uncached");
+        let dir = TestDir::new();
         let h = harness(&unreachable_base_url(), &dir);
         block_on(h.run.run(None));
 
@@ -655,14 +586,14 @@ mod tests {
 
     #[test]
     fn changed_library_replaces_the_cached_one() {
-        let dir = test_dir("changed");
-        let old_server = MockServer::spawn(&["t1", "t2"]);
+        let dir = TestDir::new();
+        let old_server = library_server(&["t1", "t2"]);
         warm_cache(&old_server, &dir);
 
         // The same cache, but the server now has a track added and one removed.
-        let new_server = MockServer::spawn(&["t1", "t3", "t4"]);
-        let mut h = harness(&new_server.base_url, &dir);
-        let cache = LibraryCache::new(&dir, &old_server.base_url, "user");
+        let new_server = library_server(&["t1", "t3", "t4"]);
+        let mut h = harness(new_server.base_url(), &dir);
+        let cache = LibraryCache::new(&dir, old_server.base_url(), "user");
         h.run.cache = Some(cache.clone());
         block_on(h.run.run(None));
 
@@ -681,11 +612,11 @@ mod tests {
 
     #[test]
     fn unchanged_library_is_not_replaced() {
-        let dir = test_dir("unchanged");
-        let server = MockServer::spawn(&["t1", "t2"]);
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
         warm_cache(&server, &dir);
 
-        let h = harness(&server.base_url, &dir);
+        let h = harness(server.base_url(), &dir);
         block_on(h.run.run(None));
 
         assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
@@ -696,9 +627,9 @@ mod tests {
 
     #[test]
     fn stale_run_leaves_the_state_alone() {
-        let dir = test_dir("stale");
-        let server = MockServer::spawn(&["t1", "t2"]);
-        let h = harness(&server.base_url, &dir);
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
+        let h = harness(server.base_url(), &dir);
         // The server settings changed before the run got going.
         h.run.generation.current.fetch_add(1, Ordering::SeqCst);
         let slot = h.run.playback_thread_slot.clone();
@@ -713,11 +644,11 @@ mod tests {
 
     #[test]
     fn restore_of_a_track_missing_from_the_cache_releases_the_queue() {
-        let dir = test_dir("restore-missing");
-        let server = MockServer::spawn(&["t1", "t2"]);
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
         warm_cache(&server, &dir);
 
-        let h = harness(&server.base_url, &dir);
+        let h = harness(server.base_url(), &dir);
         let state = h.state.clone();
         let run = h.run;
         // `getSong` isn't stubbed, so the restore finds the track missing.
@@ -749,51 +680,19 @@ mod tests {
 
     /// Builds the output of a fetch of the given tracks, all on one album.
     fn fetched(track_ids: &[&str]) -> FetchAllOutput {
-        let mut raw = RawLibrary::default();
-        let album = blackbird_state::Album {
-            id: blackbird_state::AlbumId("a1".into()),
-            name: "Album".into(),
-            artist: "Artist".into(),
-            artist_id: None,
-            cover_art_id: None,
-            track_count: track_ids.len() as u32,
-            duration: 0,
-            year: None,
-            _genre: None,
-            starred: false,
-            created: "2024-01-01T00:00:00Z".into(),
-        };
-        raw.albums.insert(album.id.clone(), album);
-        for (i, id) in track_ids.iter().enumerate() {
-            let track = blackbird_state::Track {
-                id: TrackId((*id).into()),
-                title: format!("Track {id}").into(),
-                artist: None,
-                track: Some(i as u32 + 1),
-                year: None,
-                _genre: None,
-                duration: Some(180),
-                disc_number: None,
-                album_id: Some(blackbird_state::AlbumId("a1".into())),
-                starred: false,
-                play_count: Some(1),
-                replay_gain: None,
-            };
-            raw.tracks.insert(track.id.clone(), track);
-        }
-        raw.build()
+        raw_library(&[("a1", track_ids)]).build()
     }
 
     #[test]
     fn swap_keeps_the_playing_track_after_its_removal() {
-        let dir = test_dir("swap-while-playing");
-        let old_server = MockServer::spawn(&["t1", "t2"]);
+        let dir = TestDir::new();
+        let old_server = library_server(&["t1", "t2"]);
         warm_cache(&old_server, &dir);
 
         // The track playing from the cached library is gone from the server.
-        let new_server = MockServer::spawn(&["t1"]);
-        let mut h = harness(&new_server.base_url, &dir);
-        h.run.cache = Some(LibraryCache::new(&dir, &old_server.base_url, "user"));
+        let new_server = library_server(&["t1"]);
+        let mut h = harness(new_server.base_url(), &dir);
+        h.run.cache = Some(LibraryCache::new(&dir, old_server.base_url(), "user"));
         h.state.write().unwrap().current_track_and_position = Some(crate::TrackAndPosition {
             track_id: TrackId("t2".into()),
             position: Duration::from_secs(10),
@@ -813,7 +712,7 @@ mod tests {
 
     #[test]
     fn stale_apply_leaves_the_library_alone() {
-        let dir = test_dir("stale-apply");
+        let dir = TestDir::new();
         let h = harness(&unreachable_base_url(), &dir);
         h.run.generation.current.fetch_add(1, Ordering::SeqCst);
 
@@ -826,7 +725,7 @@ mod tests {
 
     #[test]
     fn apply_keeps_edits_made_during_the_refresh() {
-        let dir = test_dir("edits-during-refresh");
+        let dir = TestDir::new();
         let h = harness(&unreachable_base_url(), &dir);
         assert!(block_on(h.run.apply(fetched(&["t1", "t2"]))));
 
@@ -845,12 +744,12 @@ mod tests {
 
     #[test]
     fn unreachable_server_cancels_a_pending_play() {
-        let dir = test_dir("offline-pending-play");
-        let server = MockServer::spawn(&["t1", "t2"]);
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
         warm_cache(&server, &dir);
 
         let mut h = harness(&unreachable_base_url(), &dir);
-        h.run.cache = Some(LibraryCache::new(&dir, &server.base_url, "user"));
+        h.run.cache = Some(LibraryCache::new(&dir, server.base_url(), "user"));
         {
             // As if the user pressed play on the cached library before the
             // connection failed.

@@ -16,4 +16,5 @@ tracing = { workspace = true }
 souvlaki = { workspace = true, optional = true }
 
 [dev-dependencies]
+blackbird-test-support = { path = "../blackbird-test-support" }
 toml = { workspace = true }
