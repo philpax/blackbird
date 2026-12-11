@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path};
 
-use crate::common::{Albums, Tracks};
+use crate::common::Albums;
 
 mod library {
     use std::{collections::HashMap, path::Path};
@@ -13,8 +13,6 @@ mod library {
     struct Track {
         artist: String,
         album: String,
-        track: String,
-        uri: String,
     }
     impl From<&Track> for common::AlbumId {
         fn from(track: &Track) -> Self {
@@ -29,7 +27,6 @@ mod library {
     struct Album {
         artist: String,
         album: String,
-        uri: String,
     }
     impl From<&Album> for common::AlbumId {
         fn from(album: &Album) -> Self {
@@ -56,7 +53,6 @@ mod library {
     pub fn parse_and_collate(
         data_path: &Path,
         albums: &mut HashMap<common::AlbumId, common::Album>,
-        tracks: &mut HashMap<common::Uri, common::Track>,
     ) -> anyhow::Result<()> {
         let library: Library = serde_json::from_str(&std::fs::read_to_string(
             data_path.join("YourLibrary.json"),
@@ -67,7 +63,6 @@ mod library {
                 (&album).into(),
                 common::Album {
                     album_id: (&album).into(),
-                    uri: Some(common::Uri(album.uri)),
                     play_count: 0,
                 },
             );
@@ -75,26 +70,10 @@ mod library {
 
         for track in library.tracks {
             let album_id = common::AlbumId::from(&track);
-            if !albums.contains_key(&album_id) {
-                albums.insert(
-                    album_id.clone(),
-                    common::Album {
-                        album_id: album_id.clone(),
-                        uri: None,
-                        play_count: 0,
-                    },
-                );
-            }
-
-            tracks.insert(
-                common::Uri(track.uri.clone()),
-                common::Track {
-                    album_id,
-                    track: track.track,
-                    uri: common::Uri(track.uri),
-                    play_count: 0,
-                },
-            );
+            albums.entry(album_id.clone()).or_insert(common::Album {
+                album_id,
+                play_count: 0,
+            });
         }
 
         Ok(())
@@ -175,7 +154,6 @@ mod history {
     pub fn parse_and_collate(
         data_path: &Path,
         albums: &mut HashMap<common::AlbumId, common::Album>,
-        tracks: &mut HashMap<common::Uri, common::Track>,
     ) -> anyhow::Result<()> {
         for file in data_path
             .join("Spotify Extended Streaming History")
@@ -183,17 +161,15 @@ mod history {
         {
             let file = file?;
             let file = file.path();
-            if !file
+            let is_audio_history = file
                 .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("Streaming_History_Audio")
-            {
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("Streaming_History_Audio"));
+            if !is_audio_history {
                 continue;
             }
 
-            println!("Processing {}", file.display());
+            tracing::info!("Processing {}", file.display());
             let history: History = serde_json::from_str(&std::fs::read_to_string(file)?)?;
 
             for record in history {
@@ -202,22 +178,10 @@ mod history {
                 };
 
                 let album_id = common::AlbumId::from(&track);
-
-                tracks
-                    .entry(common::Uri(track.spotify_track_uri.clone()))
-                    .or_insert(common::Track {
-                        album_id: album_id.clone(),
-                        track: track.master_metadata_track_name,
-                        uri: common::Uri(track.spotify_track_uri),
-                        play_count: 0,
-                    })
-                    .play_count += 1;
-
                 albums
                     .entry(album_id.clone())
                     .or_insert(common::Album {
                         album_id,
-                        uri: None,
                         play_count: 0,
                     })
                     .play_count += 1;
@@ -228,12 +192,13 @@ mod history {
     }
 }
 
-pub fn parse_and_collate_data(data_path: &Path) -> anyhow::Result<(Albums, Tracks)> {
+/// Collects the albums in the library and listening history of the Spotify
+/// data export at `data_path`, with how often each was played.
+pub fn parse_and_collate_data(data_path: &Path) -> anyhow::Result<Albums> {
     let mut albums = HashMap::new();
-    let mut tracks = HashMap::new();
 
-    library::parse_and_collate(data_path, &mut albums, &mut tracks)?;
-    history::parse_and_collate(data_path, &mut albums, &mut tracks)?;
+    library::parse_and_collate(data_path, &mut albums)?;
+    history::parse_and_collate(data_path, &mut albums)?;
 
-    Ok((Albums(albums), Tracks(tracks)))
+    Ok(Albums(albums))
 }

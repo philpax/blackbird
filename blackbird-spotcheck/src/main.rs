@@ -1,11 +1,14 @@
 use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::Deserialize;
 
-use crate::common::{Albums, Ndjson as _, Tracks};
+use crate::common::Albums;
 
 mod common;
 mod spotify;
@@ -16,6 +19,55 @@ mod spotify;
 #[serde(default)]
 pub struct Config {
     server: blackbird_shared::config::Server,
+}
+
+/// The server's albums, arranged for matching Spotify albums against them.
+#[derive(Default)]
+struct ServerAlbums {
+    /// `"{artist} - {album}"`, lowercased and normalized, for exact matches.
+    exact: HashSet<String>,
+    /// The normalized album names of each normalized artist name, for fuzzy
+    /// matches.
+    by_artist: HashMap<String, Vec<String>>,
+}
+
+impl ServerAlbums {
+    fn new<'a>(albums: impl IntoIterator<Item = &'a blackbird_state::Album>) -> Self {
+        let mut server_albums = Self::default();
+        for album in albums {
+            let normalized_album = normalize_album_name(&album.name);
+            server_albums.exact.insert(format!(
+                "{} - {normalized_album}",
+                album.artist.to_lowercase()
+            ));
+            server_albums
+                .by_artist
+                .entry(normalize_artist_name(&album.artist))
+                .or_default()
+                .push(normalized_album);
+        }
+        server_albums
+    }
+
+    /// How the Spotify album `album` by `artist` matches one of the server's
+    /// albums, if it does.
+    fn find(&self, artist: &str, album: &str) -> Option<&'static str> {
+        let normalized_album = normalize_album_name(album);
+        if self
+            .exact
+            .contains(&format!("{} - {normalized_album}", artist.to_lowercase()))
+        {
+            return Some("exact");
+        }
+
+        let normalized_artist = normalize_artist_name(artist);
+        self.by_artist
+            .iter()
+            .filter(|(server_artist, _)| fuzzy_match(&normalized_artist, server_artist) > 0.8)
+            .flat_map(|(_, albums)| albums)
+            .any(|server_album| fuzzy_match(&normalized_album, server_album) > 0.8)
+            .then_some("fuzzy")
+    }
 }
 
 #[tokio::main]
@@ -33,28 +85,26 @@ async fn main() -> anyhow::Result<()> {
     let spotify_data_path = std::env::args().nth(1).map(PathBuf::from);
     let output_dir = Path::new("spotcheck-output");
     let albums_path = output_dir.join("albums.ndjson");
-    let tracks_path = output_dir.join("tracks.ndjson");
 
-    let (albums, _tracks) = if let Some(spotify_data_path) = spotify_data_path {
+    let albums = if let Some(spotify_data_path) = spotify_data_path {
         tracing::info!("Parsing Spotify data from: {:?}", spotify_data_path);
-        let (albums, tracks) =
+        let albums =
             tokio::task::block_in_place(|| spotify::parse_and_collate_data(&spotify_data_path))?;
         tracing::info!("Saving parsed data to output directory...");
         albums.save(&albums_path)?;
-        tracks.save(&tracks_path)?;
-        (albums, tracks)
+        albums
     } else {
         tracing::info!("Loading existing parsed data from output directory...");
-        (Albums::load(&albums_path)?, Tracks::load(&tracks_path)?)
+        Albums::load(&albums_path)?
     };
 
     tracing::info!("Sorting albums by play count...");
     let mut albums_vec = albums.0.into_values().collect::<Vec<_>>();
-    albums_vec.sort_by_key(|album| -(album.play_count as i32));
+    albums_vec.sort_by_key(|album| Reverse(album.play_count));
 
     tracing::info!("Generating top albums report...");
     let mut output = std::fs::File::create(output_dir.join("top-albums.md"))?;
-    writeln!(output, "# Top Albums")?;
+    writeln!(output, "# Top albums")?;
     for (i, album) in albums_vec.iter().enumerate() {
         writeln!(
             output,
@@ -75,57 +125,19 @@ async fn main() -> anyhow::Result<()> {
     );
 
     tracing::info!("Fetching all albums from Subsonic...");
-    let fetched = blackbird_state::fetch_all(&client, |batch_count, total_count| {
-        tracing::info!("Fetched {batch_count} tracks, total {total_count} tracks");
-    })
-    .await?;
-    tracing::info!("Found {} albums in Subsonic", fetched.albums.len());
-    if !fetched.orphaned_track_ids.is_empty() {
-        tracing::warn!(
-            "Skipping {} tracks without a known album",
-            fetched.orphaned_track_ids.len()
-        );
-    }
-
-    // Create a more efficient lookup structure.
-    // 1. Exact matches for fast lookup.
-    let mut exact_album_matches: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-
-    // 2. Normalized artist -> albums mapping for fuzzy matching.
-    let mut normalized_artist_albums: std::collections::HashMap<String, Vec<(String, String)>> =
-        std::collections::HashMap::new();
-
-    for album in fetched.albums.values() {
-        // Store exact match for fast lookup (using stripped version).
-        let exact_key = format!(
-            "{} - {}",
-            album.artist.to_lowercase(),
-            normalize_album_name(&album.name)
-        );
-        exact_album_matches.insert(exact_key);
-
-        // Store normalized version for fuzzy matching (using stripped version).
-        let normalized_artist = normalize_artist_name(&album.artist);
-        normalized_artist_albums
-            .entry(normalized_artist)
-            .or_default()
-            .push((album.artist.to_string(), normalize_album_name(&album.name)));
-    }
-
-    // Pre-compute normalized Subsonic artist names for faster lookup.
-    let normalized_subsonic_artists: Vec<String> =
-        normalized_artist_albums.keys().cloned().collect();
+    let server_albums = blackbird_state::Album::fetch_all(&client).await?;
+    tracing::info!("Found {} albums in Subsonic", server_albums.len());
+    let server_albums = Arc::new(ServerAlbums::new(&server_albums));
 
     tracing::info!("Generating missing albums report...");
     let mut output = std::fs::File::create(output_dir.join("top-missing-albums.md"))?;
-    writeln!(output, "# Top Missing Albums")?;
+    writeln!(output, "# Top missing albums")?;
 
-    // Also create a report for found albums.
     let mut found_output = std::fs::File::create(output_dir.join("top-found-albums.md"))?;
-    writeln!(found_output, "# Top Found Albums")?;
+    writeln!(found_output, "# Top found albums")?;
 
-    // Process albums in parallel chunks.
+    // Fuzzy matching is CPU-bound, so match a chunk of albums at a time on
+    // the blocking threads.
     let chunk_size = 100;
     let mut all_results = Vec::new();
 
@@ -138,68 +150,28 @@ async fn main() -> anyhow::Result<()> {
 
         let tasks: Vec<_> = chunk
             .iter()
-            .enumerate()
-            .map(|(i, album)| {
-                let exact_album_matches = exact_album_matches.clone();
-                let normalized_artist_albums = normalized_artist_albums.clone();
-                let normalized_subsonic_artists = normalized_subsonic_artists.clone();
+            .map(|album| {
+                let server_albums = server_albums.clone();
                 let album = album.clone();
-                let global_idx = chunk_idx * chunk_size + i;
-
                 tokio::task::spawn_blocking(move || {
-                    let spotify_artist = &album.album_id.artist;
-                    let spotify_album = &album.album_id.album;
-
-                    // First try exact match (fastest).
-                    let exact_key = format!(
-                        "{} - {}",
-                        spotify_artist.to_lowercase(),
-                        normalize_album_name(spotify_album)
-                    );
-                    if exact_album_matches.contains(&exact_key) {
-                        return (global_idx, album, Some("exact"));
-                    }
-
-                    // If no exact match, try fuzzy matching (CPU-intensive work).
-                    let normalized_spotify_artist = normalize_artist_name(spotify_artist);
-
-                    // Look for similar artists.
-                    for subsonic_artist in &normalized_subsonic_artists {
-                        if fuzzy_match(&normalized_spotify_artist, subsonic_artist) > 0.8 {
-                            // Found a similar artist, now check their albums.
-                            if let Some(albums) = normalized_artist_albums.get(subsonic_artist) {
-                                for (_, subsonic_album_name) in albums {
-                                    let album_similarity = fuzzy_match(
-                                        &normalize_album_name(spotify_album),
-                                        subsonic_album_name,
-                                    );
-                                    if album_similarity > 0.8 {
-                                        return (global_idx, album, Some("fuzzy"));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    (global_idx, album, None)
+                    let match_kind =
+                        server_albums.find(&album.album_id.artist, &album.album_id.album);
+                    (album, match_kind)
                 })
             })
             .collect();
 
-        let chunk_results = futures::future::join_all(tasks).await;
-        for result in chunk_results {
+        // `join_all` keeps the order of the tasks, so the results stay in
+        // play count order.
+        for result in futures::future::join_all(tasks).await {
             all_results.push(result?);
         }
     }
 
-    // Sort results by original index to maintain play count order.
-    all_results.sort_by_key(|(idx, _, _)| *idx);
-
-    // Write results to files.
     let mut found_counter = 0;
     let mut missing_counter = 0;
 
-    for (_, album, match_type) in all_results {
+    for (album, match_type) in all_results {
         match match_type {
             Some(match_kind) => {
                 writeln!(
@@ -336,8 +308,8 @@ fn winkler_similarity(s1: &str, s2: &str, jaro: f64) -> f64 {
 }
 
 fn word_based_similarity(s1: &str, s2: &str) -> f64 {
-    let words1: std::collections::HashSet<_> = s1.split_whitespace().collect();
-    let words2: std::collections::HashSet<_> = s2.split_whitespace().collect();
+    let words1: HashSet<_> = s1.split_whitespace().collect();
+    let words2: HashSet<_> = s2.split_whitespace().collect();
 
     if words1.is_empty() && words2.is_empty() {
         return 1.0;
