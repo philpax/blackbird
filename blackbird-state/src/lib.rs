@@ -59,14 +59,9 @@ pub use track::{Track, TrackId};
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-/// Creates a collator configured for sorting artist and album names.
-///
-/// The collator is configured with:
-/// - Primary strength (ignores case and diacritics).
-/// - Numeric ordering enabled.
-/// - Case level off.
-///
-/// This means "E" and "È" will compare as equal, and "Track 2" will sort before "Track 10".
+/// Creates a collator for sorting artist and album names. It ignores case and
+/// diacritics, and orders numbers numerically, so "E" and "È" compare as equal,
+/// and "Track 2" sorts before "Track 10".
 pub fn create_collator() -> icu_collator::CollatorBorrowed<'static> {
     let mut collator_preferences = icu_collator::CollatorPreferences::default();
     collator_preferences.numeric_ordering =
@@ -208,8 +203,6 @@ pub async fn fetch_raw(
     client: &bs::Client,
     on_tracks_fetched: impl Fn(u32, u32),
 ) -> bs::ClientResult<RawLibrary> {
-    // The three walks are independent, so run them concurrently; the total
-    // time is then bounded by the slowest walk rather than their sum.
     let (albums, tracks, artist_sort_names) = futures::try_join!(
         Album::fetch_all(client),
         fetch_all_tracks(client, on_tracks_fetched),
@@ -223,7 +216,8 @@ pub async fn fetch_raw(
 }
 
 impl RawLibrary {
-    /// Groups the tracks into albums.
+    /// Groups the tracks into albums. Tracks without a fetched album are left
+    /// out of the groups and listed in [`FetchAllOutput::orphaned_track_ids`].
     pub fn build(self) -> FetchAllOutput {
         let RawLibrary {
             albums,
@@ -259,8 +253,6 @@ fn build_library(
     artists: &BTreeMap<ArtistId, SmolStr>,
     orphaned_track_ids: Vec<TrackId>,
 ) -> FetchAllOutput {
-    // The artist sort name belongs to the album, but is needed for every
-    // track, so compute it once per album.
     let album_sort_artists: FxHashMap<&AlbumId, SmolStr> = albums
         .iter()
         .map(|(id, album)| (id, normalized_artist_sort_name(album, artists)))
@@ -276,9 +268,8 @@ fn build_library(
         (album, &album_sort_artists[album_id])
     };
 
-    // Group tracks by (sort artist, album name, year). Albums that share
-    // these (e.g. a release split across several album entries on the server)
-    // form a single group.
+    // Albums that share an artist, a name, and a year (e.g. a release split
+    // across several album entries on the server) form a single group.
     let mut group_indices: FxHashMap<(&str, &str, Option<i32>), usize> = FxHashMap::default();
     let mut group_members: Vec<Vec<&TrackId>> = vec![];
     for (track_id, track) in &tracks {
@@ -309,8 +300,6 @@ fn build_library(
                     .then_with(|| a.cmp(b))
             });
 
-            // A group can span several album entries, so its duration is the
-            // sum of theirs.
             let mut album_ids: Vec<&AlbumId> = members
                 .iter()
                 .filter_map(|id| tracks[*id].album_id.as_ref())
@@ -319,8 +308,6 @@ fn build_library(
             album_ids.dedup();
             let duration = album_ids.iter().map(|id| albums[*id].duration).sum();
 
-            // Otherwise, the group takes its details from the album of its
-            // first track.
             let (album, sort_artist) = album_of(&tracks[members[0]]);
             Arc::new(Group {
                 artist: album.artist.clone(),
@@ -370,7 +357,6 @@ fn normalized_artist_sort_name(album: &Album, artists: &BTreeMap<ArtistId, SmolS
         .unwrap_or_else(|| album_artist.into())
 }
 
-/// The number of items requested per `search3` page.
 const SEARCH_PAGE_SIZE: u32 = 10_000;
 
 /// Fetches all tracks from the server by paging through an empty `search3` query.

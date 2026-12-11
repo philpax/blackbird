@@ -39,7 +39,6 @@ use crate::{
 /// `UniformSourceIterator` rebootstraps quickly when a track is loaded.
 const SILENCE_SPAN_LEN: usize = 1024;
 
-/// A boxed source of `f32` samples that can cross thread boundaries.
 type BoxedSource = Box<dyn Source<Item = f32> + Send>;
 
 /// A track loaded into the audio pipeline. Wraps the decoded source in a
@@ -276,7 +275,6 @@ impl PlaybackController {
     }
 
     /// Snapshots the currently playing track and its position, if any.
-    /// Returns `None` when nothing is loaded.
     pub fn current_position(&self) -> Option<TrackAndPosition> {
         let state = self.state.lock().unwrap();
         state.current.as_ref().map(|t| TrackAndPosition {
@@ -285,7 +283,6 @@ impl PlaybackController {
         })
     }
 
-    /// Returns the current high-level playback state.
     pub fn current_state(&self) -> PlaybackState {
         let state = self.state.lock().unwrap();
         derive_state(state.current.is_some(), state.paused)
@@ -307,8 +304,6 @@ impl Iterator for PlaybackSource {
     fn next(&mut self) -> Option<Self::Item> {
         let mut state = self.state.lock().unwrap();
 
-        // Apply any pending seek before we sample, so the seek is
-        // observed on the very next poll rather than after a debounce.
         if let Some(pos) = state.seek_request.take()
             && let Some(t) = state.current.as_mut()
             && let Err(e) = t.inner.try_seek(pos)
@@ -328,8 +323,6 @@ impl Iterator for PlaybackSource {
             if let Some(sample) = track.inner.next() {
                 return Some(sample * amplitude);
             }
-            // Current source exhausted; advance to the staged next slot,
-            // or transition to stopped silence if nothing is queued.
             state.current = None;
             let Some(next) = state.next.take() else {
                 let _ = state.event_tx.send(PlaybackToLogicMessage::TrackEnded);
@@ -351,7 +344,6 @@ impl Iterator for PlaybackSource {
                     track_id,
                     position,
                 }));
-            // Loop to pull a sample from the new current.
         }
     }
 }
@@ -388,8 +380,8 @@ impl Source for PlaybackSource {
 
     #[inline]
     fn total_duration(&self) -> Option<Duration> {
-        // Stream is "infinite" — we keep emitting silence after every
-        // track ends so the mixer doesn't drop us.
+        // The stream never ends: it emits silence after every track, so that
+        // the mixer doesn't drop it.
         None
     }
 
@@ -425,8 +417,6 @@ fn decode_track(
         .with_byte_len(data.len() as u64)
         .with_data(std::io::Cursor::new(data))
         .build()?;
-    // Box the decoder behind the ReplayGain wrapper (when present) so
-    // both branches end up with the same `Box<dyn Source>` type.
     let boxed: BoxedSource = match replaygain {
         Some(info) => Box::new(RuntimeReplayGain {
             input: decoder,
@@ -567,8 +557,6 @@ mod tests {
     fn pulls_from_current_then_advances_to_next() {
         let (ctrl, mut src) =
             PlaybackController::new(nz!(1), nz!(48000), AudioSettings::default(), ev_channel());
-        // Inject directly — bypassing decode_track since we just want to
-        // exercise the slot-transition logic.
         {
             let mut state = ctrl.state.lock().unwrap();
             state.current = Some(loaded("a", vec![1.0, 2.0], 48000));

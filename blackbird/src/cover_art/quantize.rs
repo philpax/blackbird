@@ -21,7 +21,6 @@ impl ArtColorGrid {
         }
     }
 
-    /// The number of columns in the grid.
     pub fn cols(&self) -> usize {
         self.colors.first().map_or(0, Vec::len)
     }
@@ -85,9 +84,8 @@ pub fn compute_art_grid(
                 }
             }
 
-            // The bounds above guarantee x1 > x0 and y1 > y0 (both clamped via
-            // `.max(+1)`), so the inner loops always iterate at least once and
-            // `count` is strictly positive.
+            // The bounds above make both ranges non-empty, so `count` is
+            // positive.
             *cell = Color::Rgb(
                 (r_sum / count) as u8,
                 (g_sum / count) as u8,

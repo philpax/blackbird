@@ -25,7 +25,6 @@ fn ping_with_extra_server_fields_succeeds() {
     assert_eq!(server.hit_endpoints(), vec!["ping"]);
 }
 
-/// A plain ping (no extra fields) must also succeed.
 #[test]
 fn ping_with_plain_envelope_succeeds() {
     let server = MockServer::spawn();

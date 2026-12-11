@@ -249,7 +249,6 @@ impl TrackRows<'_> {
             return Line::default();
         };
 
-        // The playing track is marked, and the keyboard selection otherwise.
         let lead = if self.current == Some(row.index) {
             Span::styled(
                 PLAYING_INDICATOR,
@@ -325,7 +324,6 @@ mod tests {
         }
     }
 
-    /// When budget is generous, all segments get their full width.
     #[test]
     fn a_wide_budget_fits_every_segment() {
         let segments = [
@@ -338,7 +336,6 @@ mod tests {
         assert_eq!(padding, 50 - (10 + 3 + 1 + 12));
     }
 
-    /// The lowest priority is dropped first.
     #[test]
     fn the_lowest_priority_is_dropped_first() {
         let segments = [seg(1, 5, false, 0), seg(2, 3, true, 0), seg(3, 18, true, 1)];
@@ -383,7 +380,6 @@ mod tests {
         assert_eq!(allocate_segments(&segments, 7), (vec![6, 0], 1));
     }
 
-    /// Priority decides, not the order of the segments.
     #[test]
     fn priority_is_independent_of_order() {
         let segments = [

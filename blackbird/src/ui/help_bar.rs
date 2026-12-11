@@ -21,7 +21,6 @@ use crate::{
 /// The help bar's line and the click target of each entry.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HelpBar {
-    /// The line drawn in the help bar.
     pub line: Line<'static>,
     /// The cells of each clickable key, with the action it dispatches.
     pub items: Vec<(Rect, Action)>,
@@ -73,8 +72,6 @@ pub(crate) fn build(app: &App, area: Rect) -> HelpBar {
 
     let context = app.key_context();
     let map = keys::key_map(context);
-    // An action is shown with the first key bound to it in the context, and
-    // only if it has a description there.
     let label = |action: Action| {
         let key = map.key_for(action)?;
         let desc = action.description(&app.logic)?;
@@ -104,8 +101,6 @@ pub(crate) fn build(app: &App, area: Rect) -> HelpBar {
                         None,
                     );
                 }
-                // With only one of the pair available, it is shown as a
-                // single entry with its own description.
                 (Some((key, own_desc)), None) => b.entry(&key, &own_desc, first),
                 (None, Some((key, own_desc))) => b.entry(&key, &own_desc, second),
                 (None, None) => {}

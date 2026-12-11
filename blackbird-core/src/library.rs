@@ -130,7 +130,6 @@ impl SearchCache {
     }
 }
 
-/// Reading the library.
 impl Library {
     /// The details of `track_id`, if it is known. This includes tracks kept
     /// for playback that aren't in the library itself.
@@ -147,7 +146,6 @@ impl Library {
         &self.groups
     }
 
-    /// The number of tracks in the library.
     pub fn track_count(&self) -> usize {
         self.track_ids.len()
     }
@@ -240,7 +238,6 @@ impl Library {
         self.group_populated_indices = (0..self.groups.len() as u32).collect();
         self.rebuild_word_index();
 
-        // Build the order-dependent structures.
         self.sort();
 
         self.is_loaded = true;
@@ -386,7 +383,6 @@ impl Library {
     fn run_search(&self, query: &str) -> Vec<TrackId> {
         let variants = normalize_variants(query);
 
-        // Union of matches across all query variants.
         let mut matching_indices: BTreeSet<u32> = BTreeSet::new();
 
         for variant in &variants {
@@ -395,9 +391,6 @@ impl Library {
                 continue;
             }
 
-            // Intersect per-token match sets within a single variant: a track
-            // matches the variant only if every token has a prefix match on at
-            // least one of the track's indexed words.
             let mut variant_matches: Option<BTreeSet<u32>> = None;
             for token in &tokens {
                 let token_matches = self.indices_with_word_prefix(token);
@@ -438,8 +431,8 @@ impl Library {
             .collect()
     }
 
-    /// Returns the set of track indices for any indexed word that starts with
-    /// `prefix`, discovered via a BTreeMap range scan over the index.
+    /// Returns the positions in `populated_track_ids` of the tracks indexed
+    /// under any word that starts with `prefix`.
     fn indices_with_word_prefix(&self, prefix: &str) -> BTreeSet<u32> {
         let mut matches = BTreeSet::new();
         for (word, indices) in self
@@ -465,9 +458,6 @@ impl Library {
     fn sort(&mut self) {
         self.changed();
         let order = self.sort_order;
-        // Sort a permutation of the groups rather than the groups themselves,
-        // so that the comparators can use per-group data computed once up
-        // front instead of on every comparison.
         let groups = &self.groups;
         let alphabetical = AlphabeticalOrder::new();
         let cmp_alphabetical = |a: usize, b: usize| alphabetical.compare(&groups[a], &groups[b]);
@@ -478,14 +468,12 @@ impl Library {
                 permutation.sort_by(|&a, &b| cmp_alphabetical(a, b));
             }
             SortOrder::NewestFirst => {
-                // Sort by year descending, then alphabetically.
                 permutation.sort_by(|&a, &b| {
                     compare_years(groups[a].year, groups[b].year, YearOrder::NewestFirst)
                         .then_with(|| cmp_alphabetical(a, b))
                 });
             }
             SortOrder::RecentlyAdded => {
-                // Sort by added descending, then alphabetically.
                 let created: Vec<Option<&str>> = groups
                     .iter()
                     .map(|g| {
@@ -495,15 +483,12 @@ impl Library {
                     })
                     .collect();
                 permutation.sort_by(|&a, &b| {
-                    // Reverse comparison for descending order (most recent first).
                     created[b]
                         .cmp(&created[a])
                         .then_with(|| cmp_alphabetical(a, b))
                 });
             }
             SortOrder::MostPlayed => {
-                // Sort by average playcount per listened track (descending).
-                // Groups with no listened tracks sort last.
                 let avg_playcounts: Vec<Option<f64>> = groups
                     .iter()
                     .map(|group| {
@@ -541,7 +526,6 @@ impl Library {
             .map(|&i| self.group_populated_indices[i])
             .collect();
 
-        // Rebuild the structures that depend on the order.
         self.group_positions = vec![0; self.groups.len()];
         for (position, &populated_group) in self.group_populated_indices.iter().enumerate() {
             self.group_positions[populated_group as usize] = position as u32;
@@ -572,8 +556,6 @@ impl Library {
     /// and the parts are only ever split on whitespace), which lets the artist
     /// and album words be computed once rather than for every track.
     fn rebuild_word_index(&mut self) {
-        // Collect postings in a hash map, then build the ordered map from it in
-        // one go, which is cheaper than inserting each word into it in turn.
         let mut postings_by_word: FxHashMap<SmolStr, Vec<u32>> = FxHashMap::default();
         let mut artist_words: FxHashMap<&str, SmallVec<[SmolStr; 4]>> = FxHashMap::default();
         let mut album_words: FxHashMap<&AlbumId, SmallVec<[SmolStr; 4]>> = FxHashMap::default();
@@ -641,11 +623,6 @@ fn index_words(s: &str) -> SmallVec<[SmolStr; 4]> {
 fn fold_lookalikes(s: &str) -> String {
     s.chars()
         .map(|c| {
-            // Single curly quotes: ' ' ‚ ‛ -> '
-            // Double curly quotes: " " „ ‟ -> "
-            // Dashes: – — ― -> -
-            // Ellipsis: … -> . (collapsed to ASCII punctuation, then stripped/spaced)
-            // Various Unicode spaces -> ASCII space.
             match c {
                 '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
                 '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
@@ -1186,7 +1163,6 @@ mod tests {
             ("t2", "Something Else", "Other Artist", "a2", "Album Two"),
         ]);
 
-        // The original motivating case.
         assert_eq!(search_ids(&lib, "mr invisible"), vec!["t1"]);
         // Punctuation in the query itself is also normalized.
         assert_eq!(search_ids(&lib, "Mr. Invisible"), vec!["t1"]);
@@ -1241,9 +1217,7 @@ mod tests {
         let mut got = search_ids(&lib, "invis");
         got.sort();
         assert_eq!(got, vec!["t1", "t2"]);
-        // A non-prefix substring does not match (this is the intentional
-        // semantic change from the previous substring-on-full-haystack
-        // behavior).
+        // A substring that doesn't start a word does not match.
         assert!(search_ids(&lib, "sible").is_empty());
     }
 
@@ -1254,7 +1228,7 @@ mod tests {
             ("t2", "Starálfur", "Sigur Rós", "a2", "Takk..."),
         ]);
 
-        // Indexed with diacritics, queried without: the motivating case.
+        // Indexed with diacritics, queried without.
         assert_eq!(search_ids(&lib, "royksopp"), vec!["t1"]);
         // Indexed with diacritics, queried with diacritics: also works.
         assert_eq!(search_ids(&lib, "Röyksopp"), vec!["t1"]);
@@ -1273,8 +1247,7 @@ mod tests {
 
         // Curly apostrophe in the title, ASCII apostrophe in the query.
         assert_eq!(search_ids(&lib, "i'm the president"), vec!["t1"]);
-        // And the reverse: ASCII in title is not present here, but curly
-        // apostrophe in the query should also find the curly-apostrophe title.
+        // Curly apostrophes on both sides.
         assert_eq!(search_ids(&lib, "i\u{2019}m the president"), vec!["t1"]);
         // Em dash (U+2014) in the title, ASCII hyphen in the query.
         assert_eq!(search_ids(&lib, "rock-n-roll"), vec!["t2"]);

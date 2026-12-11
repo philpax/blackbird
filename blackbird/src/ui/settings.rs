@@ -313,14 +313,12 @@ impl Field {
     }
 }
 
-/// A titled group of fields.
 struct Section {
     title: &'static str,
     fields: Vec<Field>,
 }
 
 impl Section {
-    /// Resets every field of the section.
     fn reset(&self, config: &mut Config) {
         for field in &self.fields {
             field.reset(config);
@@ -412,8 +410,6 @@ fn sections() -> Vec<Section> {
             ],
         },
     ];
-    // A section per style group, with a row per colour, straight from the
-    // style metadata.
     sections.extend(shared_style::GROUPS.iter().map(|group| {
         Section {
             title: group.name,
@@ -820,7 +816,6 @@ fn render_row(
                 armed,
             }) = editing
             {
-                // A header line, then one line per component.
                 let mut lines = vec![Line::from(Span::styled(format!("{label}:"), label_style))];
                 lines.extend(components.iter().enumerate().map(|(i, component)| {
                     let is_item = i == *item;
@@ -1042,10 +1037,8 @@ fn edit_components(
     let mut components = sidebar.components().to_vec();
     let len = components.len();
     match action {
-        // Esc disarms an armed item first; a second Esc ends the edit.
         Action::Back if *armed => *armed = false,
         Action::Back => return true,
-        // Enter confirms the edit while armed, or arms the item.
         Action::Select if *armed => return true,
         Action::Select => *armed = true,
         Action::MoveUp if *armed => {
@@ -1064,7 +1057,6 @@ fn edit_components(
         }
         Action::MoveUp if len > 0 => *selected = selected.checked_sub(1).unwrap_or(len - 1),
         Action::MoveDown if len > 0 => *selected = (*selected + 1) % len,
-        // Adding appends the first component not in the list, and arms it.
         Action::AddComponent => {
             if let Some(&absent) = SidebarComponent::ALL
                 .iter()
@@ -1097,8 +1089,7 @@ pub(crate) fn press(app: &mut App, y: u16) {
 }
 
 /// Handles a mouse click at row `y` of the settings list as it was last
-/// drawn. Selects the clicked row and activates it (toggles bools, cycles
-/// enums, enters edit mode for text).
+/// drawn: the clicked row is selected and activated, as with the keyboard.
 fn handle_mouse_click(state: &mut SettingsState, config: &mut Config, y: u16) {
     let Some((clicked_index, line)) = state.drawn.item_at(y) else {
         return;
@@ -1116,7 +1107,6 @@ fn handle_mouse_click(state: &mut SettingsState, config: &mut Config, y: u16) {
         return;
     }
 
-    // Clicking a different row cancels an edit in progress.
     if clicked_index != state.selected_index {
         state.editing = Editing::None;
     }
@@ -1125,7 +1115,7 @@ fn handle_mouse_click(state: &mut SettingsState, config: &mut Config, y: u16) {
     handle_key(state, config, Action::Select);
 }
 
-/// Scrolls the settings selection by `delta` rows (used for mouse wheel).
+/// Moves the selection by `delta` selectable rows, for the mouse wheel.
 pub fn scroll_selection(state: &mut SettingsState, delta: i32) {
     for _ in 0..delta.unsigned_abs() {
         state.move_selection(delta.signum() as isize);
@@ -1526,8 +1516,8 @@ mod tests {
         assert!((config.style().general.background[2] - (before[2] - 0.01).max(0.0)).abs() < 1e-6);
     }
 
-    /// Sections are separated by exactly one blank row.
     #[test]
+
     fn sections_are_separated_by_one_spacer() {
         let state = SettingsState::new();
         for pair in state.rows.windows(2) {

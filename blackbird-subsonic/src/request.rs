@@ -4,7 +4,6 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{Client, ClientError, ClientResult};
 
-/// Making requests to the Subsonic API.
 impl Client {
     /// Make a request to the Subsonic API. `T` must contain a field corresponding to
     /// the actual value you want from the endpoint: that is, for `getAlbum`,
@@ -199,20 +198,15 @@ struct Body<T> {
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-/// The status of a response.
 enum ResponseStatus {
-    /// The request was successful.
     Ok,
-    /// The request failed.
     Failed,
 }
 
 #[derive(Debug, Deserialize)]
-/// An error that occurred when making a request.
+/// The `error` object of a failed response.
 struct ResponseError {
-    /// The error code.
     code: i32,
-    /// The error message.
     message: Option<String>,
 }
 

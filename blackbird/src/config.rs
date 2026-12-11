@@ -2,19 +2,15 @@
 //!
 //! The TUI config embeds the sections every frontend shares
 //! ([`blackbird_client_shared::config::Config`]) with `#[serde(flatten)]` and
-//! adds the sections and fields only the TUI uses, following the convention in
-//! `CONTRIBUTING.md`. The most used shared sections have accessors on
-//! [`Config`] (`config.sidebar()`, `config.shared_layout()`), and the rest are
-//! reached through the embedding field (`config.shared.server`). Unknown keys,
-//! such as settings only another frontend uses, are preserved via `#[serde(flatten)]` catch-all fields, so saving the
-//! config doesn't lose them.
+//! adds the sections and fields only the TUI uses. Unknown keys, such as
+//! settings only another frontend uses, are kept in `#[serde(flatten)]`
+//! catch-all fields, so saving the config doesn't lose them.
 use std::path::Path;
 
 use blackbird_client_shared::{config as shared, style::Style};
 use blackbird_shared::config as shared_config;
 use serde::{Deserialize, Serialize};
 
-/// The TUI's configuration: the shared sections plus [`General`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -51,7 +47,6 @@ pub enum AlbumArtProtocol {
 pub struct Layout {
     /// Use the terminal's native background color instead of the configured one.
     pub use_terminal_background: bool,
-    /// Controls how album art is rendered (graphics protocol vs. half-blocks).
     pub album_art_protocol: AlbumArtProtocol,
     /// Width of the sidebar in terminal columns, when visible. The key was
     /// renamed from `lyrics_sidebar_width`, which still parses.
@@ -63,7 +58,6 @@ pub struct Layout {
     /// area whenever synced lyrics are available, independently of the
     /// sidebar.
     pub show_inline_lyrics: bool,
-    /// Shared layout settings.
     #[serde(flatten)]
     pub shared: shared::Layout,
     /// Catch-all for unknown layout fields.
@@ -89,7 +83,6 @@ impl Default for Layout {
 /// embedded shared config, so that call sites name the setting rather than
 /// the path of structs it is nested in.
 impl Config {
-    /// The colours used to draw the UI.
     pub fn style(&self) -> &Style {
         &self.shared.style
     }
@@ -117,7 +110,6 @@ impl Config {
         &mut self.shared.layout.shared
     }
 
-    /// The sidebar settings.
     pub fn sidebar(&self) -> &shared::SidebarSettings {
         &self.shared.layout.shared.sidebar
     }
@@ -137,7 +129,6 @@ impl Config {
     }
 }
 
-/// General TUI settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct General {
@@ -354,13 +345,11 @@ play = "space"
     fn config_roundtrip() {
         let config = Config::default();
         let toml_str = toml::to_string(&config).unwrap();
-        // Should not contain duplicate [layout] sections.
         assert_eq!(
             toml_str.matches("[layout]").count(),
             1,
             "expected exactly one [layout] section, got:\n{toml_str}"
         );
-        // Should roundtrip cleanly.
         let parsed: Config = toml::from_str(&toml_str).unwrap();
         assert_eq!(config, parsed);
     }
@@ -391,12 +380,10 @@ another_frontends_field = 42
             Some(&toml::Value::String("right".to_string()))
         );
         assert!(!config.layout().use_terminal_background);
-        // The unknown field should be preserved in the catch-all.
         assert_eq!(
             config.layout().extra.get("another_frontends_field"),
             Some(&toml::Value::Integer(42))
         );
-        // And it roundtrips.
         let re_serialized = toml::to_string(&config).unwrap();
         assert!(re_serialized.contains("another_frontends_field = 42"));
     }
@@ -447,8 +434,6 @@ album_art_protocol = "image"
 
     #[test]
     fn config_parses_legacy_lyrics_sidebar_width() {
-        // Old configs use `lyrics_sidebar_width`; it should alias into the
-        // renamed `sidebar_width` field.
         let toml_str = r#"
 [layout]
 lyrics_sidebar_width = 42
@@ -468,7 +453,6 @@ lyrics_display = "right"
 show_inline_lyrics = true
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        // `lyrics_display` is obsolete and preserved as an unknown field.
         assert_eq!(
             config.layout().extra.get("lyrics_display"),
             Some(&toml::Value::String("right".to_string()))

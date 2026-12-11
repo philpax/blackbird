@@ -26,7 +26,6 @@ use unicode_width::UnicodeWidthStr;
 
 use super::palette::Palette;
 
-// Drag inertia scrolling parameters.
 const INERTIA_FRICTION: f64 = 0.973;
 const INERTIA_STOP_THRESHOLD: f64 = 0.1;
 /// Multiplier applied to the drag velocity when seeding inertia on release.
@@ -186,7 +185,6 @@ impl Scroller {
         total_lines.saturating_sub(self.visible_height)
     }
 
-    /// Clamp `line` into `[0, max_line(total_lines)]`.
     fn clamp(&mut self, total_lines: usize) {
         self.line = self.line.min(self.max_line(total_lines));
     }
@@ -201,8 +199,9 @@ impl Scroller {
         self.center()
     }
 
-    /// Apply a content drag at row `y`. Updates `line` based on the delta
-    /// from the previous Y and accumulates a smoothed drag velocity.
+    /// Applies a content drag at row `y`, moving the viewport by the
+    /// cursor's movement since the last row and accumulating a smoothed drag
+    /// velocity.
     fn apply_content_drag(&mut self, y: u16, total_lines: usize) {
         if !self.dragging {
             self.drag_velocity = 0.0;
@@ -215,8 +214,8 @@ impl Scroller {
             if delta != 0 {
                 let max = self.max_line(total_lines) as i32;
                 self.line = (self.line as i32 - delta).clamp(0, max) as usize;
-                // Drag down (positive delta) → viewport moves up. Velocity
-                // convention: positive = viewport moves down → negate.
+                // Dragging down moves the viewport up, and the velocity is
+                // positive when the viewport moves down.
                 let raw_velocity = -delta as f64;
                 self.drag_velocity = self.drag_velocity * DRAG_VELOCITY_SMOOTHING
                     + raw_velocity * (1.0 - DRAG_VELOCITY_SMOOTHING);
@@ -225,7 +224,7 @@ impl Scroller {
         self.drag_last_y = Some(y);
     }
 
-    /// Jump to the position pointed at by `y` within `[area_y, area_y + area_height)`,
+    /// Jumps to the position pointed at by `y` within `[area_y, area_y + area_height)`,
     /// as a fraction of `total_lines`. Marks the drag as a scrollbar drag so
     /// `end_drag` won't trigger inertia.
     fn apply_scrollbar_drag(&mut self, y: u16, total_lines: usize, area_y: u16, area_height: u16) {
@@ -277,7 +276,8 @@ impl Scroller {
         self.inertia_velocity != 0.0 && !self.dragging
     }
 
-    /// Whether a scrollbar should be visible — content overflows the viewport.
+    /// Whether a scrollbar should be visible: whether the content overflows
+    /// the viewport.
     pub fn needs_scrollbar(&self, total_lines: usize) -> bool {
         self.visible_height > 0 && total_lines > self.visible_height
     }
@@ -318,7 +318,7 @@ impl Scroller {
         render_scrollbar(frame, area, self.thumb_range(total_lines), look);
     }
 
-    /// Advance the inertia animation by one tick.
+    /// Advances the inertia animation by one tick.
     pub fn tick_inertia(&mut self, total_lines: usize) -> InertiaTick {
         let idle = InertiaTick {
             moved: false,

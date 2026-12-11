@@ -2,7 +2,6 @@ use serde::Deserialize;
 
 use crate::{Child, Client, ClientResult};
 
-/// Similar-songs functionality.
 impl Client {
     /// Get a random selection of songs by the artist of the given song,
     /// album, or artist and by similar artists (`getSimilarSongs`, Subsonic
@@ -141,7 +140,6 @@ impl Client {
     }
 }
 
-/// Builds the shared `id`/`count` parameter list for the similar-songs endpoints.
 fn similar_songs_parameters(id: &str, count: Option<usize>) -> Vec<(&str, String)> {
     let mut parameters = vec![("id", id.to_string())];
     if let Some(count) = count {

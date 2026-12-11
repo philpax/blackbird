@@ -67,7 +67,6 @@ pub(crate) struct ListView {
 }
 
 impl ListView {
-    /// The selected row.
     pub fn selected(&self) -> usize {
         self.selected
     }

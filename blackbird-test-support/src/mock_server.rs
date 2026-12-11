@@ -66,7 +66,6 @@ struct Route {
     reply: Reply,
 }
 
-/// The HTTP response to a request.
 #[derive(Clone)]
 struct Reply {
     /// The status code and reason, e.g. `200 OK`.
@@ -127,7 +126,6 @@ impl MockServer {
         }
     }
 
-    /// The URL to point a client at.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }

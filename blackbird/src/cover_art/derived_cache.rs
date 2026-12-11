@@ -42,8 +42,7 @@ struct ComputeResult<K, V> {
 /// source resolution is tracked to recompute when a higher one arrives.
 struct DerivedEntry<V> {
     /// The best value computed so far, with the resolution of the source
-    /// image it was computed from. `Arc` allows cheap cloning for rendering
-    /// without copying the artifact.
+    /// image it was computed from.
     value: Option<(Arc<V>, Resolution)>,
     /// The source resolution of the in-flight compute, if any.
     computing: Option<Resolution>,
@@ -154,7 +153,6 @@ where
         self.entries.contains_key(key)
     }
 
-    /// Returns `true` if a value has been computed for `key`.
     #[cfg(test)]
     pub(super) fn has_value(&self, key: &K) -> bool {
         self.entries

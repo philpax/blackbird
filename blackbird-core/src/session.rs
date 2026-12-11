@@ -169,7 +169,6 @@ impl TaskContext {
         self.state.read().unwrap()
     }
 
-    /// Tells the main thread about `event`.
     pub fn notify(&self, event: Internal) {
         deliver(&self.events, event, "an internal event");
     }

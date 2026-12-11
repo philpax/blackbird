@@ -123,7 +123,7 @@ impl LyricsView {
             .unwrap_or(0)
     }
 
-    /// The lyric line drawn at `(x, y)` in `area`, if any.
+    /// The lyric line drawn under `mouse` in `area`, if any.
     fn line_at(&self, area: Rect, mouse: Option<(u16, u16)>) -> Option<usize> {
         let row = hovered_row(mouse, area, self.scroller.line())?;
         self.rows().get(row).map(|row| row.line)
@@ -398,9 +398,9 @@ fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
         if !current.is_empty() {
             rows.push(mem::take(&mut current));
         }
-        // A word wider than a row is broken across rows. A row takes at
-        // least one character, even one wider than the row, so the wrap
-        // always advances.
+        // A row takes at least one character, even one wider than the row,
+        // so the wrap always advances.
+
         current_width = 0;
         for ch in word.chars() {
             let char_width = ch.width().unwrap_or(0);

@@ -176,7 +176,6 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
         label_area,
     );
 
-    // The volume slider: "♪ ████░░░░ nnn%".
     let volume = app.logic.get_volume();
     let slider_width = layout.volume_bar.width as usize;
     let filled = ((volume * slider_width as f32).round() as usize).min(slider_width);

@@ -107,8 +107,6 @@ impl NowPlayingLayout {
         let widths = TRANSPORT_BUTTONS.map(|b| b.glyph(is_playing).width() as u16);
         let gaps = TRANSPORT_GAP.width() as u16 * (TRANSPORT_BUTTONS.len() as u16 - 1);
         let total = widths.iter().sum::<u16>() + gaps;
-        // A right-aligned line starts `total` columns before the right edge,
-        // or at the left edge when it doesn't fit.
         let mut x = transport.right().saturating_sub(total).max(transport.x);
         let buttons = std::array::from_fn(|i| {
             if i > 0 {
@@ -145,14 +143,12 @@ pub(crate) struct Dropdown {
 impl Dropdown {
     fn new(transport: Rect, now_playing: Rect) -> Self {
         let marker_width = DROPDOWN_MARKER_CURRENT.width() as u16;
-        // Width: marker + widest mode label + 1 trailing space + border (2).
         let max_label_width = PlaybackMode::ALL
             .iter()
             .map(|m| m.as_str().width())
             .max()
             .unwrap_or(0) as u16;
         let width = marker_width + max_label_width + 1 + 2;
-        // Height: one row per mode + border (2).
         let height = PlaybackMode::ALL.len() as u16 + 2;
         let x = transport.right().saturating_sub(width);
         Self {
@@ -203,7 +199,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
         &app.palette,
     );
 
-    // Line 1: heart, the track artist if it isn't the album's, and the title.
     let mut track_spans = vec![Span::styled(track_heart, track_heart_style), Span::raw(" ")];
     if let Some(track_artist) = tdd.distinct_track_artist() {
         track_spans.push(Span::styled(
@@ -225,7 +220,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
         ));
     }
 
-    // Line 2: the heart, then the album by its artist.
     let album_spans = vec![
         Span::styled(album_heart, album_heart_style),
         Span::raw(" "),
@@ -279,7 +273,6 @@ fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'sta
     }
     let mut lines = vec![Line::from(title)];
 
-    // Only show the status line once we have track information.
     if has_loaded {
         lines.push(Line::from(Span::styled(
             format!(" {track_count} tracks loaded"),
@@ -352,9 +345,9 @@ fn draw_transport(
     );
 }
 
-/// The marker prefix for the current mode in the dropdown (" > ").
+/// The marker prefix for the current mode in the dropdown.
 const DROPDOWN_MARKER_CURRENT: &str = " > ";
-/// The marker prefix for non-current modes in the dropdown ("   ").
+/// The marker prefix for the other modes in the dropdown.
 const DROPDOWN_MARKER_OTHER: &str = "   ";
 
 /// Draws the playback mode dropdown overlay.
@@ -380,8 +373,6 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, dropdown: Dropd
         };
         let label = format!("{marker}{}", mode.as_str());
 
-        // The current mode is highlighted, a hovered row is drawn in the
-        // text colour, and the others are dim.
         let hovered = hovered_target == Some(Target::DropdownItem(i));
 
         let fg = if is_current {

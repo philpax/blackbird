@@ -20,7 +20,6 @@ impl StarTarget {
     }
 }
 
-/// Miscellaneous endpoints.
 impl Client {
     /// Ping the server and verify the connection.
     pub async fn ping(&self) -> ClientResult<()> {
@@ -28,7 +27,8 @@ impl Client {
         Ok(())
     }
 
-    /// Get cover art for a given ID.
+    /// Get the cover art image with the given ID. `size` asks the server to
+    /// scale the image to that size, in pixels.
     pub async fn get_cover_art(
         &self,
         id: impl Into<String>,
@@ -76,7 +76,6 @@ impl Client {
     ///
     /// # Arguments
     ///
-    /// * `id` - The ID of the track that was played.
     /// * `time` - When the track was played, in milliseconds since the Unix
     ///   epoch. `None` lets the server use the time of the request.
     /// * `submission` - `Some(true)` registers a scrobble, and `Some(false)`

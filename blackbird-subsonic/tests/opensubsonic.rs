@@ -36,7 +36,6 @@ fn test_get_open_subsonic_extensions_parses() {
     assert_eq!(server.hit_endpoints(), vec!["getOpenSubsonicExtensions"]);
 }
 
-/// A server that returns an empty extension list yields an empty vec.
 #[test]
 fn test_get_open_subsonic_extensions_empty() {
     let server = MockServer::spawn();
@@ -49,7 +48,6 @@ fn test_get_open_subsonic_extensions_empty() {
     assert!(extensions.is_empty());
 }
 
-/// A server that omits the extension list entirely also yields an empty vec.
 #[test]
 fn test_get_open_subsonic_extensions_missing_field_ok() {
     let server = MockServer::spawn();
@@ -77,7 +75,6 @@ fn test_get_sonic_similar_tracks_parses() {
     assert_eq!(tracks[0].artist.as_deref(), Some("Some Artist"));
 }
 
-/// Artists without the optional `albumCount` still parse.
 #[test]
 fn test_search3_parses_artists_without_album_count() {
     let server = MockServer::spawn();

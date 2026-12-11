@@ -111,7 +111,6 @@ pub(crate) enum LibraryCacheError {
         path: PathBuf,
         error: std::io::Error,
     },
-    /// The cache file couldn't be read.
     Read {
         path: PathBuf,
         error: std::io::Error,
@@ -121,7 +120,6 @@ pub(crate) enum LibraryCacheError {
         path: PathBuf,
         error: serde_json::Error,
     },
-    /// The cache file couldn't be written.
     Write {
         path: PathBuf,
         error: std::io::Error,

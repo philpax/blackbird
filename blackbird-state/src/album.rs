@@ -17,23 +17,23 @@ id_type! {
 /// Two albums are equal if they have the same ID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Album {
-    /// The album ID.
+    /// The server's ID for the album, which alone determines equality.
     pub id: AlbumId,
     /// The album name.
     pub name: SmolStr,
-    /// The album artist name.
+    /// The album artist name, or "Unknown Artist" if the server omits it.
     pub artist: SmolStr,
-    /// The artist ID.
+    /// The ID of the album artist, if the server provides one.
     pub artist_id: Option<ArtistId>,
-    /// The album cover art ID.
+    /// The ID of the album's cover art, if it has any.
     pub cover_art_id: Option<CoverArtId>,
     /// The number of tracks in the album.
     pub track_count: u32,
     /// The total duration of the album in seconds.
     pub duration: u32,
-    /// The release year of the album.
+    /// The release year of the album, if the server knows it.
     pub year: Option<i32>,
-    /// The genre of the album.
+    /// The genre of the album, if the server provides one.
     pub _genre: Option<String>,
     /// Whether the album is starred.
     pub starred: bool,
@@ -67,7 +67,8 @@ impl PartialEq for Album {
 }
 impl Eq for Album {}
 impl Album {
-    /// Returns all albums; does not include tracks.
+    /// Fetches all albums from the server by paging through `getAlbumList2`.
+    /// The albums do not include their tracks.
     pub async fn fetch_all(client: &bs::Client) -> bs::ClientResult<Vec<Album>> {
         let mut all_albums = vec![];
         let mut offset = 0;

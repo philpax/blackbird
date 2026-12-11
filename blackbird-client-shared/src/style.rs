@@ -34,7 +34,7 @@ pub fn string_to_hsv(s: &str) -> Hsv {
 /// Converts an HSV colour to a gamma-corrected `Rgb`, fusing together HSV
 /// conversion and gamma correction.
 pub fn hsv_to_rgb([h, s, v]: Hsv) -> Rgb {
-    let h = (h.fract() + 1.0).fract(); // Wrap into 0-1.
+    let h = (h.fract() + 1.0).fract();
     let s = s.clamp(0.0, 1.0);
 
     let f = h * 6.0 - (h * 6.0).floor();
@@ -76,36 +76,28 @@ pub fn hsv_to_rgb([h, s, v]: Hsv) -> Rgb {
 }
 
 /// Metadata for one HSV style field within a group.
-///
-/// The accessors are the only way to reach a field generically; there is no
-/// index arithmetic to keep in sync with the struct definitions.
 #[derive(Debug)]
 pub struct FieldInfo {
     /// A human-readable label for settings UI.
     pub label: &'static str,
-    /// The default HSV value.
     pub default: Hsv,
     get_fn: fn(&Style) -> &Hsv,
     get_mut_fn: fn(&mut Style) -> &mut Hsv,
 }
 
 impl FieldInfo {
-    /// The field's current value within `style`.
     pub fn get(&self, style: &Style) -> Hsv {
         *(self.get_fn)(style)
     }
 
-    /// A mutable reference to the field's value within `style`.
     pub fn get_mut<'a>(&self, style: &'a mut Style) -> &'a mut Hsv {
         (self.get_mut_fn)(style)
     }
 
-    /// Whether the field still holds its default value.
     pub fn is_default(&self, style: &Style) -> bool {
         self.get(style) == self.default
     }
 
-    /// Restores the field to its default value.
     pub fn reset(&self, style: &mut Style) {
         *self.get_mut(style) = self.default;
     }
@@ -237,9 +229,7 @@ macro_rules! style {
 style! {
     /// General app-wide colours (background, default text, the accent).
     general: General = "General" {
-        /// The app background.
         background = "Background", [0.65, 0.40, 0.01];
-        /// Default text colour.
         text = "Text", [0.0, 0.0, 1.0];
         /// Secondary text: hints, empty-state messages, and labels that sit
         /// behind the content.
@@ -257,29 +247,19 @@ style! {
         heart_hovered = "Heart (hovered, starred)", [0.0, 0.0, 1.0];
     }
 
-    /// Library list colours.
     library: Library = "Library" {
-        /// Group/album header colour.
+        /// The group (album) headers.
         album = "Album", [0.58, 0.90, 0.60];
-        /// Album length colour.
         album_length = "Album length", [0.0, 0.0, 0.75];
-        /// Album year colour.
         album_year = "Album year", [0.0, 0.0, 0.40];
-        /// Track number colour.
         track_number = "Track number", [0.60, 0.5, 0.90];
-        /// Track length colour.
         track_length = "Track length", [0.60, 0.90, 0.70];
-        /// Track name colour.
         track_name = "Track name", [0.0, 0.0, 1.0];
-        /// Track name colour when hovered.
         track_name_hovered = "Track name (hovered)", [0.6, 0.6, 1.0];
-        /// Track name colour when playing.
         track_name_playing = "Track name (playing)", [0.55, 0.70, 1.0];
-        /// Library frame border colour.
         border = "Border", [0.12, 0.85, 0.75];
     }
 
-    /// Current-track sidebar component colours.
     sidebar: Sidebar = "Sidebar" {
         /// Lyrics text colour: the line being sung. The other lines are
         /// drawn in darker shades of it.
@@ -288,11 +268,8 @@ style! {
         lyrics_timestamp = "Lyrics timestamp", [0.0, 0.0, 0.5];
         /// Similar-songs text colour: the titles of the similar songs.
         similar_text = "Similar songs text", [0.0, 0.0, 1.0];
-        /// Lyrics panel frame border colour.
         lyrics_border = "Lyrics border", [0.55, 0.85, 0.75];
-        /// Similar-songs panel frame border colour.
         similar_border = "Similar songs border", [0.35, 0.80, 0.70];
-        /// Queue panel frame border colour.
         queue_border = "Queue border", [0.90, 0.75, 0.75];
     }
 
@@ -308,7 +285,6 @@ style! {
 
     /// Other panel (search/queue/logs/settings) colours.
     panels: Panels = "Panels" {
-        /// Panel frame border colour.
         border = "Border", [0.30, 0.75, 0.80];
         /// The search input's prompt and cursor.
         search_highlight = "Search highlight", [0.30, 0.75, 0.80];

@@ -38,8 +38,7 @@ const FLOCK: &[(i16, i16)] = &[
     (8, 2),   // trailing right.
 ];
 
-/// 8-entry sine lookup table for gentle wave motion.
-/// Values represent pixel displacement: [0, 1, 1, 2, 2, 1, 1, 0].
+/// An 8-entry sine lookup table for gentle wave motion, in cells.
 const SINE_TABLE: &[i16] = &[0, 1, 1, 2, 2, 1, 1, 0];
 
 /// Height of the flock area in terminal rows.
@@ -69,7 +68,6 @@ pub fn draw(
     let index = frame_index(elapsed);
 
     if area.width < 4 || area.height < TOTAL_HEIGHT {
-        // Area too small for the animation; fall back to simple text.
         draw_minimal(frame, palette, track_count, index, area);
         return;
     }
@@ -77,15 +75,12 @@ pub fn draw(
     let accent = palette.colors.general.accent;
     let dim = palette.colors.general.dim;
 
-    // Vertical centering: place the block in the middle of the area.
     let top_y = area.y + (area.height.saturating_sub(TOTAL_HEIGHT)) / 2;
     let center_x = area.x + area.width / 2;
 
-    // Draw the flock.
     let flock_area = Rect::new(area.x, top_y, area.width, FLOCK_HEIGHT);
     draw_flock(frame.buffer_mut(), index, accent, center_x, flock_area);
 
-    // "blackbird" title, centered below the flock.
     let title_y = top_y + FLOCK_HEIGHT + 1;
     let title_area = Rect::new(area.x, title_y, area.width, 1);
     let title = Paragraph::new(Line::from(Span::styled(
@@ -95,7 +90,6 @@ pub fn draw(
     .centered();
     frame.render_widget(title, title_area);
 
-    // Status line, centered below the title.
     let status_area = Rect::new(area.x, title_y + 1, area.width, 1);
     let status_text = loading_status_text(track_count, index);
     let status = Paragraph::new(Line::from(Span::styled(
@@ -157,17 +151,14 @@ fn draw_flock(buf: &mut Buffer, index: u64, color: Color, cx: u16, area: Rect) {
     let index = index as usize;
 
     for (i, &(base_x, base_y)) in FLOCK.iter().enumerate() {
-        // Per-bird phase offset for varied motion.
         let phase = (index + i * 3) % SINE_TABLE.len();
         let dx = SINE_TABLE[phase];
-        // Vertical wave uses a different phase offset.
         let vy_phase = (index + i * 5) % SINE_TABLE.len();
         let dy = SINE_TABLE[vy_phase] / 2;
 
         let x = cx as i16 + base_x + dx;
         let y = (area.y + area.height / 2) as i16 + base_y + dy;
 
-        // Clamp to the flock area bounds.
         if x >= area.x as i16
             && x < (area.x + area.width) as i16
             && y >= area.y as i16

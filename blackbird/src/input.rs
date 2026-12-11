@@ -38,7 +38,6 @@ pub(crate) enum Handled {
     No,
 }
 
-/// Handles a key press.
 pub(crate) fn handle_key(app: &mut App, key: &KeyEvent) {
     if let Some(action) = action_for(app.key_context(), key) {
         dispatch(app, action);
@@ -262,7 +261,6 @@ fn press_view(app: &mut App, id: ViewId, area: Rect, x: u16, y: u16) {
     }
 }
 
-/// Continues `drag` with the cursor at `(x, y)`.
 fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
     match drag {
         Drag::Scrub => {
@@ -319,7 +317,6 @@ fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
     }
 }
 
-/// Resolves `drag` on release.
 fn end_drag(app: &mut App, drag: Drag) {
     match drag {
         Drag::Scrub => {
@@ -353,7 +350,6 @@ pub(crate) fn scroll(app: &mut App, x: u16, y: u16, delta: i32) {
         // The resize handles overlap the components' edges; the wheel
         // scrolls the component beneath them.
         Some(Target::SidebarComponent(_) | Target::SidebarBoundary(_) | Target::SidebarBorder) => {
-            // The component under the cursor takes focus.
             match app
                 .layout
                 .sidebar_components
@@ -399,7 +395,7 @@ pub(crate) struct Wheel {
 }
 
 impl Wheel {
-    /// Handles `event`: wheel events are accumulated, and anything else
+    /// Handles `mouse`: wheel events are accumulated, and anything else
     /// first flushes the accumulated scroll and is then handled.
     pub fn handle(&mut self, app: &mut App, mouse: &MouseEvent) {
         let delta = match mouse.kind {
@@ -503,7 +499,6 @@ mod tests {
         app.library.refresh(&app.logic, app.config.shared_layout());
     }
 
-    /// Configures the sidebar's components.
     fn set_components(app: &mut App, components: &[SidebarComponent]) {
         app.config.sidebar_mut().set_components(components.to_vec());
     }

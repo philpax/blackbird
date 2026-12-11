@@ -13,13 +13,13 @@ id_type! {
 /// Two tracks are equal if they have the same ID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
-    /// The track ID.
+    /// The server's ID for the track, which alone determines equality.
     pub id: TrackId,
     /// The track title.
     pub title: SmolStr,
-    /// The track artist.
+    /// The track artist, absent if the server reports it as unknown.
     pub artist: Option<SmolStr>,
-    /// The track number.
+    /// The track number within its disc.
     pub track: Option<u32>,
     /// The release year.
     pub year: Option<i32>,
@@ -29,11 +29,12 @@ pub struct Track {
     pub duration: Option<u32>,
     /// The disc number.
     pub disc_number: Option<u32>,
-    /// The album ID.
+    /// The ID of the album that the track belongs to, if any.
     pub album_id: Option<AlbumId>,
     /// Whether the track is starred.
     pub starred: bool,
-    /// The number of times this track has been played.
+    /// The number of times the track has been played, as reported by the
+    /// server.
     pub play_count: Option<u64>,
     /// ReplayGain metadata, if provided by the server.
     pub replay_gain: Option<bs::ReplayGain>,

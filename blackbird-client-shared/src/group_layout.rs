@@ -43,12 +43,10 @@ impl GroupLayout {
         Self::new(items.iter().map(line_count))
     }
 
-    /// The number of items.
     pub fn len(&self) -> usize {
         self.starts.len() - 1
     }
 
-    /// Whether there are no items.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

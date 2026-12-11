@@ -13,7 +13,8 @@ use std::borrow::Cow;
 /// Takes an iterator of (label, line_count) pairs for each group/entry, and
 /// returns a list of (label, row) pairs, where `row` is the indicator row at
 /// which the label's section starts. Labels closer together than one row
-/// are merged, keeping the label with the most entries.
+/// are merged, keeping the label with the most entries. Entries with an empty
+/// label take up rows but get no label.
 pub fn compute_positions<'a>(
     entries: impl Iterator<Item = (Cow<'a, str>, usize)>,
     visible_height: usize,
@@ -21,7 +22,6 @@ pub fn compute_positions<'a>(
     if visible_height == 0 {
         return Vec::new();
     }
-    // Collect label positions with counts for clustering.
     let mut label_positions: Vec<(String, f32, usize)> = Vec::new();
     let mut current_line = 0usize;
     let mut last_label: Option<String> = None;
@@ -34,7 +34,6 @@ pub fn compute_positions<'a>(
     }
 
     for (label, line_count) in entries {
-        // Skip empty labels (e.g. sort modes without meaningful categories).
         if label.is_empty() {
             current_line += line_count;
             continue;
@@ -47,7 +46,6 @@ pub fn compute_positions<'a>(
             label_positions.push((label_upper.clone(), fraction, 1));
             last_label = Some(label_upper);
         } else if let Some(last) = label_positions.last_mut() {
-            // Increment count for clustering (prefer labels with more entries).
             last.2 += 1;
         }
 
@@ -73,7 +71,6 @@ fn cluster_labels(positions: Vec<(String, f32, usize)>, threshold: f32) -> Vec<(
     while i < positions.len() {
         let mut cluster_end = i + 1;
 
-        // Find all labels within threshold distance.
         while cluster_end < positions.len() {
             let distance = positions[cluster_end].1 - positions[i].1;
             if distance >= threshold {
@@ -82,7 +79,6 @@ fn cluster_labels(positions: Vec<(String, f32, usize)>, threshold: f32) -> Vec<(
             cluster_end += 1;
         }
 
-        // Select the label with the highest count in this cluster.
         let best = positions[i..cluster_end]
             .iter()
             .max_by_key(|(_, _, count)| count)

@@ -213,24 +213,19 @@ fn fuzzy_match(a: &str, b: &str) -> f64 {
     let a_lower = a.to_lowercase();
     let b_lower = b.to_lowercase();
 
-    // Exact match gets highest score.
     if a_lower == b_lower {
         return 1.0;
     }
 
-    // Check if one string contains the other.
     if a_lower.contains(&b_lower) || b_lower.contains(&a_lower) {
         return 0.8;
     }
 
-    // Calculate Jaro-Winkler similarity.
     let jaro = jaro_similarity(&a_lower, &b_lower);
     let winkler = winkler_similarity(&a_lower, &b_lower, jaro);
 
-    // Also check for word-level matches.
     let word_similarity = word_based_similarity(&a_lower, &b_lower);
 
-    // Return the maximum of the different similarity measures.
     winkler.max(word_similarity)
 }
 
@@ -347,9 +342,9 @@ fn strip_album_parentheses(album_name: &str) -> String {
     album_name.to_string()
 }
 
-/// Removes common superfluous words from album names.
-/// Only removes whole words to avoid partial matches.
-/// For example: "Album Name Deluxe Edition" becomes "Album Name".
+/// Removes common superfluous words from a lowercased album name. Only whole
+/// words are removed, so "album name deluxe edition" becomes "album name",
+/// but "editionary" is left alone.
 fn strip_superfluous_words(album_name: &str) -> String {
     const SUPERFLUOUS_WORDS: &[&str] = &[
         "edition",
@@ -418,8 +413,8 @@ fn strip_superfluous_words(album_name: &str) -> String {
         .join(" ")
 }
 
-/// Normalizes album names by removing parentheses and superfluous words.
-/// This is the main function to use for album name processing.
+/// Lowercases an album name and removes its trailing parenthesized content
+/// and superfluous words.
 fn normalize_album_name(album_name: &str) -> String {
     let lowercased = album_name.to_lowercase();
     let stripped = strip_album_parentheses(&lowercased);
@@ -432,7 +427,6 @@ mod tests {
 
     #[test]
     fn test_strip_album_parentheses() {
-        // Basic cases.
         assert_eq!(
             strip_album_parentheses("Visions (2017 Remaster)"),
             "Visions"
@@ -443,7 +437,6 @@ mod tests {
         );
         assert_eq!(strip_album_parentheses("Test (2023)"), "Test");
 
-        // Cases that should now be stripped.
         assert_eq!(strip_album_parentheses("Album Name"), "Album Name");
         assert_eq!(strip_album_parentheses("Album (Name)"), "Album");
         assert_eq!(
@@ -455,19 +448,16 @@ mod tests {
             "Album Name (Remaster) - Bonus"
         );
 
-        // Edge cases.
         assert_eq!(strip_album_parentheses(""), "");
         assert_eq!(strip_album_parentheses("(Remaster)"), "");
         assert_eq!(strip_album_parentheses("Album Name ()"), "Album Name");
         assert_eq!(strip_album_parentheses("Album Name ( )"), "Album Name");
 
-        // Multiple spaces.
         assert_eq!(
             strip_album_parentheses("Album Name   (Remaster)   "),
             "Album Name"
         );
 
-        // Unbalanced parentheses.
         assert_eq!(
             strip_album_parentheses("Album Name (Remaster"),
             "Album Name (Remaster"
@@ -480,13 +470,12 @@ mod tests {
 
     #[test]
     fn test_strip_superfluous_words() {
-        // Single word removals.
         assert_eq!(strip_superfluous_words("album name edition"), "album name");
         assert_eq!(strip_superfluous_words("album name ep"), "album name");
         assert_eq!(strip_superfluous_words("album name deluxe"), "album name");
         assert_eq!(strip_superfluous_words("album name remaster"), "album name");
 
-        // Multi-word phrase removals (these should no longer work since we simplified).
+        // Only single words are removed, so multi-word phrases stay.
         assert_eq!(
             strip_superfluous_words("album name greatest hits"),
             "album name greatest hits"
@@ -500,7 +489,6 @@ mod tests {
             "album name radio edit"
         );
 
-        // Mixed cases.
         assert_eq!(
             strip_superfluous_words("album name deluxe edition remaster"),
             "album name"
@@ -510,21 +498,18 @@ mod tests {
             "album name greatest hits"
         );
 
-        // Cases that should NOT be changed.
         assert_eq!(strip_superfluous_words("album name"), "album name");
-        assert_eq!(strip_superfluous_words("replace"), "replace"); // Should not become "rlace"
-        assert_eq!(strip_superfluous_words("editionary"), "editionary"); // Should not become "ary"
+        assert_eq!(strip_superfluous_words("replace"), "replace"); // Not "rlace": only whole words are removed.
+        assert_eq!(strip_superfluous_words("editionary"), "editionary"); // Not "ary".
         assert_eq!(strip_superfluous_words("my ep collection"), "my collection");
 
-        // Edge cases.
         assert_eq!(strip_superfluous_words(""), "");
         assert_eq!(strip_superfluous_words("edition"), "");
         assert_eq!(strip_superfluous_words("   edition   "), "");
         assert_eq!(strip_superfluous_words("edition album"), "album");
 
-        // Case sensitivity (now expects lowercase input).
-        assert_eq!(strip_superfluous_words("album name edition"), "album name"); // Lowercase input
-        assert_eq!(strip_superfluous_words("album name edition"), "album name"); // Lowercase input
-        assert_eq!(strip_superfluous_words("album name edition"), "album name"); // Lowercase input
+        assert_eq!(strip_superfluous_words("album name edition"), "album name");
+        assert_eq!(strip_superfluous_words("album name edition"), "album name");
+        assert_eq!(strip_superfluous_words("album name edition"), "album name");
     }
 }

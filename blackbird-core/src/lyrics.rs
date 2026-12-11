@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use blackbird_subsonic as bs;
 
-/// The lyrics of a track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lyrics {
     /// Whether the lines are timed, so that the current line can follow
@@ -12,7 +11,6 @@ pub struct Lyrics {
     pub lines: Vec<LyricLine>,
 }
 
-/// A line of lyrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LyricLine {
     /// When the line is sung, with the server's offset for the lyrics

@@ -7,7 +7,6 @@ use blackbird_subsonic::StarTarget;
 use blackbird_test_support::{MockServer, Request, block_on};
 use common::client;
 
-/// Each target kind is sent with its own query parameter.
 #[test]
 fn test_star_sends_one_parameter_per_target() {
     let server = MockServer::spawn();
@@ -28,7 +27,6 @@ fn test_star_sends_one_parameter_per_target() {
     }
 }
 
-/// Unstarring nothing succeeds without contacting the server.
 #[test]
 fn test_unstar_nothing_sends_no_request() {
     let server = MockServer::spawn();

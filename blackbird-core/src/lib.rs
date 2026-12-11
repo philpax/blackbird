@@ -341,9 +341,6 @@ impl Logic {
             .build()
             .expect("the async runtime should start");
 
-        // Create the broadcast channel for playback events. The playback thread
-        // is created later (after a successful server connection), but
-        // subscribers need to exist from startup.
         let (playback_event_tx, playback_to_logic_rx) =
             tokio::sync::broadcast::channel::<PlaybackToLogicMessage>(100);
 
@@ -513,10 +510,10 @@ impl Logic {
         self.send_to_playback(LogicToPlaybackMessage::TogglePlayback);
     }
 
-    /// `stop()` drops the loaded track on the playback thread, so play or
-    /// toggle while stopped has nothing to unpause and stays silent.
-    /// Reschedule the queued current track so it plays again. Returns `true`
-    /// when a resume was scheduled.
+    /// Reschedules the queued current track if playback is stopped. Stopping
+    /// drops the loaded track on the playback thread, so a play or toggle
+    /// while stopped would have nothing to unpause. Returns `true` if the
+    /// request was handled here.
     fn resume_after_stop(&self) -> bool {
         if self.get_playback_state() != PlaybackState::Stopped {
             return false;
@@ -994,8 +991,8 @@ impl Logic {
         st.library.groups[next_group_idx].cover_art_id.clone()
     }
 
-    /// Get cover art IDs for the albums within a few albums either side of
-    /// the next track's album, excluding that album itself (which
+    /// Returns the cover art IDs of the albums within a few albums either side
+    /// of the next track's album, excluding that album itself (which
     /// [`get_next_track_cover_art_id`](Self::get_next_track_cover_art_id)
     /// covers). Returns an empty vector if there is no next track or if the
     /// library is not populated.
@@ -1084,7 +1081,6 @@ impl Logic {
             *st = st.for_new_server();
         }
 
-        // Re-fetch the library without restoring a track.
         self.initial_fetch(None);
     }
 
@@ -1099,7 +1095,6 @@ impl Logic {
         self.spawn(run.run(restore));
     }
 
-    /// Runs `task` on the async runtime.
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         drop(self.runtime.spawn(task));
     }
@@ -1496,47 +1491,31 @@ mod tests {
             extensions
         };
 
-        // Unknown extensions → fall back to getSimilarSongs.
         assert_eq!(
             similar_endpoint_for(&ServerExtensions::default()),
             SimilarEndpoint::SimilarSongs
         );
 
-        // No extensions → getSimilarSongs.
         assert_eq!(
             similar_endpoint_for(&advertising(&[])),
             SimilarEndpoint::SimilarSongs
         );
 
-        // Unrelated extensions → still getSimilarSongs.
         assert_eq!(
             similar_endpoint_for(&advertising(&["lyrics", "artwork"])),
             SimilarEndpoint::SimilarSongs
         );
 
-        // Advertising sonicSimilarity → getSonicSimilarTracks.
         assert_eq!(
             similar_endpoint_for(&advertising(&["lyrics", SONIC_SIMILARITY_EXTENSION])),
             SimilarEndpoint::SonicSimilarTracks
         );
     }
 
-    // ── Similar-songs dispatch through Logic ──────────────────────────────
-    //
-    // Belt-and-braces: the endpoint *selection* is already pinned by
-    // `test_similar_endpoint_selection_by_capability` and the client *parse*
-    // paths by the subsonic integration tests. These tests additionally drive
-    // the full `Logic::request_similar_songs` dispatch against a mock server
-    // and assert that the endpoint that actually gets hit matches the
-    // extension advertised in state.
-    //
-    // The Logic's initial fetch also hits the server; `ping` isn't stubbed,
-    // so the fetch fails at its first request without touching the injected
-    // extensions.
-
-    /// Builds a Logic against a mock server that answers only `endpoint`,
-    /// with `fields`, injects the given extensions into state, and returns
-    /// (logic, similar-songs receiver, server).
+    /// Builds a `Logic` against a mock server that answers only `endpoint`,
+    /// with `fields`, and injects the given extensions into its state. The
+    /// initial fetch fails at `ping`, which isn't stubbed, so it never
+    /// overwrites the injected extensions.
     fn logic_with_extensions(
         extensions: Vec<bs::OpenSubsonicExtension>,
         endpoint: &str,
@@ -1555,7 +1534,6 @@ mod tests {
 
     #[test]
     fn test_request_similar_songs_dispatches_to_advertised_endpoint() {
-        // sonicSimilarity advertised → getSonicSimilarTracks.
         let (logic, rx, server) = logic_with_extensions(
             vec![extension("sonicSimilarity")],
             "getSonicSimilarTracks",
@@ -1575,7 +1553,7 @@ mod tests {
 
     #[test]
     fn test_request_similar_songs_falls_back_without_extension() {
-        // No sonicSimilarity → getSimilarSongs, which takes the song's ID.
+        // `getSimilarSongs` takes the song's ID, rather than the artist's.
         let (logic, rx, server) = logic_with_extensions(
             vec![],
             "getSimilarSongs",

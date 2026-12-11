@@ -202,8 +202,8 @@ pub(crate) fn release(st: &mut AppState) {
     }
 }
 
-/// Recomputes the queue ordering on a mutable `AppState` reference.
-/// Useful when the state write lock is already held (e.g. during `initial_fetch`).
+/// Recomputes the queue ordering for the current mode, positioned at
+/// `current_track`, or at the playing track if that is `None`.
 ///
 /// The gapless next track may no longer follow the current one afterwards;
 /// callers that have a playback thread must invalidate it.
@@ -249,8 +249,9 @@ impl Logic {
         false
     }
 
-    /// Moves on from a track that ended. Repeating one track needs nothing
-    /// special: its queue is that track alone, which wraps to itself.
+    /// Moves on to the next track, e.g. when one ends. Repeating one track
+    /// needs nothing special: its queue is that track alone, which wraps to
+    /// itself.
     pub(super) fn schedule_next_track(&self) {
         if !self.can_play() {
             return;
@@ -506,7 +507,7 @@ impl Logic {
         }
     }
 
-    /// Play `track_id`, optionally re-anchoring the queue on it.
+    /// Plays `track_id`, optionally re-anchoring the queue on it.
     ///
     /// `pick` selects how the request relates to the current queue:
     ///
@@ -555,7 +556,6 @@ fn compute_full_ordering(
         PlaybackMode::Sequential => library.track_ids.clone(),
 
         PlaybackMode::RepeatOne => {
-            // The current track, or an empty queue if nothing is playing.
             let track = current_track.cloned();
             match track {
                 Some(t) => vec![t],
@@ -564,7 +564,6 @@ fn compute_full_ordering(
         }
 
         PlaybackMode::GroupRepeat => {
-            // All tracks in the current track's group, or empty if nothing playing.
             let Some(tid) = current_track else {
                 return vec![];
             };
@@ -595,7 +594,6 @@ fn compute_full_ordering(
         }
 
         PlaybackMode::GroupShuffle => {
-            // Shuffle group indices, then flatten each group's tracks in their natural order.
             let mut group_indices: Vec<usize> = (0..library.groups.len()).collect();
             shuffle_with_seed(&mut group_indices, seeds.groups);
             group_indices
@@ -605,7 +603,6 @@ fn compute_full_ordering(
         }
 
         PlaybackMode::LikedGroupShuffle => {
-            // Same as GroupShuffle but filtered to starred groups.
             let mut group_indices: Vec<usize> = library
                 .groups
                 .iter()
@@ -666,16 +663,14 @@ fn find_previous_group_start(st: &AppState) -> Option<usize> {
     if start_of_current != current_idx {
         Some(start_of_current)
     } else {
-        // Already at the start, so find where the previous group begins.
         let prev_prev_end = scan_to_group_boundary(st, prev_group_end, GroupDirection::Previous)?;
         Some((prev_prev_end + 1) % len)
     }
 }
 
-// Deterministic Fisher–Yates shuffle from a fixed seed. The same seed and
-// input always produce the same permutation, so recomputing the queue
-// against unchanged inputs is stable, while bumping the seed yields a fresh
-// uniform permutation.
+/// Shuffles `slice` deterministically: the same seed and input always produce
+/// the same permutation, so recomputing the queue against unchanged inputs is
+/// stable, while bumping the seed yields a fresh permutation.
 fn shuffle_with_seed<T>(slice: &mut [T], seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     slice.shuffle(&mut rng);
@@ -695,7 +690,7 @@ mod tests {
     fn make_track(idx: usize) -> Track {
         Track {
             title: SmolStr::new(format!("Track {idx}")),
-            starred: idx.is_multiple_of(3), // every 3rd track is starred
+            starred: idx.is_multiple_of(3),
             ..test_support::track(&format!("t{idx}"))
         }
     }
@@ -706,7 +701,7 @@ mod tests {
             artist: SmolStr::new(format!("Artist {g}")),
             sort_artist: SmolStr::new(format!("Artist {g}")),
             tracks: track_ids,
-            starred: g.is_multiple_of(2), // every other group is starred
+            starred: g.is_multiple_of(2),
             ..test_support::group(&format!("album{g}"))
         })
     }
@@ -753,7 +748,6 @@ mod tests {
 
     fn make_queue() -> QueueState {
         let mut q = QueueState::new();
-        // Use fixed seeds for determinism.
         q.set_seeds(SEEDS);
         q
     }
@@ -812,7 +806,6 @@ mod tests {
             queue.seeds(),
             Some(&current),
         );
-        // Should contain only tracks from the same group.
         let group_idx = library.group_index_of(&current).unwrap();
         assert_eq!(ordering, library.groups[group_idx].tracks);
     }

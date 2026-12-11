@@ -2,7 +2,8 @@
 //! styles, the cover art byte cache, lyrics state, the layout of virtualised
 //! lists, media controls, and the small helpers every frontend needs.
 
-/// Volume adjustment step (5%).
+/// How much one volume step changes the volume by, as a fraction of full
+/// volume.
 pub const VOLUME_STEP: f32 = 0.05;
 
 /// Seek step in seconds, for keyboard and media-control seeks alike.
@@ -38,7 +39,6 @@ pub fn cycle<T: Copy + PartialEq>(values: &[T], current: T, direction: Direction
     values[next]
 }
 
-/// Load the application icon as an RGBA image.
 pub fn load_icon() -> image::RgbaImage {
     image::load_from_memory(include_bytes!("../assets/icon.png"))
         .expect("failed to load embedded icon")

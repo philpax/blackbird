@@ -1,3 +1,6 @@
+//! The TUI's drawing: each frame of the screen, drawn from the app's state
+//! into the rects of the frame layout, and the helpers the views share.
+
 pub mod album_art_overlay;
 pub(crate) mod art;
 pub(crate) mod flat_library;
@@ -122,11 +125,10 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     app.palette = Palette::new(&app.config);
     app.layout = FrameLayout::compute(app, size, CellMetrics::measure());
 
-    // Fill the entire terminal with the background colour. A frame drawn in
-    // full (see `needs_full_redraw`) gets a non-default foreground on the
-    // fill: every cell is a space, so it is invisible, but it makes every
-    // cell differ from the default buffer state, so ratatui's diff writes
-    // them all.
+    // A frame drawn in full (see `needs_full_redraw`) gets a non-default
+    // foreground on the background fill: every cell is a space, so it is
+    // invisible, but it makes every cell differ from the default buffer
+    // state, so ratatui's diff writes them all.
     let bg_color = app.palette.colors.general.background;
     let fill_style = if needs_full_redraw(&app.config) {
         Style::default().bg(bg_color).fg(Color::DarkGray)
@@ -264,7 +266,6 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
 
     let line = if let Some(lyrics_line) = lyrics_line {
         let mut spans = Vec::new();
-        // Timestamp prefix, matching the full lyrics panel style.
         if let Some(start) = lyrics_line.start {
             spans.push(Span::styled(
                 format!(" {} ", lyrics::lyric_timestamp(start)),
@@ -290,12 +291,9 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
             .bg(colors.general.background)
             .fg(colors.general.dim),
     );
-    // Use top and bottom borders to visually separate inline lyrics from
-    // the content area above and the help bar below.
     let block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(Style::default().fg(colors.sidebar.lyrics_border));
-    // Clear the area first so library content underneath doesn't bleed through.
     frame.render_widget(Clear, area);
     frame.render_widget(paragraph.block(block), area);
 }
@@ -321,7 +319,7 @@ mod render_tests {
     use super::truncate_to_width;
     use crate::config::AlbumArtProtocol;
 
-    /// Creates a small 4×4 PNG test image (solid red).
+    /// A 40×40 solid red PNG.
     fn test_png() -> Vec<u8> {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_pixel(40, 40, Rgba([255, 0, 0, 255]));
@@ -332,8 +330,8 @@ mod render_tests {
         buf
     }
 
-    /// Creates a PNG with distinct colors per row (vertical gradient).
-    /// 8 rows of distinct colors, each 10 pixels tall × 10 pixels wide.
+    /// An 80×80 PNG of eight horizontal bands of distinct colours, each 10
+    /// pixels tall.
     fn gradient_png() -> Vec<u8> {
         let colors = [
             Rgba([255, 0, 0, 255]),
@@ -385,9 +383,7 @@ mod render_tests {
 
         let buffer = terminal.backend().buffer();
 
-        // The halfblocks protocol renders image data as cell colors.
-        // For a solid red image, cells should have Rgb(255, 0, 0) as fg or bg.
-        // Verify at least one cell in the art area has a non-default color.
+        // The halfblocks protocol renders image data as cell colours.
         let has_color = (0..4u16)
             .flat_map(|y| (0..2u16).map(move |x| (x, y)))
             .any(|(x, y)| {
@@ -424,7 +420,6 @@ mod render_tests {
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        // With the fallback, no image colors should be present.
         let has_color = (0..4u16)
             .flat_map(|y| (0..2u16).map(move |x| (x, y)))
             .any(|(x, y)| {
@@ -445,10 +440,8 @@ mod render_tests {
         let png_bytes = gradient_png();
         let dyn_img = image::load_from_memory(&png_bytes).unwrap();
 
-        // Create a SlicedProtocol sized to 8 cols × 8 rows.
         let sliced = SlicedProtocol::new(&picker, dyn_img, Some(Size::new(8, 8))).unwrap();
 
-        // Render with scroll_offset = 3 (skip first 3 rows of the image).
         let backend = TestBackend::new(20, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -472,7 +465,6 @@ mod render_tests {
             "expected colored cells in scrolled art area"
         );
 
-        // Also render with scroll_offset = 0 and verify it also has content.
         let backend2 = TestBackend::new(20, 10);
         let mut terminal2 = Terminal::new(backend2).unwrap();
         terminal2
@@ -511,20 +503,16 @@ mod render_tests {
     /// including multi-width Unicode characters.
     #[test]
     fn test_truncate_to_width() {
-        // No truncation when already within limit.
         assert_eq!(truncate_to_width("hello", 10), "hello");
 
-        // Truncate ASCII.
         assert_eq!(truncate_to_width("hello", 3), "hel");
 
-        // Zero width returns empty.
         assert_eq!(truncate_to_width("hello", 0), "");
 
         // Multi-width characters (CJK is 2 cells wide).
         assert_eq!(truncate_to_width("你好", 2), "你");
         assert_eq!(truncate_to_width("你好", 4), "你好");
 
-        // Mixed ASCII and multi-width.
         assert_eq!(truncate_to_width("a你b", 3), "a你");
     }
 }

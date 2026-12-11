@@ -6,10 +6,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::fs::write_atomic;
 
-/// Filename of the config file inside the platform config dir.
 pub const CONFIG_FILENAME: &str = "config.toml";
 
-/// Returns the full path to the config file inside the user's config dir.
 pub fn path() -> PathBuf {
     crate::paths::config_dir().join(CONFIG_FILENAME)
 }
@@ -94,12 +92,10 @@ impl ConfigError {
         }
     }
 
-    /// The path of the config file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// What went wrong.
     pub fn kind(&self) -> &ConfigErrorKind {
         &self.kind
     }
@@ -147,7 +143,6 @@ pub enum ConfigErrorKind {
     Write(std::io::Error),
 }
 
-/// Server connection settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Server {

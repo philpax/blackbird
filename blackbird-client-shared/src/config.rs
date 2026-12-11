@@ -97,9 +97,7 @@ impl EnumerableEnum for SidebarComponent {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarPosition {
-    /// Sidebar on the left of the library.
     Left,
-    /// Sidebar on the right of the library.
     #[default]
     Right,
 }
@@ -117,9 +115,6 @@ impl EnumerableEnum for SidebarPosition {
 
 /// Settings for the current-track sidebar.
 ///
-/// The sidebar's existence is controlled by [`Self::enabled`]; [`SidebarPosition`]
-/// only records which side it sits on.
-///
 /// The component list and their proportional heights are private so that
 /// they always stay in step: each component appears at most once, there is
 /// exactly one height per component, and changing the number of components
@@ -127,9 +122,7 @@ impl EnumerableEnum for SidebarPosition {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(from = "SidebarSettingsFile")]
 pub struct SidebarSettings {
-    /// Whether the sidebar is visible.
     pub enabled: bool,
-    /// Which side the sidebar sits on.
     pub position: SidebarPosition,
     /// The ordered list of components shown in the sidebar, top to bottom.
     /// An empty list renders a placeholder.
@@ -211,7 +204,6 @@ fn equal_shares(count: usize) -> Vec<f32> {
     }
     let share = 1.0 / count as f32;
     let mut heights = vec![share; count];
-    // Fold the accumulated rounding error into the last share.
     let sum: f32 = heights.iter().sum();
     heights[count - 1] += 1.0 - sum;
     heights
@@ -256,10 +248,6 @@ impl From<SidebarSettingsFile> for SidebarSettings {
                 .heights
                 .iter()
                 .all(|height| height.is_finite() && *height > 0.0);
-        // A repeated component (as only a hand edit can write) is dropped
-        // with its height, so the remaining heights stay with their
-        // components. The heights are then scaled to fill the sidebar
-        // exactly, whatever proportions the file stated.
         let (components, heights) = if heights_usable {
             let mut pairs: Vec<_> = file.components.into_iter().zip(file.heights).collect();
             dedup_keeping_first(&mut pairs, |&(component, _)| component);
@@ -300,13 +288,11 @@ fn dedup_keeping_first<T>(items: &mut Vec<T>, component: impl Fn(&T) -> SidebarC
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Layout {
-    /// How album art is displayed in the library view.
     pub album_art_style: AlbumArtStyle,
     /// Number of blank rows between albums in the library view.
     pub album_spacing: usize,
     /// Scroll multiplier for mouse wheel scrolling.
     pub scroll_multiplier: f32,
-    /// Settings for the current-track sidebar.
     pub sidebar: SidebarSettings,
 }
 
@@ -331,13 +317,9 @@ impl Default for Layout {
 pub struct Config<L = Layout> {
     /// The colours used to draw the UI.
     pub style: Style,
-    /// Layout configuration for the library and player UI.
     pub layout: L,
-    /// Server connection settings.
     pub server: Server,
-    /// Last playback state, persisted across sessions.
     pub last_playback: LastPlayback,
-    /// Playback-related settings.
     pub playback: Playback,
 }
 
@@ -355,7 +337,6 @@ impl<L> Config<L> {
     }
 }
 
-/// Playback-related settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Playback {
@@ -385,9 +366,7 @@ pub struct LastPlayback {
     pub track_id: Option<TrackId>,
     /// The position within the track, in seconds.
     pub track_position_secs: f64,
-    /// The playback mode that was active.
     pub playback_mode: PlaybackMode,
-    /// The library sort order that was active.
     pub sort_order: SortOrder,
 }
 

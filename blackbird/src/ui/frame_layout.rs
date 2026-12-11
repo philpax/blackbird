@@ -82,14 +82,14 @@ pub(crate) struct SidebarColumn {
     /// The content area the column was carved from, which the border drag
     /// measures the new width against.
     pub content: Rect,
-    /// Whether the sidebar has no components, which the column says.
+    /// Whether the sidebar has no components, in which case the column says
+    /// so.
     pub empty: bool,
 }
 
 /// The settings panel, to the left of the library preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SettingsColumn {
-    /// The settings panel.
     pub rect: Rect,
     /// The column shared by the settings panel and the preview, which the
     /// border drag measures the new width against.
@@ -115,7 +115,6 @@ pub(crate) struct MainView {
 pub(crate) enum Target {
     /// The main panel inside its frame (see [`FrameLayout::panel_inner`]).
     MainPanel,
-    /// The settings panel.
     Settings,
     /// The inline lyrics strip, which is display-only and blocks the library
     /// beneath it.
@@ -139,7 +138,6 @@ pub(crate) enum Target {
     AlbumInfo,
     Transport(TransportButton),
     PlaybackModeLabel,
-    /// A help bar entry.
     HelpItem(Action),
     /// Anywhere outside the open playback mode dropdown.
     DismissDropdown,
@@ -202,7 +200,6 @@ pub(crate) struct FrameLayout {
     pub dropdown: Option<Dropdown>,
     /// The album art overlay, when open.
     pub overlay: Option<Rect>,
-    /// The quit dialog, when open.
     pub quit_dialog: Option<Rect>,
     pub help_bar: HelpBar,
     /// The clickable regions, bottom to top.
@@ -283,7 +280,6 @@ impl FrameLayout {
             content => content,
         };
 
-        // Inline lyrics cut into the bottom of the library, not over it.
         let mut inline_lyrics = None;
         if !is_loading
             && content.shows_library()
@@ -423,7 +419,6 @@ impl FrameLayout {
             }
         }
         if let Some(settings) = self.settings {
-            // The drag band is the drawn border plus the column right of it.
             let border = Rect {
                 x: settings.rect.right().saturating_sub(1),
                 width: 2,

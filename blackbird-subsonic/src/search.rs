@@ -9,17 +9,18 @@ pub struct Search3Request {
     pub query: String,
     /// The maximum number of artists to return.
     pub artist_count: Option<u32>,
-    /// The search result offset for artists. Used for paging.
+    /// The number of artists to skip, for paging.
     pub artist_offset: Option<u32>,
     /// The maximum number of albums to return.
     pub album_count: Option<u32>,
-    /// The search result offset for albums. Used for paging.
+    /// The number of albums to skip, for paging.
     pub album_offset: Option<u32>,
     /// The maximum number of songs to return.
     pub song_count: Option<u32>,
-    /// The search result offset for songs. Used for paging.
+    /// The number of songs to skip, for paging.
     pub song_offset: Option<u32>,
-    /// The ID of the music folder to return results from.
+    /// The ID of the music folder to return results from, or all folders if
+    /// absent.
     pub music_folder_id: Option<u32>,
 }
 
@@ -38,7 +39,6 @@ pub struct Search3Response {
     pub song: Vec<Child>,
 }
 
-/// Search-related functionality.
 impl Client {
     /// Search for artists, albums, and songs, organised by ID3 tags.
     ///

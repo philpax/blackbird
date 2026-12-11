@@ -98,12 +98,8 @@ pub struct CoverArtCache {
     /// overlay.
     grids: DerivedCache<GridKey, ArtColorGrid>,
 
-    // ── Image protocol (graphics protocol) caches ──────────────────────────
-    /// The terminal graphics protocol picker, set via [`set_picker`].
-    /// `None` when `AlbumArtProtocol::Halfblock` is configured, disabling
-    /// all protocol-based rendering.
-    ///
-    /// [`set_picker`]: CoverArtCache::set_picker
+    /// The terminal graphics protocol picker, or `None` when the art is
+    /// drawn as colour grids, which disables all protocol-based rendering.
     protocol_picker: Option<Picker>,
     /// Fixed-size protocols for the now-playing thumbnail, library
     /// thumbnails, and the overlay.
@@ -149,14 +145,13 @@ impl CoverArtCache {
         }
     }
 
-    /// Sets the graphics protocol picker, enabling image-protocol rendering.
-    /// Called after terminal setup in `main.rs`. Pass `None` to disable
-    /// protocol-based rendering (used when `AlbumArtProtocol::Halfblock`).
+    /// Sets the graphics protocol picker. `None` disables protocol-based
+    /// rendering.
     pub fn set_picker(&mut self, picker: Option<Picker>) {
         self.protocol_picker = picker;
     }
 
-    /// Start a new demand frame in the underlying cache, and reset the set
+    /// Starts a new demand frame in the underlying cache, and reset the set
     /// of protocols considered visible. Call once at the start of each draw;
     /// the art getters then rebuild both the demand set and the visible-
     /// protocol set from the art that is actually rendered. Between draws
@@ -169,7 +164,8 @@ impl CoverArtCache {
     }
 
     /// Reconciles the underlying cache against the current demand (fetches,
-    /// eviction, prefetch) and drains completed color/grid computations.
+    /// eviction, and prefetch) and drains completed colour grid and protocol
+    /// computations.
     /// Returns `true` if any visual state changed.
     pub fn update(&mut self, logic: &Logic) -> bool {
         let result = self.inner.update(logic);
@@ -223,7 +219,7 @@ impl CoverArtCache {
         (!self.pending_deletes.is_empty()).then(|| mem::take(&mut self.pending_deletes))
     }
 
-    /// Record a `Nearby` demand for library-resolution art: albums just
+    /// Records a `Nearby` demand for library-resolution art: albums just
     /// outside the viewport, kept warm so scrolling doesn't flash
     /// placeholder art.
     pub fn demand_nearby(&mut self, cover_art_id: Option<&CoverArtId>) {
@@ -289,7 +285,6 @@ impl CoverArtCache {
         (grid, lookup.stale || loading)
     }
 
-    /// Populate the background prefetch queue with cover art IDs.
     pub fn populate_prefetch_queue(&mut self, cover_art_ids: Vec<CoverArtId>) {
         self.inner.populate_prefetch_queue(cover_art_ids);
     }
@@ -750,9 +745,9 @@ mod tests {
         assert!(cache.sliced.ids.is_empty());
     }
 
-    /// Verifies that the `ratatui-image` dependency can decode images with the
-    /// workspace's enabled image formats (jpeg, png, webp, gif) — feature
-    /// unification must provide these formats since `image-defaults` is disabled.
+    /// The `ratatui-image` dependency can decode images with the workspace's
+    /// enabled image formats (jpeg, png, webp, and gif): feature unification
+    /// must provide these formats, as `image-defaults` is disabled.
     #[test]
     fn test_dependency_image_format_unification() {
         let picker = Picker::halfblocks();
@@ -762,12 +757,10 @@ mod tests {
         let protocol = picker
             .new_protocol(dyn_img, size, Resize::Fit(None))
             .expect("failed to create protocol from test image");
-        // Just verify it was created — the variant depends on the picker's protocol type.
         let _ = protocol.size();
     }
 
-    /// Verifies that protocol getters are disabled when no picker is
-    /// configured (Halfblock mode or before `set_picker` is called).
+    /// The protocol getters return nothing when no picker is configured.
     #[test]
     fn test_no_picker_disables_protocols() {
         let (_tx, rx) = mpsc::channel::<CoverArt>();
@@ -783,8 +776,8 @@ mod tests {
         assert!(cache.sliced_protocol(Some(&id), Size::new(2, 2)).is_none());
     }
 
-    /// Verifies that non-square art is scaled to fit the slot and centered
-    /// on both axes, with transparent letterbox padding.
+    /// Non-square art is scaled to fit the slot and centered on both axes,
+    /// with transparent letterbox padding.
     #[test]
     fn test_decode_centered_letterboxes_non_square() {
         // 4×2 cells at a 10×20 font is a 40×40 pixel target.

@@ -81,7 +81,6 @@ impl LibraryEntry {
         }
     }
 
-    /// Returns the track ID of the entry, if it is a track.
     pub fn track_id(&self) -> Option<&TrackId> {
         match self {
             LibraryEntry::Track { id, .. } => Some(id),
@@ -133,7 +132,6 @@ fn assemble(
         result.push(header);
         result.extend(tracks);
 
-        // In BelowAlbum mode, pad short groups so the art is fully visible.
         if album_art_style == AlbumArtStyle::BelowAlbum && track_count < LARGE_ART_TERM_ROWS {
             result.extend((track_count..LARGE_ART_TERM_ROWS).map(|art_row_index| {
                 LibraryEntry::GroupSpacer {
@@ -143,7 +141,6 @@ fn assemble(
             }));
         }
 
-        // Gaps go between albums, not after the last one.
         if group_index + 1 < group_count {
             result.extend((0..album_spacing).map(|_| LibraryEntry::AlbumGap));
         }
@@ -305,7 +302,8 @@ impl FlatLibrary {
         self.lines.start_of(index)
     }
 
-    /// The entry `line` belongs to, with the line of the entry it is.
+    /// The entry `line` belongs to, with the offset of `line` within the
+    /// entry.
     pub fn entry_at_line(&self, line: usize) -> Option<(usize, usize)> {
         self.lines.item_at(line)
     }

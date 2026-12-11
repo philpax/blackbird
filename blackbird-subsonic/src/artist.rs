@@ -8,23 +8,25 @@ pub struct ArtistID3 {
     pub id: String,
     /// The name of the artist.
     pub name: String,
-    /// The cover art of the artist.
+    /// The ID to fetch the artist's cover art with, via `getCoverArt`.
     pub cover_art: Option<String>,
-    /// The artist image url.
+    /// The URL of an image of the artist.
     pub artist_image_url: Option<String>,
     /// The album count of the artist. Optional in the OpenSubsonic
     /// specification, so servers may omit it.
     #[serde(default)]
     pub album_count: Option<u32>,
-    /// The date the artist was starred. [ISO 8601].
+    /// When the user starred the artist, as an ISO 8601 timestamp. Absent if
+    /// the artist isn't starred.
     pub starred: Option<String>,
-    /// The artist MusicBrainzID.
+    /// The artist's MusicBrainz ID.
     #[serde(default)]
     pub music_brainz_id: Option<String>,
     /// The artist sort name.
     #[serde(default)]
     pub sort_name: Option<String>,
-    /// The list of all roles this artist has in the library.
+    /// The roles this artist has anywhere in the library (OpenSubsonic), e.g.
+    /// `albumartist` or `composer`. Empty if the server doesn't report them.
     #[serde(default)]
     pub roles: Vec<String>,
 }

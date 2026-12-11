@@ -51,10 +51,8 @@ use tracing_subscriber::{
 };
 
 fn main() -> anyhow::Result<()> {
-    // Logs go to a buffer the log panel shows, rather than to stdout.
     let log_buffer = LogBuffer::new();
 
-    // Also log to a file for debugging (especially shutdown issues).
     let log_dir = paths::data_dir();
     fs::create_dir_all(&log_dir)?;
     let log_file = File::create(log_dir.join("blackbird.log"))?;
@@ -83,7 +81,8 @@ fn main() -> anyhow::Result<()> {
         library_cache_dir: Some(paths::library_cache_dir()),
     });
 
-    // Initialize media controls (MPRIS on Linux, SMTC on Windows) for global playback keys.
+    // The OS's media controls (MPRIS on Linux, SMTC on Windows) deliver the
+    // global playback keys.
     #[cfg(feature = "media-controls")]
     let mut media_controls = blackbird_client_shared::controls::Controls::new(
         logic.subscribe_to_playback_events(),
@@ -92,8 +91,6 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| tracing::warn!("failed to initialize media controls: {e}"))
     .ok();
 
-    // Without a disk cache, cover art is still shown; it is just fetched
-    // again in each session.
     let cover_art_cache_dir = cover_art_cache::create_disk_cache_dir(paths::album_art_cache_dir())
         .map_err(|e| tracing::error!("failed to {e}; cover art isn't cached on disk"))
         .ok();
@@ -127,11 +124,10 @@ fn main() -> anyhow::Result<()> {
 
     app.save();
 
-    // Drop app first to shut down playback before media controls cleanup.
     drop(app);
 
-    // Controls cleanup can block when the GLib main context is not being iterated.
-    // Let process exit handle it instead.
+    // The controls' cleanup can block when the GLib main context is not
+    // being iterated, so the process exit cleans them up instead.
     #[cfg(feature = "media-controls")]
     mem::forget(media_controls);
 
@@ -304,7 +300,6 @@ fn run_app(
 ) -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
     let mut last_full_redraw = Instant::now();
-    // The title the terminal shows, which is only rewritten when it changes.
     let mut title = None;
 
     /// Interval between full terminal redraws to repair damage from
@@ -313,13 +308,9 @@ fn run_app(
 
     loop {
         if app.needs_redraw {
-            // Periodically invalidate the diff buffer so the next draw
-            // rewrites every cell, repairing any terminal corruption
-            // caused by external library output (e.g. glib warnings).
-            // Unlike `terminal.clear()`, this doesn't send a clear
-            // escape sequence, so there's no visible flicker. Some
-            // configurations need every frame redrawn in full (see
-            // `ui::needs_full_redraw`).
+            // Swapping the buffers invalidates the diff, so the next draw
+            // rewrites every cell. Unlike `terminal.clear()`, this sends no
+            // clear escape sequence, so there is no visible flicker.
             if ui::needs_full_redraw(&app.config)
                 || last_full_redraw.elapsed() >= FULL_REDRAW_INTERVAL
             {
@@ -336,15 +327,11 @@ fn run_app(
                 title = Some(new_title);
             }
         }
-        // Run at the shortest interval anything currently animating asked for,
-        // falling back to the configured tick rate when nothing is animating.
         let frame_interval = app.frame_interval();
         let timeout = frame_interval.saturating_sub(last_tick.elapsed());
         let mut input_arrived = false;
         if poll(timeout)? {
             input_arrived = true;
-            // Drain the queued events in one go, coalescing runs of wheel
-            // events so a fast spin scrolls once rather than per notch.
             let mut wheel = input::Wheel::default();
             let mut next = Some(event::read()?);
             while let Some(evt) = next {

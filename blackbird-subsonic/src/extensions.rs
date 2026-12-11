@@ -14,7 +14,6 @@ pub struct OpenSubsonicExtension {
     pub versions: Vec<u32>,
 }
 
-/// OpenSubsonic extension discovery.
 impl Client {
     /// Query the server for the OpenSubsonic extensions it supports.
     ///

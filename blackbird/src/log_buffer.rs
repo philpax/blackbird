@@ -10,10 +10,8 @@ use std::{
 use tracing::Subscriber;
 use tracing_subscriber::{Layer, layer::Context};
 
-/// Maximum number of log entries to keep in the buffer.
 pub(crate) const MAX_LOG_ENTRIES: usize = 1000;
 
-/// A log entry with level, target, and message.
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub level: tracing::Level,
@@ -34,7 +32,6 @@ pub struct Log {
     pub evicted: usize,
 }
 
-/// Shared log buffer that can be written to by the tracing layer and read by the UI.
 #[derive(Clone)]
 pub struct LogBuffer {
     log: Arc<Mutex<Log>>,
@@ -50,7 +47,7 @@ impl LogBuffer {
         }
     }
 
-    /// Push a new log entry, evicting old entries if the buffer is full.
+    /// Evicts the oldest entry once the buffer holds [`MAX_LOG_ENTRIES`].
     fn push(&self, entry: LogEntry) {
         let mut log = self.lock();
         if log.entries.len() >= MAX_LOG_ENTRIES {
@@ -60,7 +57,6 @@ impl LogBuffer {
         log.entries.push_back(entry);
     }
 
-    /// Get the number of log entries.
     pub fn len(&self) -> usize {
         self.lock().entries.len()
     }
@@ -76,7 +72,6 @@ impl LogBuffer {
     }
 }
 
-/// A tracing layer that writes log messages to a `LogBuffer`.
 pub struct LogBufferLayer {
     buffer: LogBuffer,
 }
@@ -123,7 +118,8 @@ impl EventVisitor {
         let _ = write!(self.fields, " {name}={value:?}");
     }
 
-    /// The message followed by the fields.
+    /// The message followed by the fields, or only the fields, without a
+    /// leading space, when there is no message.
     fn finish(mut self) -> String {
         if self.message.is_empty() {
             return self.fields.trim_start().to_string();

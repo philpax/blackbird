@@ -15,11 +15,11 @@ pub enum ClientError {
     /// The server answered a request for binary data (audio or an image)
     /// with something else, of this MIME type, such as an HTML page.
     UnexpectedContentType(String),
-    /// The server returned an error.
+    /// The server answered with a Subsonic error response.
     SubsonicError {
-        /// The error code.
+        /// The Subsonic error code, e.g. 40 for a wrong username or password.
         code: i32,
-        /// The error message.
+        /// The error message, if the server sent one.
         message: Option<String>,
     },
 }
@@ -83,10 +83,11 @@ pub struct Client {
     pub(crate) client: reqwest::Client,
 }
 impl Client {
-    /// The API version of the client.
+    /// The Subsonic API version that the client reports with every request.
     pub const API_VERSION: &str = "1.16.1";
 
-    /// Create a new client.
+    /// Create a new client. `client_id` identifies the application to the
+    /// server (the Subsonic `c` parameter).
     pub fn new(
         base_url: impl Into<String>,
         username: impl Into<String>,

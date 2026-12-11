@@ -168,7 +168,8 @@ impl EntryRenderContext<'_> {
     }
 }
 
-/// The heart at the end of an entry's line, with the space before it.
+/// The end of an entry's line: the duration and the heart, each with a
+/// space before it.
 fn heart_trail<'a>(
     duration: String,
     duration_color: Color,
@@ -186,8 +187,8 @@ fn heart_trail<'a>(
     ]
 }
 
-/// Renders a single `LibraryEntry` at the given absolute index into its
-/// styled lines. Callers wrap the result in a `ListItem`; the library view
+/// Renders `entry`, at absolute index `i`, into its styled lines. Callers
+/// wrap the result in a `ListItem`; the library view
 /// may first clip lines that are scrolled above the viewport. Art is drawn
 /// over the blank cells reserved for it afterwards.
 fn render_library_entry<'a>(
@@ -208,8 +209,6 @@ fn render_library_entry<'a>(
             starred,
             ..
         } => {
-            // A LeftOfAlbum header leaves the thumbnail's column blank for
-            // the thumbnail drawn over it.
             let lead = || match ctx.art.style {
                 AlbumArtStyle::LeftOfAlbum => ctx.art_lead(ctx.art.thumbnail),
                 AlbumArtStyle::BelowAlbum => Span::raw(" "),
@@ -222,8 +221,6 @@ fn render_library_entry<'a>(
                 ),
             ]);
 
-            // The album name is never dropped; the year and then the date
-            // added give way first.
             let year_style = Style::default().fg(colors.library.album_year);
             let mut segments = SmallVec::new();
             segments.push(Segment::kept(
@@ -280,8 +277,6 @@ fn render_library_entry<'a>(
                 Style::default().fg(colors.library.track_name)
             };
 
-            // The lead: the indent (or the large art's column), the track
-            // number, and the playing indicator.
             let mut lead: Vec<Span<'_>> = Vec::new();
             match ctx.art.style {
                 AlbumArtStyle::LeftOfAlbum => {
@@ -302,8 +297,6 @@ fn render_library_entry<'a>(
                 lead.push(Span::styled(PLAYING_INDICATOR, playing_style));
             }
 
-            // The title is never dropped; the play count and then the track
-            // artist (right-aligned) give way first.
             let mut segments = SmallVec::new();
             segments.push(Segment::kept(1, 0, title.to_string(), title_style));
             if let Some(play_count) = play_count {
@@ -438,7 +431,6 @@ pub struct LibraryState {
 }
 
 impl LibraryState {
-    /// Returns the track ID of the currently selected entry, if it is a track.
     pub fn selected_track_id(&self) -> Option<&TrackId> {
         self.flat.get(self.selected_index)?.track_id()
     }
@@ -665,8 +657,6 @@ impl View for LibraryState {
         let top_line = self.viewport.line();
         let item_offset = self.flat.first_on_screen(top_line);
 
-        // The scrollbar column takes the widest scroll label, and the
-        // scrollbar a column of its own when the labels don't cover it.
         let indicator_width = self.flat.indicator_width().min(area.width);
         let scrollbar = Rect {
             x: area.right() - indicator_width,
@@ -683,8 +673,6 @@ impl View for LibraryState {
         };
         self.drawn = Some(drawn);
 
-        // During a content drag, the underline stays on the row being
-        // dragged over.
         let hovered = self.drag_selected.or_else(|| {
             let (x, y) = cx.mouse?;
             self.hit(x, y)?.hovered(&self.flat)
@@ -697,14 +685,13 @@ impl View for LibraryState {
         let flat = &self.flat;
         let entries = flat.entries();
 
-        // The entries on screen, plus a few partly visible ones below.
         let visible_item_end = flat
             .on_screen(top_line..top_line + visible_height + VISIBLE_BUFFER_LINES)
             .end
             .max(item_offset);
 
-        // Demand art for one page of entries above and below the viewport
-        // at `Nearby` priority, so scrolling doesn't flash placeholder art.
+        // Art is demanded for a page of entries above and below the
+        // viewport, so scrolling doesn't flash placeholder art.
         let nearby =
             flat.on_screen(top_line.saturating_sub(visible_height)..top_line + 2 * visible_height);
         for entry in entries[nearby.start.min(item_offset)..item_offset]
@@ -724,11 +711,11 @@ impl View for LibraryState {
         };
 
         // The scroll offset may point into the middle of the first item (a
-        // 2-line group header). The List can only render whole items, so
-        // clip the lines above the viewport from the first item's text;
-        // scrolling then moves with line precision instead of snapping per
-        // item, and absolute-line positioning (art, mouse mapping) lines up
-        // with the rendered text.
+        // 2-line group header). Ratatui's `List` can only render whole items,
+        // so the lines above the viewport are clipped from the first item's
+        // text; scrolling then moves with line precision instead of snapping
+        // per item, and absolute-line positioning (the art and the mouse)
+        // lines up with the rendered text.
         let partial_lines = top_line.saturating_sub(flat.line_of(item_offset));
         let items: Vec<ListItem> = entries[item_offset..visible_item_end]
             .iter()
@@ -743,12 +730,13 @@ impl View for LibraryState {
             })
             .collect();
 
-        // Rendered without a selection: the items are highlighted by hand,
-        // and a selection would make ratatui scroll to keep it visible,
-        // fighting the viewport.
+        // The list is rendered without a selection: the items are
+        // highlighted by hand, and a selection would make ratatui scroll to
+        // keep it visible, fighting the viewport.
         frame.render_widget(List::new(items), area);
 
-        // Art is drawn over the cells the rows left blank for it.
+        // The art is drawn over the cells the rows left blank for it, so it
+        // must come after the list.
         let placements = art_placements(flat, item_offset..visible_item_end, top_line, area, art);
         draw_art(
             frame,
@@ -934,10 +922,6 @@ mod tests {
 
     static PALETTE: LazyLock<Palette> = LazyLock::new(Palette::default);
 
-    // -----------------------------------------------------------------------
-    // Keeping the selection across library replacements
-    // -----------------------------------------------------------------------
-
     /// Replaces the app's library with the given albums, each an album ID and
     /// its track IDs.
     fn set_library(app: &App, albums: &[(&str, &[&str])]) {
@@ -972,14 +956,12 @@ mod tests {
         let b: Vec<&str> = b_ids.iter().map(String::as_str).collect();
         set_library(app, &[("B", &b)]);
         select_track(app, "b20");
-        // Scroll so that the selection is a few rows down the screen.
         let total = app.library.flat.total_lines();
         app.library.viewport.layout(10, total);
         let line = app.library.flat.line_of(app.library.selected_index) - 3;
         app.library.viewport.set_line(line, total);
         let row = selected_row(app);
 
-        // An album is added before the selection.
         set_library(app, &[("A", &["a1", "a2"]), ("B", &b)]);
         assert!(refresh(app));
 
@@ -1157,9 +1139,9 @@ mod tests {
         assert_eq!(buffer[(x, y)].symbol(), "\u{2580}");
     }
 
-    /// Verifies that library track rendering uses two-pass budgeting: duration
-    /// and heart are always visible, truncation follows priority (artist → play
-    /// count → title), and layout never exceeds `list_width`.
+    /// A track line always shows the duration and the heart, gives up the
+    /// artist, then the play count, and then the title's width as it narrows,
+    /// and never exceeds `list_width`.
     #[test]
     fn test_track_truncation_priority() {
         let entry = LibraryEntry::Track {
@@ -1186,7 +1168,6 @@ mod tests {
                 .any(|s| s.content.as_ref().contains(substr))
         }
 
-        // Wide layout: all elements visible.
         let ctx_wide = make_ctx(200);
         let text = render_library_entry(&entry, 0, &ctx_wide);
         let total_width: usize = text.lines[0].spans.iter().map(|s| s.content.width()).sum();
@@ -1202,7 +1183,6 @@ mod tests {
             "play count should be visible in wide layout"
         );
 
-        // Very narrow: artist and play count dropped, title truncated, duration visible.
         let ctx_narrow = make_ctx(20);
         let text_narrow = render_library_entry(&entry, 0, &ctx_narrow);
         let narrow_width: usize = text_narrow.lines[0]
@@ -1225,7 +1205,6 @@ mod tests {
             "play count should be dropped before title truncation"
         );
 
-        // Medium: play count visible, artist truncated or dropped.
         let ctx_medium = make_ctx(30);
         let text_medium = render_library_entry(&entry, 0, &ctx_medium);
         let medium_width: usize = text_medium.lines[0]
@@ -1239,8 +1218,6 @@ mod tests {
             "duration must always be visible"
         );
 
-        // Truncation priority: at a width where artist fits but play count doesn't,
-        // play count should be dropped while artist remains.
         let entry_pc_artist = LibraryEntry::Track {
             id: TrackId("t".into()),
             title: "Short".into(),
@@ -1254,14 +1231,12 @@ mod tests {
             track_index_in_group: 0,
         };
 
-        // Width tight enough that play count is dropped but artist can fit.
         let ctx_tight = make_ctx(25);
         let text_tight = render_library_entry(&entry_pc_artist, 0, &ctx_tight);
         assert!(
             !has_span(&text_tight, "42"),
             "play count should be dropped in tight layout"
         );
-        // Artist "A" might fit if there's enough room; check it doesn't exceed width.
         let tight_width: usize = text_tight.lines[0]
             .spans
             .iter()
@@ -1270,8 +1245,8 @@ mod tests {
         assert!(tight_width <= 25, "tight layout should not exceed width");
     }
 
-    /// Verifies right-alignment: in a wide layout, padding exists between left
-    /// content and the right-aligned duration/heart.
+    /// In a wide layout, padding separates the left content from the
+    /// right-aligned duration and heart.
     #[test]
     fn test_track_right_alignment() {
         let entry = LibraryEntry::Track {
@@ -1292,29 +1267,24 @@ mod tests {
         let text = render_library_entry(&entry, 0, &ctx);
         let spans = &text.lines[0].spans;
 
-        // Total width should not exceed the list width.
         let total_width: usize = spans.iter().map(|s| s.content.width()).sum();
         assert!(total_width <= 100, "wide layout should not exceed width");
 
-        // Duration and heart must be present.
         let has_duration = spans.iter().any(|s| s.content.as_ref() == "4:05");
         let has_heart = spans.iter().any(|s| s.content.as_ref() == "♥");
         assert!(has_duration, "duration should be present");
         assert!(has_heart, "heart should be present");
 
-        // There should be a padding span (spaces) before the right side.
         let has_padding = spans.iter().any(|s| {
             let content = s.content.as_ref();
             content.len() > 1 && content.chars().all(|c| c == ' ')
         });
         assert!(has_padding, "padding span should exist for right alignment");
 
-        // Artist should be present in this wide layout.
         let has_artist = spans.iter().any(|s| s.content.as_ref() == "Feat");
         assert!(has_artist, "artist should be visible in wide layout");
     }
 
-    /// Edge case: no artist and no play count.
     #[test]
     fn test_track_no_artist_no_play_count() {
         let entry = LibraryEntry::Track {
@@ -1344,25 +1314,19 @@ mod tests {
         );
     }
 
-    /// Verifies that `truncate_to_width` respects display-width limits.
+    /// `truncate_to_width` truncates to a display width, not a character
+    /// count.
     #[test]
     fn test_truncate_to_width_basic() {
         let s = super::super::truncate_to_width;
 
-        // No truncation when already within limit.
         assert_eq!(s("hello", 10), "hello");
-
-        // Truncate ASCII.
         assert_eq!(s("hello", 3), "hel");
-
-        // Zero width returns empty.
         assert_eq!(s("hello", 0), "");
 
-        // Multi-width characters (CJK is 2 cells wide).
+        // CJK characters are two cells wide.
         assert_eq!(s("你好", 2), "你");
         assert_eq!(s("你好", 4), "你好");
-
-        // Mixed ASCII and multi-width.
         assert_eq!(s("a你b", 3), "a你");
     }
 }

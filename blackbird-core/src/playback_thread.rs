@@ -78,7 +78,6 @@ impl PlaybackThreadSendHandle {
     allow(dead_code, reason = "only the audio pipeline reads the payloads")
 )]
 pub(crate) enum LogicToPlaybackMessage {
-    /// Load a track with the specified mode (play or paused at position).
     LoadTrack {
         track: TrackPlayback,
         mode: TrackLoadMode,
@@ -143,15 +142,12 @@ pub enum PlaybackState {
 
 impl Drop for PlaybackThread {
     fn drop(&mut self) {
-        // Send an explicit shutdown message. We can't rely on channel disconnect
-        // because cloned PlaybackThreadSendHandles in tokio tasks keep the
-        // channel open until those tasks complete.
         self.logic_to_playback_tx
             .send(LogicToPlaybackMessage::Shutdown);
-        // Don't join — the underlying audio device cleanup can block while
-        // buffers drain, which stalls the main thread and keeps audio
-        // playing. The process exit will kill the thread and close audio
-        // devices immediately.
+        // The thread isn't joined: the audio device's cleanup can block while
+        // buffers drain, which would stall the main thread and keep audio
+        // playing. Exiting the process kills the thread and closes the audio
+        // device immediately.
     }
 }
 

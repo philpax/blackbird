@@ -178,7 +178,6 @@ impl AppState {
     }
 }
 
-/// A track, and a position within it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackAndPosition {
     pub track_id: TrackId,

@@ -164,14 +164,12 @@ pub struct App {
     channels: Channels,
 
     focused_panel: FocusedPanel,
-    /// The modal layer open over the panels, if any.
     modal: Option<Modal>,
     pub should_quit: bool,
     pub needs_redraw: bool,
     pub mouse_position: Option<(u16, u16)>,
     /// Preview seek ratio while dragging the scrub bar (0.0–1.0).
     pub scrub_preview_ratio: Option<f32>,
-    /// The mouse drag in progress, if any.
     pub drag: Option<Drag>,
     /// The geometry of the most recently drawn frame. Input is hit-tested
     /// against it, so a click acts on what the user saw.
@@ -180,7 +178,6 @@ pub struct App {
     /// config at the start of each frame.
     pub palette: Palette,
 
-    /// The frame intervals requested by whatever is currently animating.
     animations: AnimationRequests,
     /// The zero point for time-based animations.
     started_at: Instant,
@@ -194,7 +191,6 @@ pub struct App {
     pub search: SearchState,
     /// The playing track's lyrics, shown by the lyrics view and inline.
     pub lyrics: LyricsState,
-    /// The sidebar components' views.
     pub sidebar: Sidebar,
     pub logs: LogsState,
     /// The queue panel. The queue sidebar component is another instance of
@@ -320,7 +316,6 @@ impl App {
     }
 
     pub fn tick(&mut self) {
-        // Drop the tick-side animation requests; this tick restates them.
         self.animations.from_tick = None;
 
         let mut changed = false;
@@ -335,15 +330,11 @@ impl App {
             }
         }
 
-        // Each delivery is handled as it arrives, so stale in-flight
-        // responses can't interleave.
         while let Ok(lyrics_data) = self.channels.lyrics_loaded_rx.try_recv() {
             changed = true;
             self.lyrics.on_lyrics_loaded(&lyrics_data);
         }
 
-        // Only results for the current track are accepted, so a stale
-        // response from a previous track is ignored.
         while let Ok(similar_data) = self.channels.similar_songs_loaded_rx.try_recv() {
             changed = true;
             self.sidebar.similar_songs.on_loaded(&similar_data);
@@ -353,7 +344,6 @@ impl App {
             changed = true;
             self.search.refresh(&self.logic);
 
-            // Queue every album's cover art for background prefetching.
             let ids: Vec<_> = self
                 .logic
                 .library()
@@ -377,9 +367,9 @@ impl App {
             changed |= self.resolve_scroll_target();
         }
 
-        // Reload the config from disk once a second if it changed. Not while
-        // settings is open or a resize drag is in progress: their in-memory
-        // changes haven't been saved yet and would be overwritten.
+        // Not while settings is open or a resize drag is in progress: their
+        // in-memory changes haven't been saved yet, and a reload would
+        // overwrite them.
         if self.focused_panel != FocusedPanel::Settings
             && self.drag.is_none()
             && self.last_config_check.elapsed() >= Duration::from_secs(1)
@@ -457,7 +447,6 @@ impl App {
             return false;
         };
         let shown = self.shown_sidebar_components();
-        // Inline lyrics show independently of the sidebar.
         let lyrics_shown =
             shown.contains(&SidebarComponent::Lyrics) || self.config.layout().show_inline_lyrics;
         let similar_shown = shown.contains(&SidebarComponent::SimilarSongs);
@@ -488,7 +477,6 @@ impl App {
         }
     }
 
-    /// The focused sidebar component, if the sidebar has any.
     pub fn focused_sidebar_component(&self) -> Option<SidebarComponent> {
         let components = self.config.sidebar().components();
         components.get(self.sidebar.focused).copied()
@@ -598,12 +586,10 @@ impl App {
         server_changed
     }
 
-    /// The panel with keyboard focus.
     pub fn focus(&self) -> FocusedPanel {
         self.focused_panel
     }
 
-    /// The modal layer open over the panels, if any.
     pub fn modal(&self) -> Option<&Modal> {
         self.modal.as_ref()
     }
@@ -613,7 +599,6 @@ impl App {
         self.modal = Some(modal);
     }
 
-    /// Closes the open modal layer.
     pub fn close_modal(&mut self) {
         self.modal = None;
     }
@@ -680,7 +665,7 @@ impl App {
         }
     }
 
-    /// Toggle the sidebar's visibility (`sidebar.enabled`), saving the
+    /// Toggles the sidebar's visibility (`sidebar.enabled`), saving the
     /// config. Hiding it while it has focus returns focus to the library.
     pub fn toggle_sidebar(&mut self) {
         let sidebar = self.config.sidebar_mut();
@@ -691,7 +676,6 @@ impl App {
         self.save();
     }
 
-    /// The file the config is saved to and reloaded from.
     pub fn config_path(&self) -> &Path {
         &self.config_path
     }
@@ -767,9 +751,6 @@ impl App {
         self.logic.set_volume(vol);
     }
 
-    /// Returns the terminal title.  When a track is playing it includes the
-    /// artist, title, elapsed position and total duration; otherwise just
-    /// `"blackbird"`.
     pub fn terminal_title(&self) -> String {
         let Some(details) = self.logic.get_track_display_details() else {
             return "blackbird".into();

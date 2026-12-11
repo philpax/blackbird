@@ -37,13 +37,11 @@ pub enum SettingsEditMode {
     TextEdit,
     /// Adjusting the HSV components of a color field.
     HsvEdit,
-    /// Rearranging/adding/removing entries in the sidebar component list.
+    /// Rearranging, adding, or removing entries in the sidebar component list.
     /// `armed` is true when an item is selected for manipulation.
     ComponentList { armed: bool },
 }
 
-/// Centrally defined key actions for the TUI.
-///
 /// Keys are mapped to actions per [`KeyContext`] by [`action_for`]; the help
 /// bar dispatches the same actions when an entry is clicked, so a key and its
 /// help-bar entry always do the same thing.
@@ -169,15 +167,12 @@ impl Key {
 
 fn code_label(code: KeyCode) -> SmolStr {
     match code {
-        // Printable non-whitespace characters are already in the correct case.
         KeyCode::Char(c) if !c.is_whitespace() => SmolStr::new(c.to_string()),
         // Everything else (Space, Enter, Esc, PageUp, etc.) uses title case
         // in crossterm's Display impl; lowercase it for the help bar.
         other => other.to_smolstr().to_lowercase().into(),
     }
 }
-
-// ── Keys ─────────────────────────────────────────────────────────
 
 const KEY_QUIT: Key = Key::char('q');
 const KEY_PLAY_PAUSE: Key = Key::char(' ');
@@ -227,8 +222,6 @@ const KEY_CONFIRM_YES: Key = Key::char('y');
 /// Shown as the way to cancel the quit dialog; any key but a confirmation
 /// cancels it.
 const KEY_CONFIRM_NO: Key = Key::char('n');
-
-// ── Binding groups ───────────────────────────────────────────────
 
 /// A group of key bindings that several contexts share.
 type Bindings = &'static [(Key, Action)];
@@ -390,12 +383,9 @@ const QUIT_CONFIRM_KEYS: Bindings = &[
     (KEY_CONFIRM_NO, Action::Back),
 ];
 
-// ── Key maps ─────────────────────────────────────────────────────
-
 /// What a key that no binding matches does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fallback {
-    /// Nothing.
     None,
     /// A character is typed as text ([`Action::Char`]), whatever modifiers
     /// are held.
@@ -421,7 +411,6 @@ impl KeyMap {
         self.groups.iter().flat_map(|group| *group)
     }
 
-    /// Resolves a key event into an action.
     pub(crate) fn action_for(&self, event: &KeyEvent) -> Option<Action> {
         if let Some(&(_, action)) = self.bindings().find(|(key, _)| key.matches(event)) {
             return Some(action);
@@ -444,7 +433,6 @@ impl KeyMap {
     }
 }
 
-/// The key map of `context`.
 pub(crate) fn key_map(context: KeyContext) -> KeyMap {
     match context {
         KeyContext::Library => KeyMap::new(
@@ -468,7 +456,6 @@ pub(crate) fn key_map(context: KeyContext) -> KeyMap {
         ),
         KeyContext::Logs => KeyMap::new(&[LOGS_KEYS, LIST_KEYS, JUMP_KEYS], Fallback::None),
         KeyContext::Search => KeyMap::new(&[SEARCH_KEYS, TEXT_EDIT_KEYS], Fallback::Text),
-        // While a field takes text, letters are text rather than commands.
         KeyContext::Settings(SettingsEditMode::Navigating) => {
             KeyMap::new(&[SETTINGS_COMMON_KEYS, SETTINGS_NAV_KEYS], Fallback::Text)
         }
@@ -488,7 +475,6 @@ pub(crate) fn key_map(context: KeyContext) -> KeyMap {
     }
 }
 
-/// Resolves a key event into an action in `context`.
 pub fn action_for(context: KeyContext, key: &KeyEvent) -> Option<Action> {
     key_map(context).action_for(key)
 }
@@ -511,7 +497,6 @@ pub(crate) fn settings_key() -> SmolStr {
     key_label(KeyContext::Library, Action::Settings)
 }
 
-/// The quit dialog's prompt.
 pub(crate) fn quit_prompt() -> String {
     format!(
         "Quit? {}/{}",
@@ -519,8 +504,6 @@ pub(crate) fn quit_prompt() -> String {
         key_label(KeyContext::QuitConfirm, Action::Back)
     )
 }
-
-// ── Help entries ─────────────────────────────────────────────────
 
 impl Action {
     /// The description shown in the help bar. Returns `None` for actions that
@@ -589,7 +572,6 @@ impl Action {
     }
 }
 
-/// The help bar entries for `context`.
 pub fn help_entries(context: KeyContext) -> &'static [HelpEntry] {
     match context {
         KeyContext::Library => LIBRARY_HELP,
@@ -605,7 +587,6 @@ pub fn help_entries(context: KeyContext) -> &'static [HelpEntry] {
     }
 }
 
-/// Ordered list of entries to show in the library help bar.
 const LIBRARY_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::Quit),
     HelpEntry::Single(Action::PlayPause),
@@ -638,8 +619,6 @@ const LIBRARY_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::Settings),
 ];
 
-/// Ordered list of entries to show in the settings help bar while navigating
-/// (no row is being edited).
 const SETTINGS_HELP: &[HelpEntry] = &[
     HelpEntry::Custom(Action::Back, "close"),
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, Some("nav/adjust")),
@@ -649,16 +628,12 @@ const SETTINGS_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::ResetSection),
 ];
 
-/// Ordered list of entries to show in the settings help bar while editing a
-/// text or numeric field.
 const SETTINGS_HELP_EDITING: &[HelpEntry] = &[
     HelpEntry::Custom(Action::Back, "cancel"),
     HelpEntry::Custom(Action::Select, "confirm"),
     HelpEntry::Single(Action::DeleteChar),
 ];
 
-/// Ordered list of entries to show in the settings help bar while adjusting
-/// the HSV components of a color field.
 const SETTINGS_HELP_HSV: &[HelpEntry] = &[
     HelpEntry::Custom(Action::Back, "cancel"),
     HelpEntry::Custom(Action::Select, "done"),
@@ -667,8 +642,6 @@ const SETTINGS_HELP_HSV: &[HelpEntry] = &[
     HelpEntry::Pair(Action::PageUp, Action::PageDown, Some("jump")),
 ];
 
-/// Ordered list of entries to show in the settings help bar while editing the
-/// sidebar component list, navigating (no item is armed).
 const SETTINGS_HELP_COMPONENT_LIST: &[HelpEntry] = &[
     HelpEntry::Custom(Action::Back, "cancel"),
     HelpEntry::Custom(Action::Select, "select"),
@@ -676,8 +649,6 @@ const SETTINGS_HELP_COMPONENT_LIST: &[HelpEntry] = &[
     HelpEntry::Custom(Action::AddComponent, "add"),
 ];
 
-/// Ordered list of entries to show in the settings help bar while editing the
-/// sidebar component list with an item armed (selected for manipulation).
 const SETTINGS_HELP_COMPONENT_LIST_ARMED: &[HelpEntry] = &[
     HelpEntry::Custom(Action::Back, "deselect"),
     HelpEntry::Custom(Action::Select, "done"),
@@ -685,7 +656,6 @@ const SETTINGS_HELP_COMPONENT_LIST_ARMED: &[HelpEntry] = &[
     HelpEntry::Custom(Action::DeleteChar, "remove"),
 ];
 
-/// Returns the help entries for the settings panel given its editing substate.
 fn settings_help(mode: SettingsEditMode) -> &'static [HelpEntry] {
     match mode {
         SettingsEditMode::Navigating => SETTINGS_HELP,
@@ -701,7 +671,6 @@ fn settings_help(mode: SettingsEditMode) -> &'static [HelpEntry] {
     }
 }
 
-/// Ordered list of entries to show in the search help bar.
 const SEARCH_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::Back),
     HelpEntry::Single(Action::Select),
@@ -709,7 +678,6 @@ const SEARCH_HELP: &[HelpEntry] = &[
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, Some("up/down")),
 ];
 
-/// Ordered list of entries to show in the sidebar help bar.
 const SIDEBAR_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::Back),
     HelpEntry::Single(Action::ToggleSidebar),
@@ -725,7 +693,6 @@ const SIDEBAR_HELP: &[HelpEntry] = &[
     ),
 ];
 
-/// Ordered list of entries to show in the queue help bar.
 const QUEUE_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::Back),
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, Some("up/down")),
@@ -744,33 +711,24 @@ const QUEUE_HELP: &[HelpEntry] = &[
     ),
 ];
 
-/// Ordered list of entries to show in the logs help bar.
 const LOGS_HELP: &[HelpEntry] = &[
     HelpEntry::Single(Action::Back),
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, Some("up/down")),
 ];
 
-/// Ordered list of entries to show in the help bar while the volume is being
-/// adjusted.
 const VOLUME_HELP: &[HelpEntry] = &[
     HelpEntry::Pair(Action::VolumeUp, Action::VolumeDown, Some("volume")),
     HelpEntry::Single(Action::Back),
 ];
 
-/// Ordered list of entries to show in the help bar while the playback mode
-/// dropdown is open.
 const DROPDOWN_HELP: &[HelpEntry] = &[
     HelpEntry::Pair(Action::MoveUp, Action::MoveDown, Some("mode")),
     HelpEntry::Custom(Action::Select, "done"),
     HelpEntry::Single(Action::Back),
 ];
 
-/// Ordered list of entries to show in the help bar while the album art
-/// overlay is open.
 const OVERLAY_HELP: &[HelpEntry] = &[HelpEntry::Single(Action::Back)];
 
-/// Ordered list of entries to show in the help bar while the quit dialog is
-/// open.
 const QUIT_CONFIRM_HELP: &[HelpEntry] = &[
     HelpEntry::Custom(Action::Select, "quit"),
     HelpEntry::Custom(Action::Back, "cancel"),

@@ -148,18 +148,15 @@ impl QueueState {
         }
     }
 
-    /// The full playback ordering for the current mode.
     #[cfg(test)]
     pub fn ordered_tracks(&self) -> &[TrackId] {
         &self.ordered_tracks
     }
 
-    /// The index of the current track within the ordering.
     pub fn current_index(&self) -> usize {
         self.current_index
     }
 
-    /// The number of tracks in the ordering.
     pub fn len(&self) -> usize {
         self.ordered_tracks.len()
     }
@@ -168,7 +165,6 @@ impl QueueState {
         self.ordered_tracks.is_empty()
     }
 
-    /// The track at `index` in the ordering.
     pub fn track_at(&self, index: usize) -> Option<&TrackId> {
         self.ordered_tracks.get(index)
     }
@@ -178,7 +174,6 @@ impl QueueState {
         self.track_at(self.current_index)
     }
 
-    /// The position of `track_id` in the ordering.
     pub fn position_of(&self, track_id: &TrackId) -> Option<usize> {
         self.ordered_tracks.iter().position(|t| t == track_id)
     }
@@ -253,7 +248,6 @@ impl QueueState {
         self.next_index() == Some(0)
     }
 
-    /// The seeds the shuffle modes order the queue with.
     pub fn seeds(&self) -> ShuffleSeeds {
         self.seeds
     }

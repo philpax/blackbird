@@ -36,7 +36,6 @@ impl Logic {
         self.write_state().library.set_loaded(loaded);
     }
 
-    /// Replaces the library with `raw`.
     pub fn replace_library(&self, raw: RawLibrary) {
         self.write_state().library.replace(raw.build(), None);
     }
@@ -54,7 +53,6 @@ impl Logic {
             Some(TrackAndPosition { track_id, position });
     }
 
-    /// Replaces the queue's ordering and position.
     pub fn set_queue_order(&self, tracks: Vec<TrackId>, current_index: usize) {
         self.write_state().queue.set_order(tracks, current_index);
     }

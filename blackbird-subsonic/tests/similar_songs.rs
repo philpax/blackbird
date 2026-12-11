@@ -24,7 +24,6 @@ fn test_get_similar_songs_parses() {
     assert_eq!(songs[0].id, "1");
 }
 
-/// Parses `getSimilarSongs2` responses.
 #[test]
 fn test_get_similar_songs2_parses() {
     let server = MockServer::spawn();
@@ -42,7 +41,6 @@ fn test_get_similar_songs2_parses() {
     assert_eq!(songs[1].title, "Second");
 }
 
-/// `count` is included in the query string when provided.
 #[test]
 fn test_similar_songs_count_parameter() {
     let server = MockServer::spawn();
@@ -56,7 +54,6 @@ fn test_similar_songs_count_parameter() {
     assert!(query.contains("count=17"), "query: {query}");
 }
 
-/// A failed Subsonic response surfaces as `ClientError::SubsonicError`.
 #[test]
 fn test_similar_songs_error_is_subsonic_error() {
     let server = MockServer::spawn();

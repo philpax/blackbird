@@ -106,7 +106,8 @@ mod tests {
         ui::text_input::TextInput,
     };
 
-    /// The frames of [`sample_frames`], as drawn before the palette existed.
+    /// The frames of [`sample_frames`] with the default style, as recorded by
+    /// [`write_default_frames`].
     const DEFAULT_FRAMES: &str = include_str!("testdata/default_frames.txt");
 
     /// A library of two albums whose tracks exercise every part of a track
@@ -213,8 +214,7 @@ mod tests {
         buffer.content().iter().any(|cell| cell.fg == color)
     }
 
-    /// Each colour setting that used to be ignored now colours what it
-    /// names: one per group.
+    /// Each colour setting colours what it names: one setting per group.
     #[test]
     fn wired_colours_change_the_drawn_style() {
         const MARKER: Hsv = [0.5, 1.0, 1.0];
@@ -284,7 +284,7 @@ mod tests {
         .unwrap();
     }
 
-    /// The default style draws exactly the colours it drew before.
+    /// The default style draws exactly the colours in the fixture.
     #[test]
     fn the_default_palette_draws_the_same_colours() {
         pretty_assertions::assert_eq!(sample_frames(), DEFAULT_FRAMES);

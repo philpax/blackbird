@@ -28,7 +28,8 @@ pub struct ReplayGain {
     pub fallback_gain: Option<f32>,
 }
 
-/// Represents a child item (file or directory) in the Subsonic API.
+/// A file or directory in the server's library (the Subsonic `Child` type),
+/// which is also how songs are returned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Child {
@@ -56,7 +57,7 @@ pub struct Child {
     /// The genre.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
-    /// The cover art ID.
+    /// The ID to fetch the item's cover art with, via `getCoverArt`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_art: Option<String>,
     /// The file size in bytes.
@@ -98,28 +99,29 @@ pub struct Child {
     /// The disc number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disc_number: Option<u32>,
-    /// The creation date.
+    /// When the item was added to the library, as an ISO 8601 timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
-    /// When the item was starred by the user.
+    /// When the user starred the item, as an ISO 8601 timestamp. Absent if
+    /// the item isn't starred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub starred: Option<String>,
-    /// The album ID.
+    /// The ID3 album ID of the item's album.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album_id: Option<String>,
-    /// The artist ID.
+    /// The ID3 artist ID of the item's artist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artist_id: Option<String>,
-    /// The media type.
+    /// The media type: `music`, `podcast`, `audiobook`, or `video`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
     /// The bookmark position in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bookmark_position: Option<i64>,
-    /// The original width of the media.
+    /// The original width of a video, in pixels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_width: Option<u32>,
-    /// The original height of the media.
+    /// The original height of a video, in pixels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_height: Option<u32>,
     /// ReplayGain metadata (OpenSubsonic extension).
@@ -128,7 +130,7 @@ pub struct Child {
 }
 
 impl Client {
-    /// Download a file from the server.
+    /// Download a file from the server, as stored, without transcoding.
     pub async fn download(&self, id: impl Into<String>) -> ClientResult<Vec<u8>> {
         self.request_binary("download", &[("id", id.into())]).await
     }

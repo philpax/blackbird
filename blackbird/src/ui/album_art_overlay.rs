@@ -67,10 +67,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
         return;
     }
 
-    // Clear the area behind the overlay.
     frame.render_widget(Clear, overlay_rect);
 
-    // Draw border.
     let border_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -78,9 +76,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
         .style(Style::default().bg(background_color));
     frame.render_widget(border_block, overlay_rect);
 
-    // Draw title bar with X button.
-    // Title on left, X on right, inside the top border row, with a cell
-    // between them.
     let x_button_area = close_button(overlay_rect);
     let title_x = overlay_rect.x + 2;
     let title_area = Rect::new(
@@ -109,7 +104,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
     );
     art.draw(frame, art_area, 0, background_color);
 
-    // Show loading indicator centered over the art while high-res is computing.
     if loading {
         let label = " Loading\u{2026} ";
         let label_len = label.width() as u16;

@@ -50,7 +50,6 @@ impl Default for Sidebar {
 }
 
 impl Sidebar {
-    /// The view of `component`.
     pub fn view_mut(&mut self, component: SidebarComponent) -> &mut dyn SidebarView {
         match component {
             SidebarComponent::Lyrics => &mut self.lyrics,
@@ -59,7 +58,6 @@ impl Sidebar {
         }
     }
 
-    /// Every component's view.
     pub fn views_mut(&mut self) -> impl Iterator<Item = &mut dyn SidebarView> {
         [
             &mut self.lyrics as &mut dyn SidebarView,
@@ -98,7 +96,6 @@ pub(crate) fn sidebar_layout(area: Rect, heights: &[f32]) -> SmallVec<[Rect; 4]>
     let mut y = area.y;
     for (i, height) in heights.iter().enumerate() {
         let rows = if i == heights.len() - 1 {
-            // The last component absorbs any rounding remainder.
             area.bottom() - y
         } else {
             ((total * height).round() as u16)

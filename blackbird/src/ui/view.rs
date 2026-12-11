@@ -66,7 +66,6 @@ pub(crate) struct ViewContext<'a> {
     pub palette: &'a Palette,
     /// The playing track's lyrics.
     pub lyrics: &'a LyricsState,
-    /// The library layout settings.
     pub layout: &'a Layout,
     /// The terminal's cell geometry, measured for this frame.
     pub cells: CellMetrics,
@@ -115,7 +114,6 @@ pub(crate) trait ListBacked {
     fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool);
     fn list(&self) -> &ListView;
     fn list_mut(&mut self) -> &mut ListView;
-    /// The number of items.
     fn len(&self, cx: &ViewContext) -> usize;
     /// Activates item `index`, as a click on it or `Select` on it does.
     fn activate(&mut self, cx: &mut ViewContext, index: usize);

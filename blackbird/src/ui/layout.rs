@@ -8,8 +8,6 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 
 use crate::cover_art::THUMBNAIL_GRID_SIZE;
 
-// ── Main vertical layout ────────────────────────────────────────────────────
-
 pub const NOW_PLAYING_HEIGHT: u16 = 2;
 pub const SCRUB_BAR_HEIGHT: u16 = 1;
 pub const INLINE_LYRICS_HEIGHT: u16 = 3;
@@ -69,8 +67,6 @@ pub fn split_inline_lyrics(content: Rect) -> (Rect, Option<Rect>) {
     (main, Some(lyrics))
 }
 
-// ── Sidebar column ──────────────────────────────────────────────────────────
-
 /// Minimum width of the sidebar in terminal columns.
 pub const SIDEBAR_MIN_WIDTH: u16 = 10;
 /// Width of the separator border between the sidebar and main content.
@@ -83,7 +79,6 @@ pub const SIDEBAR_DRAG_TOLERANCE: u16 = 2;
 pub struct ContentLayout {
     /// The main content area (library, search, queue, etc.).
     pub main: Rect,
-    /// The sidebar rect, if a sidebar is shown.
     pub sidebar: Option<Rect>,
     /// The 1-column border between sidebar and main content, for drag hit-testing.
     pub border: Option<Rect>,
@@ -113,10 +108,10 @@ pub(crate) fn sidebar_width_from_drag(content: Rect, position: SidebarPosition, 
     clamp_sidebar_width(content.width, raw)
 }
 
-/// Splits the content area into a main region and an optional sidebar.
-///
-/// For `Left`/`Right`, carves out the sidebar and a 1-column separator border.
-/// The sidebar width is clamped to `[SIDEBAR_MIN_WIDTH, content.width / 2]`.
+/// Splits the content area into a main region and, on the `position` side,
+/// a sidebar with a 1-column separator border. The sidebar width is clamped
+/// by [`clamp_sidebar_width`], and the sidebar is left out when it would
+/// leave no column for the main region.
 pub fn split_content_with_sidebar(
     content: Rect,
     position: SidebarPosition,
@@ -124,8 +119,6 @@ pub fn split_content_with_sidebar(
 ) -> ContentLayout {
     let sidebar_w = clamp_sidebar_width(content.width, sidebar_width);
 
-    // If there isn't enough room for sidebar + border + at least 1 column of
-    // main content, skip the sidebar.
     let total_sidebar = sidebar_w + SIDEBAR_BORDER_WIDTH;
     if total_sidebar >= content.width {
         return ContentLayout {
@@ -180,19 +173,14 @@ pub fn split_content_with_sidebar(
     }
 }
 
-// ── Settings panel ──────────────────────────────────────────────────────────
-
 /// The settings panel minimum and reserved library-preview widths.
 const SETTINGS_SIDEBAR_MIN_WIDTH: u16 = 20;
 
 /// The width of the settings panel for a given main-column width and
-/// configured value. Clamps the configured width into `[20, max(20,
-/// area_width - 20)]` so the panel never collapses below 20 columns and
-/// always leaves at least 20 columns for the library preview to the right.
-/// At terminal widths below 40 the 20-column preview minimum cannot be fully
-/// met (20 settings + 19 preview = 39, and the settings panel itself must
-/// stay at least 20), so the preview floor is the remainder. This single
-/// clamp is shared by the layout and the border drag.
+/// configured value. The panel is never narrower than
+/// [`SETTINGS_SIDEBAR_MIN_WIDTH`], and leaves as many columns for the library
+/// preview to its right, unless the area is too narrow for both, when the
+/// panel's minimum wins. Shared by the layout and the border drag.
 pub(crate) fn settings_width(area_width: u16, configured: u16) -> u16 {
     let max = area_width.saturating_sub(SETTINGS_SIDEBAR_MIN_WIDTH);
     configured.clamp(
@@ -200,8 +188,6 @@ pub(crate) fn settings_width(area_width: u16, configured: u16) -> u16 {
         max.max(SETTINGS_SIDEBAR_MIN_WIDTH),
     )
 }
-
-// ── Cell metrics ────────────────────────────────────────────────────────────
 
 /// Default half-block pixel aspect ratio (width / height) used when the
 /// terminal does not report pixel dimensions. Empirically tuned for Windows
@@ -263,8 +249,6 @@ impl CellMetrics {
     }
 }
 
-// ── Album art overlay ───────────────────────────────────────────────────────
-
 /// Fraction of the terminal width used for the album art overlay.
 pub const OVERLAY_WIDTH_FRACTION: f32 = 0.9;
 pub const OVERLAY_MIN_WIDTH: u16 = 10;
@@ -282,22 +266,16 @@ pub fn overlay_rect(area: Rect, aspect_ratio: f64, cells: CellMetrics) -> Rect {
         return Rect::new(area.x, area.y, OVERLAY_MIN_WIDTH.min(area.width), 0);
     }
 
-    // Combine image aspect ratio with the half-block correction so the art
-    // appears with correct proportions regardless of the terminal font.
     let corrected_ratio = aspect_ratio * cells.half_block_ratio;
 
-    // Start with the width-based sizing.
     let mut overlay_width = ((area.width as f32) * OVERLAY_WIDTH_FRACTION) as u16;
     overlay_width = overlay_width.max(OVERLAY_MIN_WIDTH).min(area.width);
     let art_cols = overlay_width.saturating_sub(OVERLAY_BORDER_OVERHEAD) as usize;
 
-    // Derive art height from the corrected aspect ratio.
     let art_pixel_rows = ((art_cols as f64) * corrected_ratio).ceil() as usize;
     let art_term_rows = art_pixel_rows.div_ceil(2);
     let mut overlay_height = art_term_rows as u16 + OVERLAY_BORDER_OVERHEAD;
 
-    // If too tall for the available space, constrain by height and shrink
-    // the width so the aspect ratio is still correct.
     if overlay_height > max_height {
         overlay_height = max_height;
         let art_term_rows = overlay_height.saturating_sub(OVERLAY_BORDER_OVERHEAD) as usize;
@@ -312,8 +290,6 @@ pub fn overlay_rect(area: Rect, aspect_ratio: f64, cells: CellMetrics) -> Rect {
     let overlay_y = area.y + (max_height.saturating_sub(overlay_height)) / 2;
     Rect::new(overlay_x, overlay_y, overlay_width, overlay_height)
 }
-
-// ── Art column geometry ─────────────────────────────────────────────────────
 
 /// Number of terminal rows for the large art displayed beside tracks in
 /// `BelowAlbum` mode. Each terminal row encodes 2 pixel rows via half-blocks.
@@ -379,11 +355,7 @@ impl ArtColumn {
     }
 }
 
-// ── Library geometry ────────────────────────────────────────────────────────
-
 pub const TRACK_INDENT: usize = 5;
-
-// ── Interaction constants ───────────────────────────────────────────────────
 
 pub const PAGE_SCROLL_SIZE: usize = 20;
 
@@ -397,15 +369,13 @@ mod tests {
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 30);
         let sidebar = layout.sidebar.expect("sidebar should exist");
         let border = layout.border.expect("border should exist");
-        // Sidebar is on the right: total = sidebar(30) + border(1) = 31.
-        // main_width = 80 - 31 = 49. Border at x=49. Sidebar at x=50.
+        // The sidebar and its border take 31 columns, leaving 49 for the
+        // main content.
         assert_eq!(sidebar.x, 50);
         assert_eq!(sidebar.width, 30);
         assert_eq!(sidebar.height, 24);
-        // Border is 1 column to the left of the sidebar.
         assert_eq!(border.x, 49);
         assert_eq!(border.width, 1);
-        // Main content is narrower.
         assert_eq!(layout.main.x, 0);
         assert_eq!(layout.main.width, 49);
         assert!(layout.main.width < content.width);
@@ -417,13 +387,10 @@ mod tests {
         let layout = split_content_with_sidebar(content, SidebarPosition::Left, 20);
         let sidebar = layout.sidebar.expect("sidebar should exist");
         let border = layout.border.expect("border should exist");
-        // Sidebar is on the left: x = 0, width = 20.
         assert_eq!(sidebar.x, 0);
         assert_eq!(sidebar.width, 20);
-        // Border is 1 column to the right of the sidebar.
         assert_eq!(border.x, 20);
         assert_eq!(border.width, 1);
-        // Main content starts after sidebar + border.
         assert_eq!(layout.main.x, 21);
         assert_eq!(layout.main.width, 59);
     }
@@ -431,11 +398,11 @@ mod tests {
     #[test]
     fn split_clamps_sidebar_width() {
         let content = Rect::new(0, 0, 80, 24);
-        // Request way more than half — should clamp to content.width / 2 = 40.
+        // More than half clamps to half the content width.
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 100);
         let sidebar = layout.sidebar.expect("sidebar should exist");
         assert_eq!(sidebar.width, 40);
-        // Request below minimum — should clamp to 10.
+        // Less than the minimum clamps to the minimum.
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 3);
         let sidebar = layout.sidebar.expect("sidebar should exist");
         assert_eq!(sidebar.width, SIDEBAR_MIN_WIDTH);
