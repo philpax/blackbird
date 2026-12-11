@@ -1,12 +1,10 @@
 use std::time::Duration;
 
-use blackbird_state::{AlbumId, CoverArtId, TrackId};
+use blackbird_state::TrackId;
+use blackbird_subsonic::OpenSubsonicExtension;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Library, PlaybackState, TrackDisplayDetails, audio::AudioSettings, bs::OpenSubsonicExtension,
-    queue::QueueState,
-};
+use crate::{Library, PlaybackState, audio::AudioSettings, queue::QueueState};
 
 /// The sort order for displaying albums in the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -132,7 +130,9 @@ impl std::fmt::Display for PlaybackMode {
     }
 }
 
-pub struct AppState {
+/// Everything the logic knows, shared with its tasks behind a lock. Frontends
+/// read it through the accessors on [`Logic`](crate::Logic).
+pub(crate) struct AppState {
     pub library: Library,
 
     pub current_track_and_position: Option<TrackAndPosition>,
@@ -145,9 +145,7 @@ pub struct AppState {
     pub queue: QueueState,
     pub audio: AudioSettings,
 
-    pub(crate) scrobble_state: ScrobbleState,
-
-    pub error: Option<AppStateError>,
+    pub scrobble_state: ScrobbleState,
 
     /// The OpenSubsonic extensions advertised by the server, fetched at
     /// library load/reload. Empty for servers that don't support the
@@ -157,6 +155,10 @@ pub struct AppState {
     /// Why the server couldn't be reached, if it couldn't. The library may
     /// still be shown from the cache, but tracks can't be played.
     pub server_unreachable: Option<String>,
+
+    /// Why the library couldn't be loaded, from either the cache or the
+    /// server, if it couldn't. Frontends show this instead of the library.
+    pub library_load_error: Option<String>,
 }
 
 impl Default for AppState {
@@ -189,9 +191,9 @@ impl AppState {
             queue: QueueState::new(),
             audio,
             scrobble_state: ScrobbleState::default(),
-            error: None,
             open_subsonic_extensions: Vec::new(),
             server_unreachable: None,
+            library_load_error: None,
         }
     }
 
@@ -220,154 +222,6 @@ impl ScrobbleState {
         Self {
             track_id: Some(track_id),
             ..Self::default()
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AppStateError {
-    InitialFetchFailed {
-        error: String,
-    },
-    /// The library was shown from the cache, but re-fetching it from the
-    /// server failed, so it may be out of date.
-    LibraryRefreshFailed {
-        error: String,
-    },
-    /// A track couldn't be played because the server is unreachable.
-    PlaybackUnavailable {
-        error: String,
-    },
-    CoverArtFetchFailed {
-        cover_art_id: CoverArtId,
-        error: String,
-    },
-    LoadTrackFailed {
-        track_id: TrackId,
-        error: String,
-    },
-    DecodeTrackFailed {
-        track_id: TrackId,
-        error: String,
-    },
-    StarTrackFailed {
-        track_id: TrackId,
-        error: String,
-    },
-    UnstarTrackFailed {
-        track_id: TrackId,
-        error: String,
-    },
-    StarAlbumFailed {
-        album_id: AlbumId,
-        error: String,
-    },
-    UnstarAlbumFailed {
-        album_id: AlbumId,
-        error: String,
-    },
-    SimilarSongsFetchFailed {
-        track_id: TrackId,
-        error: String,
-    },
-    OpenSubsonicExtensionsFetchFailed {
-        error: String,
-    },
-    /// Audio can't be played on this machine, either because no audio
-    /// device could be opened or because audio support wasn't compiled in.
-    AudioUnavailable {
-        error: String,
-    },
-}
-impl AppStateError {
-    /// Whether this error is a similar-songs or OpenSubsonic-extensions fetch
-    /// failure. Used to clear only those variants (e.g. on a new track start)
-    /// without clobbering unrelated errors in the single error slot.
-    pub fn is_similar_related(&self) -> bool {
-        matches!(
-            self,
-            AppStateError::SimilarSongsFetchFailed { .. }
-                | AppStateError::OpenSubsonicExtensionsFetchFailed { .. }
-        )
-    }
-
-    /// Should be paired with [`Self::display_message`]
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            AppStateError::InitialFetchFailed { .. } => "Failed to complete initial data fetch",
-            AppStateError::LibraryRefreshFailed { .. } => "Failed to refresh library",
-            AppStateError::PlaybackUnavailable { .. } => "Failed to play track",
-            AppStateError::CoverArtFetchFailed { .. } => "Failed to fetch cover art",
-            AppStateError::LoadTrackFailed { .. } => "Failed to load track",
-            AppStateError::DecodeTrackFailed { .. } => "Failed to decode track",
-            AppStateError::StarTrackFailed { .. } => "Failed to star track",
-            AppStateError::UnstarTrackFailed { .. } => "Failed to unstar track",
-            AppStateError::StarAlbumFailed { .. } => "Failed to star album",
-            AppStateError::UnstarAlbumFailed { .. } => "Failed to unstar album",
-            AppStateError::SimilarSongsFetchFailed { .. } => "Failed to fetch similar songs",
-            AppStateError::OpenSubsonicExtensionsFetchFailed { .. } => {
-                "Failed to fetch OpenSubsonic extensions"
-            }
-            AppStateError::AudioUnavailable { .. } => "Failed to play audio",
-        }
-    }
-
-    /// Should be paired with [`Self::display_name`]
-    pub fn display_message(&self, state: &AppState) -> String {
-        match self {
-            AppStateError::InitialFetchFailed { error } => error.clone(),
-            AppStateError::LibraryRefreshFailed { error } => {
-                format!("Showing the cached library, which may be out of date: {error}")
-            }
-            AppStateError::PlaybackUnavailable { error } => {
-                format!("The server is unreachable: {error}")
-            }
-            AppStateError::CoverArtFetchFailed {
-                cover_art_id,
-                error,
-            } => format!("Cover art failed to load: {cover_art_id}: {error}"),
-            AppStateError::LoadTrackFailed { track_id, error } => {
-                format!(
-                    "Track `{}` failed to load: {error}",
-                    TrackDisplayDetails::string_report_without_time(track_id, state)
-                )
-            }
-            AppStateError::DecodeTrackFailed { track_id, error } => {
-                format!(
-                    "Track `{}` failed to decode: {error}",
-                    TrackDisplayDetails::string_report_without_time(track_id, state)
-                )
-            }
-            AppStateError::StarTrackFailed { track_id, error } => {
-                format!(
-                    "Failed to star track `{}`: {error}",
-                    TrackDisplayDetails::string_report_without_time(track_id, state)
-                )
-            }
-            AppStateError::UnstarTrackFailed { track_id, error } => {
-                format!(
-                    "Failed to unstar track `{}`: {error}",
-                    TrackDisplayDetails::string_report_without_time(track_id, state)
-                )
-            }
-            AppStateError::StarAlbumFailed { album_id, error } => {
-                format!("Failed to star album `{}`: {error}", album_id,)
-            }
-            AppStateError::UnstarAlbumFailed { album_id, error } => {
-                format!("Failed to unstar album `{}`: {error}", album_id,)
-            }
-            AppStateError::SimilarSongsFetchFailed { track_id, error } => {
-                format!(
-                    "Failed to fetch similar songs for track `{}`: {error}",
-                    TrackDisplayDetails::string_report_without_time(track_id, state)
-                )
-            }
-            AppStateError::OpenSubsonicExtensionsFetchFailed { error } => {
-                format!("Failed to fetch OpenSubsonic extensions: {error}")
-            }
-            AppStateError::AudioUnavailable { error } => {
-                format!("Audio playback is unavailable: {error}")
-            }
         }
     }
 }

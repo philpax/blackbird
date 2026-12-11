@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use blackbird_client_shared::style as shared_style;
-use blackbird_core::{self as bc, bs::StructuredLyrics, util::seconds_to_hms_string};
+use blackbird_core::{self as bc, Lyrics, util::seconds_to_hms_string};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -120,7 +120,7 @@ fn draw_lyrics_content(
         return;
     };
 
-    if lyrics_data.line.is_empty() {
+    if lyrics_data.lines.is_empty() {
         let msg = Paragraph::new("No lyrics available for this track.")
             .style(Style::default().fg(style.library.track_duration().to_color()));
         frame.render_widget(msg, inner);
@@ -243,11 +243,11 @@ pub fn handle_key(
         Action::SeekBackward => {
             return Some(LyricsAction::SeekRelative(-super::layout::SEEK_STEP_SECS));
         }
-        Action::PlayPause => logic.toggle_current(),
-        Action::Next => logic.next(),
-        Action::Previous => logic.previous(),
-        Action::NextGroup => logic.next_group(),
-        Action::PreviousGroup => logic.previous_group(),
+        Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
+        Action::Next => logic.handle(bc::LogicRequestMessage::Next),
+        Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
+        Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
+        Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
         _ => {}
     }
     None
@@ -271,7 +271,7 @@ pub fn handle_mouse_click(
     let Some(lyrics_data) = &lyrics.shared.data else {
         return;
     };
-    if lyrics_data.line.is_empty() {
+    if lyrics_data.lines.is_empty() {
         return;
     }
 
@@ -329,7 +329,7 @@ pub fn move_selection(
         .shared
         .data
         .as_ref()
-        .map(|l| l.line.len())
+        .map(|l| l.lines.len())
         .unwrap_or(0);
     if line_count == 0 {
         return;
@@ -362,7 +362,7 @@ pub fn seek_to_selected(lyrics: &mut LyricsViewState, logic: &bc::Logic) {
         return;
     };
     if let Some(duration) = line_index_to_duration(lyrics_data, selected) {
-        logic.seek_current(duration);
+        logic.handle(bc::LogicRequestMessage::Seek(duration));
         // Clear selection so the view returns to auto-follow.
         lyrics.selected_index = None;
         lyrics.user_scrolled = false;
@@ -375,7 +375,7 @@ pub fn seek_to_line(lyrics: &mut LyricsViewState, logic: &bc::Logic, line_index:
         return;
     };
     if let Some(duration) = line_index_to_duration(lyrics_data, line_index) {
-        logic.seek_current(duration);
+        logic.handle(bc::LogicRequestMessage::Seek(duration));
         lyrics.selected_index = None;
         lyrics.user_scrolled = false;
     }
@@ -472,7 +472,7 @@ const SELECTION_INDICATOR_WIDTH: usize = 2;
 /// When `show_selection_indicator` is false, no prefix is added and the first
 /// row's text width is `max_width - SIDEBAR_TIMESTAMP_WIDTH` (current behavior).
 pub fn build_wrapped_lyrics(
-    lyrics_data: &StructuredLyrics,
+    lyrics_data: &Lyrics,
     current_line_idx: usize,
     max_width: usize,
     style: &shared_style::Style,
@@ -487,7 +487,7 @@ pub fn build_wrapped_lyrics(
     let mut lines = Vec::new();
     let mut back_mapping = Vec::new();
 
-    for (idx, lyric_line) in lyrics_data.line.iter().enumerate() {
+    for (idx, lyric_line) in lyrics_data.lines.iter().enumerate() {
         let is_current = lyrics_data.synced && idx == current_line_idx;
         let is_past = lyrics_data.synced && idx < current_line_idx;
         let is_selected = selected_index == Some(idx);
@@ -508,16 +508,16 @@ pub fn build_wrapped_lyrics(
             Style::default().fg(line_color)
         };
 
-        let display_text = if lyric_line.value.trim().is_empty() {
+        let display_text = if lyric_line.text.trim().is_empty() {
             "♪".to_string()
         } else {
-            lyric_line.value.clone()
+            lyric_line.text.clone()
         };
 
         // Build the timestamp span for synced lines with a start time.
         let timestamp_span = if lyrics_data.synced {
-            if let Some(start_ms) = lyric_line.start {
-                let timestamp_secs = (start_ms / 1000) as u32;
+            if let Some(start) = lyric_line.start {
+                let timestamp_secs = start.as_secs() as u32;
                 let timestamp_str = seconds_to_hms_string(timestamp_secs, false);
                 let ts_color = if is_selected {
                     track_name_hovered_color
@@ -613,13 +613,8 @@ pub fn sidebar_click_to_line_index(
 }
 
 /// Pure function: returns the seek duration for a given logical line index.
-pub fn line_index_to_duration(
-    lyrics_data: &StructuredLyrics,
-    line_index: usize,
-) -> Option<Duration> {
-    let line = lyrics_data.line.get(line_index)?;
-    let start_ms = line.start?;
-    Some(Duration::from_millis(start_ms as u64))
+pub fn line_index_to_duration(lyrics_data: &Lyrics, line_index: usize) -> Option<Duration> {
+    lyrics_data.lines.get(line_index)?.start
 }
 
 /// Pure function: computes the new sidebar width from a drag position.
@@ -648,18 +643,14 @@ pub fn compute_sidebar_width_from_drag(
 mod tests {
     use super::*;
 
-    fn make_lyrics(synced: bool, lines: &[(Option<i64>, &str)]) -> StructuredLyrics {
-        StructuredLyrics {
-            display_artist: None,
-            display_title: None,
-            lang: None,
-            offset: None,
+    fn make_lyrics(synced: bool, lines: &[(Option<u64>, &str)]) -> Lyrics {
+        Lyrics {
             synced,
-            line: lines
+            lines: lines
                 .iter()
-                .map(|(start, value)| blackbird_core::bs::LyricLine {
-                    start: *start,
-                    value: value.to_string(),
+                .map(|(start_ms, text)| bc::LyricLine {
+                    start: start_ms.map(Duration::from_millis),
+                    text: text.to_string(),
                 })
                 .collect(),
         }

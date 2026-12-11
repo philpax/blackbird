@@ -3,7 +3,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use blackbird_state::{
@@ -20,16 +20,24 @@ use crate::SortOrder;
 
 const SEARCH_CACHE_SIZE: usize = 50;
 
+/// The tracks, albums, and groups of the library, in the current sort order,
+/// with a search index over them.
+///
+/// Frontends read it through [`Logic::library`](crate::Logic::library); only
+/// the logic changes it.
 #[derive(Default)]
 pub struct Library {
-    pub track_ids: Vec<TrackId>,
-    pub track_map: FxHashMap<TrackId, Track>,
-    pub groups: Vec<Arc<Group>>,
-    pub albums: FxHashMap<AlbumId, Album>,
-    pub has_loaded_all_tracks: bool,
+    /// Every track in the library, in display order.
+    pub(crate) track_ids: Vec<TrackId>,
+    /// The details of every track in the library, plus those of tracks kept
+    /// for playback that are not (or not yet) in the library itself.
+    pub(crate) track_map: FxHashMap<TrackId, Track>,
+    pub(crate) groups: Vec<Arc<Group>>,
+    pub(crate) albums: FxHashMap<AlbumId, Album>,
+    has_loaded_all_tracks: bool,
 
     /// The index into `groups` of each album's group.
-    pub album_to_group_index: FxHashMap<AlbumId, usize>,
+    album_to_group_index: FxHashMap<AlbumId, usize>,
 
     // The library's layout when it was last populated. `resort` only reorders
     // the groups, so data keyed by this layout stays valid across re-sorts,
@@ -51,9 +59,9 @@ pub struct Library {
     /// `populated_track_ids`). Each posting list is sorted and deduplicated.
     word_index: BTreeMap<SmolStr, Vec<u32>>,
 
-    /// Search cache: stores last [`SEARCH_CACHE_SIZE`] queries.
-    search_cache: FxHashMap<String, Vec<TrackId>>,
-    search_cache_order: VecDeque<String>,
+    /// The results of recent searches. Behind a lock so that searching only
+    /// needs a shared reference, like every other read.
+    search_cache: Mutex<SearchCache>,
 
     /// Tracks whose starred status was changed locally since the last library
     /// refresh began. The refresh may have read them before the change, so
@@ -66,8 +74,88 @@ pub struct Library {
     /// refresh began; see `locally_starred_tracks`.
     locally_starred_albums: FxHashSet<AlbumId>,
 }
+/// The results of the last [`SEARCH_CACHE_SIZE`] searches.
+#[derive(Default)]
+struct SearchCache {
+    results: FxHashMap<String, Vec<TrackId>>,
+    order: VecDeque<String>,
+}
+
+impl SearchCache {
+    fn get(&self, key: &str) -> Option<Vec<TrackId>> {
+        self.results.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, results: Vec<TrackId>) {
+        self.results.insert(key.clone(), results);
+        self.order.push_back(key);
+        if self.order.len() > SEARCH_CACHE_SIZE
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.results.remove(&oldest);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.results.clear();
+        self.order.clear();
+    }
+}
+
+/// Reading the library.
 impl Library {
-    pub fn populate(
+    /// The details of `track_id`, if it is known. This includes tracks kept
+    /// for playback that aren't in the library itself.
+    pub fn track(&self, track_id: &TrackId) -> Option<&Track> {
+        self.track_map.get(track_id)
+    }
+
+    pub fn album(&self, album_id: &AlbumId) -> Option<&Album> {
+        self.albums.get(album_id)
+    }
+
+    /// The groups (albums) of the library, in the current sort order.
+    pub fn groups(&self) -> &[Arc<Group>] {
+        &self.groups
+    }
+
+    /// The number of tracks in the library.
+    pub fn track_count(&self) -> usize {
+        self.track_ids.len()
+    }
+
+    /// Whether the library has been loaded, from the cache or the server.
+    pub fn has_loaded_all_tracks(&self) -> bool {
+        self.has_loaded_all_tracks
+    }
+
+    /// Returns the index into [`Self::groups`] of the group containing
+    /// `track_id`.
+    pub fn group_index_of(&self, track_id: &TrackId) -> Option<usize> {
+        let populated_group = *self.track_populated_groups.get(track_id)?;
+        Some(self.group_positions[populated_group as usize] as usize)
+    }
+
+    /// The tracks matching `query`, in library order. Each word of the query
+    /// must prefix a word of the track's artist, album, or title, ignoring
+    /// case, diacritics, and punctuation.
+    pub fn search(&self, query: &str) -> Vec<TrackId> {
+        let cache_key = query.to_lowercase();
+        if let Some(cached) = self.search_cache.lock().unwrap().get(&cache_key) {
+            return cached;
+        }
+        let results = self.run_search(query);
+        self.search_cache
+            .lock()
+            .unwrap()
+            .insert(cache_key, results.clone());
+        results
+    }
+}
+
+/// Changing the library, which only the logic does.
+impl Library {
+    pub(crate) fn populate(
         &mut self,
         track_map: FxHashMap<TrackId, Track>,
         groups: Vec<Arc<Group>>,
@@ -100,22 +188,16 @@ impl Library {
         self.has_loaded_all_tracks = true;
     }
 
-    /// Returns the index into `groups` of the group containing `track_id`.
-    pub fn group_index_of(&self, track_id: &TrackId) -> Option<usize> {
-        let populated_group = *self.track_populated_groups.get(track_id)?;
-        Some(self.group_positions[populated_group as usize] as usize)
-    }
-
     /// Marks the start of a library refresh, from which point local edits are
     /// tracked so that [`Self::replace`] can carry them over.
-    pub fn begin_refresh(&mut self) {
+    pub(crate) fn begin_refresh(&mut self) {
         self.locally_starred_tracks.clear();
         self.locally_played_tracks.clear();
         self.locally_starred_albums.clear();
     }
 
     /// Builds a library from a fetch.
-    pub fn from_fetched(fetched: FetchAllOutput, sort_order: SortOrder) -> Self {
+    pub(crate) fn from_fetched(fetched: FetchAllOutput, sort_order: SortOrder) -> Self {
         let mut library = Library::default();
         library.populate(
             fetched.track_map,
@@ -134,7 +216,7 @@ impl Library {
     /// track that is currently playing) is kept in `track_map` even if it is no
     /// longer on the server, so that its details remain available until it
     /// stops playing; it won't appear in the library itself.
-    pub fn carry_over_from(
+    pub(crate) fn carry_over_from(
         &mut self,
         previous: &Library,
         sort_order: SortOrder,
@@ -189,7 +271,7 @@ impl Library {
     /// [`Self::carry_over_from`]. Production code builds the new library
     /// outside the state lock instead (see `InitialFetch::apply`).
     #[cfg(any(test, feature = "test-support"))]
-    pub fn replace(
+    pub(crate) fn replace(
         &mut self,
         fetched: FetchAllOutput,
         sort_order: SortOrder,
@@ -200,14 +282,27 @@ impl Library {
         *self = library;
     }
 
+    /// Adds the details of `track` without adding it to the library itself,
+    /// so that it can be played (e.g. a restored track) before the library
+    /// has loaded. [`Self::carry_over_from`] decides whether they survive a
+    /// replacement of the library.
+    pub(crate) fn insert_track_details(&mut self, track: Track) {
+        self.track_map.insert(track.id.clone(), track);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_has_loaded_all_tracks(&mut self, loaded: bool) {
+        self.has_loaded_all_tracks = loaded;
+    }
+
     /// Replaces a single track's data, e.g. after re-fetching it to pick up a
     /// new play count.
-    pub fn update_track(&mut self, track: Track) {
+    pub(crate) fn update_track(&mut self, track: Track) {
         self.locally_played_tracks.insert(track.id.clone());
         self.track_map.insert(track.id.clone(), track);
     }
 
-    pub fn set_track_starred(&mut self, track_id: &TrackId, starred: bool) -> Option<bool> {
+    pub(crate) fn set_track_starred(&mut self, track_id: &TrackId, starred: bool) -> Option<bool> {
         self.locally_starred_tracks.insert(track_id.clone());
         let mut old_starred = None;
         if let Some(track) = self.track_map.get_mut(track_id) {
@@ -217,7 +312,7 @@ impl Library {
         old_starred
     }
 
-    pub fn set_album_starred(&mut self, album_id: &AlbumId, starred: bool) -> Option<bool> {
+    pub(crate) fn set_album_starred(&mut self, album_id: &AlbumId, starred: bool) -> Option<bool> {
         self.locally_starred_albums.insert(album_id.clone());
         self.apply_album_starred(album_id, starred)
     }
@@ -240,27 +335,6 @@ impl Library {
         }
 
         old_starred
-    }
-
-    pub fn search(&mut self, query: &str) -> Vec<TrackId> {
-        let cache_key = query.to_lowercase();
-
-        if let Some(cached_result) = self.search_cache.get(&cache_key) {
-            return cached_result.clone();
-        }
-
-        let results = self.run_search(query);
-
-        self.search_cache.insert(cache_key.clone(), results.clone());
-        self.search_cache_order.push_back(cache_key);
-
-        if self.search_cache_order.len() > SEARCH_CACHE_SIZE
-            && let Some(oldest_query) = self.search_cache_order.pop_front()
-        {
-            self.search_cache.remove(&oldest_query);
-        }
-
-        results
     }
 
     fn run_search(&self, query: &str) -> Vec<TrackId> {
@@ -336,7 +410,7 @@ impl Library {
 
     /// Resorts the library groups based on the given sort order and rebuilds
     /// the structures that depend on the order.
-    pub fn resort(&mut self, order: SortOrder) {
+    pub(crate) fn resort(&mut self, order: SortOrder) {
         // Sort a permutation of the groups rather than the groups themselves,
         // so that the comparators can use per-group data computed once up
         // front instead of on every comparison.
@@ -432,9 +506,8 @@ impl Library {
                 .insert(group.album_id.clone(), group_idx);
         }
 
-        // Clear search cache since the order has changed.
-        self.search_cache.clear();
-        self.search_cache_order.clear();
+        // Cached results are in the previous order.
+        self.search_cache.get_mut().unwrap().clear();
     }
 
     /// Rebuilds the inverted word index over `populated_track_ids`.

@@ -1,24 +1,20 @@
 use std::time::Duration;
 
-use blackbird_core::{LyricsData, blackbird_state::TrackId, bs::StructuredLyrics};
+use blackbird_core::{LyricLine, Lyrics, LyricsData, blackbird_state::TrackId};
 
 /// Find the index of the current lyrics line based on playback position.
 /// Returns 0 for unsynced lyrics or if no line matches.
-pub fn find_current_lyrics_line(
-    lyrics: &StructuredLyrics,
-    playback_position: Option<Duration>,
-) -> usize {
+pub fn find_current_lyrics_line(lyrics: &Lyrics, playback_position: Option<Duration>) -> usize {
     if !lyrics.synced {
         return 0;
     }
-    let current_ms = playback_position.map(|d| d.as_millis() as i64).unwrap_or(0);
-    let adjusted_ms = current_ms + lyrics.offset.unwrap_or(0);
+    let position = playback_position.unwrap_or_default();
     lyrics
-        .line
+        .lines
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, line)| line.start.unwrap_or(0) <= adjusted_ms)
+        .find(|(_, line)| line.start.unwrap_or_default() <= position)
         .map(|(idx, _)| idx)
         .unwrap_or(0)
 }
@@ -33,7 +29,7 @@ pub struct LyricsState {
     /// The track ID for which lyrics are currently loaded or being loaded.
     pub track_id: Option<TrackId>,
     /// The loaded lyrics data, if available.
-    pub data: Option<StructuredLyrics>,
+    pub data: Option<Lyrics>,
     /// Whether a lyrics fetch is currently in progress.
     pub loading: bool,
 }
@@ -90,25 +86,22 @@ impl LyricsState {
     pub fn has_synced_lyrics(&self) -> bool {
         self.data
             .as_ref()
-            .is_some_and(|l| l.synced && !l.line.is_empty())
+            .is_some_and(|l| l.synced && !l.lines.is_empty())
     }
 
     /// Returns the current synced lyric line, or `None` if the current line's
     /// text is empty (instrumental break, etc.). Callers should check
     /// [`has_synced_lyrics`](Self::has_synced_lyrics) first to decide whether
     /// to show the inline lyrics block at all.
-    pub fn current_inline_line(
-        &self,
-        position: Option<Duration>,
-    ) -> Option<&blackbird_core::bs::LyricLine> {
+    pub fn current_inline_line(&self, position: Option<Duration>) -> Option<&LyricLine> {
         let lyrics = self.data.as_ref()?;
-        if !lyrics.synced || lyrics.line.is_empty() {
+        if !lyrics.synced || lyrics.lines.is_empty() {
             return None;
         }
         position?;
         let idx = find_current_lyrics_line(lyrics, position);
-        let line = &lyrics.line[idx];
-        if line.value.trim().is_empty() {
+        let line = &lyrics.lines[idx];
+        if line.text.trim().is_empty() {
             return None;
         }
         Some(line)

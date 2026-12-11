@@ -80,8 +80,7 @@ pub fn draw(
         return;
     };
 
-    let state = logic.get_state();
-    let st = state.read().unwrap();
+    let library = logic.library();
 
     let selected_index = queue_state.selected_index;
     let mut items: Vec<ListItem> = Vec::with_capacity(window.len());
@@ -102,7 +101,7 @@ pub fn draw(
 
         let line = super::render_track_line(
             track_id,
-            &st,
+            &library,
             style,
             is_selected,
             indicator,
@@ -146,11 +145,11 @@ pub fn handle_key(
             move_selection(queue_state, logic, super::layout::PAGE_SCROLL_SIZE as i32);
         }
         Action::Select => play_selected(queue_state, logic),
-        Action::PlayPause => logic.toggle_current(),
-        Action::Next => logic.next(),
-        Action::Previous => logic.previous(),
-        Action::NextGroup => logic.next_group(),
-        Action::PreviousGroup => logic.previous_group(),
+        Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
+        Action::Next => logic.handle(bc::LogicRequestMessage::Next),
+        Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
+        Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
+        Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
         Action::CyclePlaybackMode(dir) => {
             let next = blackbird_client_shared::cycle(
                 &bc::PlaybackMode::ALL,

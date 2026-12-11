@@ -168,14 +168,7 @@ impl SimilarSongsState {
     pub fn on_loaded(&mut self, data: &bc::SimilarSongsData) {
         self.track_id = Some(data.track_id.clone());
         self.loading = false;
-        // Some servers may include directories in similar-songs results;
-        // filter them out so rows always represent playable tracks.
-        self.results = data
-            .similar
-            .iter()
-            .filter(|child| !child.is_dir)
-            .map(|child| TrackId(child.id.as_str().into()))
-            .collect();
+        self.results = data.similar.iter().map(|track| track.id.clone()).collect();
         self.clamp_selection();
         self.viewport.cancel_inertia();
         self.viewport.clamp(self.results.len());
@@ -295,11 +288,11 @@ impl SimilarSongsState {
                     logic.request_play_track(track_id, bc::PlayPick::Anchor);
                 }
             }
-            Action::PlayPause => logic.toggle_current(),
-            Action::Next => logic.next(),
-            Action::Previous => logic.previous(),
-            Action::NextGroup => logic.next_group(),
-            Action::PreviousGroup => logic.previous_group(),
+            Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
+            Action::Next => logic.handle(bc::LogicRequestMessage::Next),
+            Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
+            Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
+            Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
             _ => {}
         }
     }
@@ -448,11 +441,11 @@ impl QueueSidebarState {
         // Nothing to navigate if the queue is empty.
         if total_items == 0 {
             match action {
-                Action::PlayPause => logic.toggle_current(),
-                Action::Next => logic.next(),
-                Action::Previous => logic.previous(),
-                Action::NextGroup => logic.next_group(),
-                Action::PreviousGroup => logic.previous_group(),
+                Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
+                Action::Next => logic.handle(bc::LogicRequestMessage::Next),
+                Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
+                Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
+                Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
                 Action::CyclePlaybackMode(dir) => {
                     let next = blackbird_client_shared::cycle(
                         &bc::PlaybackMode::ALL,
@@ -489,11 +482,11 @@ impl QueueSidebarState {
             Action::Select => {
                 super::queue::play_queue_index(logic, self.selected_index);
             }
-            Action::PlayPause => logic.toggle_current(),
-            Action::Next => logic.next(),
-            Action::Previous => logic.previous(),
-            Action::NextGroup => logic.next_group(),
-            Action::PreviousGroup => logic.previous_group(),
+            Action::PlayPause => logic.handle(bc::LogicRequestMessage::ToggleCurrent),
+            Action::Next => logic.handle(bc::LogicRequestMessage::Next),
+            Action::Previous => logic.handle(bc::LogicRequestMessage::Previous),
+            Action::NextGroup => logic.handle(bc::LogicRequestMessage::NextGroup),
+            Action::PreviousGroup => logic.handle(bc::LogicRequestMessage::PreviousGroup),
             Action::CyclePlaybackMode(dir) => {
                 let next = blackbird_client_shared::cycle(
                     &bc::PlaybackMode::ALL,
@@ -681,8 +674,7 @@ pub fn draw_similar_songs(frame: &mut Frame, app: &mut App, area: Rect, focused:
         }
     };
 
-    let state_arc = app.logic.get_state();
-    let app_state = state_arc.read().unwrap();
+    let library = app.logic.library();
 
     let items: Vec<ListItem> = similar
         .results
@@ -693,7 +685,7 @@ pub fn draw_similar_songs(frame: &mut Frame, app: &mut App, area: Rect, focused:
             let is_hovered = hovered_index == Some(i);
             let line = super::render_track_line(
                 track_id,
-                &app_state,
+                &library,
                 &app.config.style,
                 is_selected,
                 super::TrackIndicator::None,
@@ -778,8 +770,7 @@ pub fn draw_queue_sidebar(frame: &mut Frame, app: &mut App, area: Rect, focused:
         _ => None,
     };
 
-    let state_arc = app.logic.get_state();
-    let app_state = state_arc.read().unwrap();
+    let library = app.logic.library();
 
     let items: Vec<ListItem> = window
         .tracks()
@@ -803,7 +794,7 @@ pub fn draw_queue_sidebar(frame: &mut Frame, app: &mut App, area: Rect, focused:
 
             let line = super::render_track_line(
                 track_id,
-                &app_state,
+                &library,
                 &app.config.style,
                 is_selected,
                 indicator,
@@ -1101,6 +1092,8 @@ fn results_area(area: Rect) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    use blackbird_core::test_support::track;
+
     use super::*;
     use crate::test_support::test_app;
 
@@ -1167,47 +1160,10 @@ mod tests {
         assert_eq!(last.y + last.height, area.y + area.height);
     }
 
-    fn child(id: &str, is_dir: bool) -> bc::bs::Child {
-        bc::bs::Child {
-            id: id.to_string(),
-            parent: None,
-            is_dir,
-            title: format!("Track {id}"),
-            album: None,
-            artist: None,
-            track: None,
-            year: None,
-            genre: None,
-            cover_art: None,
-            size: None,
-            content_type: None,
-            suffix: None,
-            transcoded_content_type: None,
-            transcoded_suffix: None,
-            duration: None,
-            bit_rate: None,
-            path: None,
-            is_video: None,
-            user_rating: None,
-            average_rating: None,
-            play_count: None,
-            disc_number: None,
-            created: None,
-            starred: None,
-            album_id: None,
-            artist_id: None,
-            type_: None,
-            bookmark_position: None,
-            original_width: None,
-            original_height: None,
-            replay_gain: None,
-        }
-    }
-
-    fn data(track_id: &str, children: Vec<bc::bs::Child>) -> bc::SimilarSongsData {
+    fn data(track_id: &str, similar: &[&str]) -> bc::SimilarSongsData {
         bc::SimilarSongsData {
             track_id: TrackId(track_id.into()),
-            similar: children,
+            similar: similar.iter().map(|id| track(id)).collect(),
         }
     }
 
@@ -1216,7 +1172,7 @@ mod tests {
     fn similar_songs_state_track_keying() {
         let mut state = SimilarSongsState::new();
         state.on_fetch_started(&TrackId("current".into()));
-        state.on_loaded(&data("current", vec![child("a", false)]));
+        state.on_loaded(&data("current", &["a"]));
         assert_eq!(
             state.track_id.as_ref().map(|t| t.0.as_str()),
             Some("current")
@@ -1227,16 +1183,6 @@ mod tests {
         state.reset();
         assert_eq!(state.track_id, None);
         assert!(state.results.is_empty());
-    }
-
-    /// Directories are filtered out of similar-songs results (AC.7).
-    #[test]
-    fn similar_songs_state_filters_directories() {
-        let mut state = SimilarSongsState::new();
-        state.on_fetch_started(&TrackId("t".into()));
-        state.on_loaded(&data("t", vec![child("song", false), child("dir", true)]));
-        assert_eq!(state.results.len(), 1);
-        assert_eq!(state.results[0].0, "song");
     }
 
     /// The component order is rebuilt from the config (AC.4).

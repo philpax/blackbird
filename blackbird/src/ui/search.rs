@@ -53,9 +53,7 @@ impl SearchState {
 
     pub fn update(&mut self, logic: &bc::Logic) {
         if self.query.len() >= 3 {
-            let state = logic.get_state();
-            let mut state = state.write().unwrap();
-            self.results = state.library.search(&self.query);
+            self.results = logic.library().search(&self.query);
         } else {
             self.results.clear();
         }
@@ -71,11 +69,7 @@ impl SearchState {
             return;
         }
         let selected = self.results.get(self.selected_index).cloned();
-        self.results = {
-            let state = logic.get_state();
-            let mut state = state.write().unwrap();
-            state.library.search(&self.query)
-        };
+        self.results = logic.library().search(&self.query);
         self.selected_index = selected
             .and_then(|selected| self.results.iter().position(|id| *id == selected))
             .unwrap_or(self.selected_index)
@@ -297,8 +291,7 @@ pub fn draw(
         return;
     }
 
-    let state_arc = logic.get_state();
-    let app_state = state_arc.read().unwrap();
+    let library = logic.library();
 
     let items: Vec<ListItem> = search
         .results
@@ -309,7 +302,7 @@ pub fn draw(
             let is_hovered = hovered_index == Some(i);
             let line = super::render_track_line(
                 track_id,
-                &app_state,
+                &library,
                 style,
                 is_selected,
                 if is_selected {

@@ -63,6 +63,7 @@ fn main() -> anyhow::Result<()> {
         std::sync::mpsc::channel::<bc::SimilarSongsData>();
     let (library_populated_tx, library_populated_rx) = std::sync::mpsc::channel::<()>();
     let (track_updated_tx, track_updated_rx) = std::sync::mpsc::channel::<()>();
+    let (error_tx, error_rx) = std::sync::mpsc::channel::<bc::AppStateError>();
 
     let logic = bc::Logic::new(bc::LogicArgs {
         server: config.server_settings(),
@@ -76,6 +77,7 @@ fn main() -> anyhow::Result<()> {
         similar_songs_loaded_tx,
         library_populated_tx,
         track_updated_tx,
+        error_tx,
     });
 
     // Initialize media controls (MPRIS on Linux, SMTC on Windows) for global playback keys.
@@ -93,7 +95,6 @@ fn main() -> anyhow::Result<()> {
         },
         logic.subscribe_to_playback_events(),
         logic.request_handle(),
-        logic.get_state(),
     )
     .map_err(|e| tracing::warn!("Failed to initialize media controls: {e}"))
     .ok();
@@ -114,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         similar_songs_loaded_rx,
         library_populated_rx,
         track_updated_rx,
+        error_rx,
         log_buffer,
     );
 
@@ -367,7 +369,7 @@ fn run_app(
             }
             #[cfg(feature = "media-controls")]
             if let Some(mc) = media_controls.as_mut() {
-                mc.update();
+                mc.update(&app.logic);
             }
             last_tick = Instant::now();
         }
@@ -730,7 +732,8 @@ fn handle_mouse_event(app: &mut App, mouse: &MouseEvent, size: Rect) {
                 let seek_pos = std::time::Duration::from_secs_f32(
                     details.track_duration.as_secs_f32() * preview,
                 );
-                app.logic.seek_current_immediate(seek_pos);
+                app.logic
+                    .handle(bc::LogicRequestMessage::SeekImmediate(seek_pos));
             }
             app.scrub_dragging = false;
             app.scrub_preview_ratio = None;
@@ -869,12 +872,12 @@ fn handle_help_bar_click(app: &mut App, x: u16) {
 
     match action {
         Action::Quit => app.quit_confirming = true,
-        Action::PlayPause => app.logic.toggle_current(),
-        Action::Next => app.logic.next(),
-        Action::Previous => app.logic.previous(),
-        Action::NextGroup => app.logic.next_group(),
-        Action::PreviousGroup => app.logic.previous_group(),
-        Action::Stop => app.logic.stop_current(),
+        Action::PlayPause => app.logic.handle(bc::LogicRequestMessage::ToggleCurrent),
+        Action::Next => app.logic.handle(bc::LogicRequestMessage::Next),
+        Action::Previous => app.logic.handle(bc::LogicRequestMessage::Previous),
+        Action::NextGroup => app.logic.handle(bc::LogicRequestMessage::NextGroup),
+        Action::PreviousGroup => app.logic.handle(bc::LogicRequestMessage::PreviousGroup),
+        Action::Stop => app.logic.handle(bc::LogicRequestMessage::StopCurrent),
         Action::Search => app.toggle_search(),
         Action::Lyrics => app.toggle_lyrics(),
         Action::ToggleSidebar => app.toggle_sidebar(),
@@ -883,13 +886,10 @@ fn handle_help_bar_click(app: &mut App, x: u16) {
         Action::VolumeMode => app.volume_editing = !app.volume_editing,
         Action::Star => {
             if let Some(track_id) = app.logic.get_playing_track_id() {
-                let state = app.logic.get_state();
-                let starred = state
-                    .read()
-                    .unwrap()
-                    .library
-                    .track_map
-                    .get(&track_id)
+                let starred = app
+                    .logic
+                    .library()
+                    .track(&track_id)
                     .is_some_and(|t| t.starred);
                 app.logic.set_track_starred(&track_id, !starred);
                 app.library.mark_dirty();

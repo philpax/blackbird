@@ -17,19 +17,22 @@ use std::{
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Sender,
     },
     time::Duration,
 };
 
 use blackbird_state::{FetchAllOutput, RawLibrary, TrackId};
+use blackbird_subsonic as bs;
 
 use crate::{
     AppState, AppStateError, Library,
     audio::AudioSettings,
-    bs, deliver,
+    deliver,
+    error::ErrorReporter,
     library_cache::{self, LibraryCache},
     playback_thread::{PlaybackThread, PlaybackThreadSendHandle, PlaybackToLogicTx, TrackLoadMode},
-    queue::{self, LoadIntent, RequestId, TrackLoader},
+    queue::{self, LoadFailure, LoadIntent, RequestId, TrackLoader},
 };
 
 /// Creates a playback thread from the initial audio settings and the channel
@@ -63,6 +66,9 @@ impl Generation {
 pub(crate) struct InitialFetch {
     pub client: Arc<bs::Client>,
     pub state: Arc<RwLock<AppState>>,
+    pub errors: ErrorReporter,
+    /// Where the restore's track loader reports failed loads.
+    pub load_failed_tx: Sender<LoadFailure>,
     pub cache: Option<LibraryCache>,
     /// The generation this run belongs to; the run stops touching the state
     /// once it is stale.
@@ -110,6 +116,8 @@ impl InitialFetch {
             transcode: self.transcode,
             state: self.state.clone(),
             playback_tx,
+            errors: self.errors.clone(),
+            load_failed_tx: self.load_failed_tx.clone(),
             generation: self.generation.clone(),
         };
         let restore = async {
@@ -184,12 +192,11 @@ impl InitialFetch {
         }
         match result {
             Ok(extensions) => st.open_subsonic_extensions = extensions,
-            Err(e) => {
-                tracing::warn!("Failed to fetch OpenSubsonic extensions: {e}");
-                st.error = Some(AppStateError::OpenSubsonicExtensionsFetchFailed {
+            Err(e) => self
+                .errors
+                .report(AppStateError::OpenSubsonicExtensionsFetchFailed {
                     error: e.to_string(),
-                });
-            }
+                }),
         }
     }
 
@@ -303,11 +310,14 @@ impl InitialFetch {
         }
         let error = error.to_string();
         if has_library {
-            tracing::warn!("Failed to refresh the library: {error}");
-            st.error = Some(AppStateError::LibraryRefreshFailed { error });
-        } else {
-            st.error = Some(AppStateError::InitialFetchFailed { error });
             drop(st);
+            self.errors
+                .report(AppStateError::LibraryRefreshFailed { error });
+        } else {
+            st.library_load_error = Some(error.clone());
+            drop(st);
+            self.errors
+                .report(AppStateError::InitialFetchFailed { error });
             // Notify clients so they leave the loading state and render the
             // connection error instead of staying on a frozen loading screen.
             // Nothing else sets `changed` during loading (no playback, no
@@ -372,7 +382,7 @@ async fn restore_last_track(loader: TrackLoader, restore: ClaimedRestore) {
         }
         match song {
             Ok(child) => {
-                st.library.track_map.insert(track_id.clone(), child.into());
+                st.library.insert_track_details(child.into());
                 st.queue.begin_load(track_id.clone(), request_id);
             }
             Err(e) => {
@@ -453,12 +463,20 @@ mod tests {
         run: InitialFetch,
         state: Arc<RwLock<AppState>>,
         populated_rx: mpsc::Receiver<()>,
+        errors_rx: mpsc::Receiver<AppStateError>,
         library_replaced: Arc<AtomicBool>,
+    }
+
+    /// The errors reported on `errors_rx` since the last call.
+    fn errors(errors_rx: &mpsc::Receiver<AppStateError>) -> Vec<AppStateError> {
+        errors_rx.try_iter().collect()
     }
 
     fn harness(base_url: &str, cache_dir: &std::path::Path) -> Harness {
         let state = Arc::new(RwLock::new(AppState::default()));
         let (library_populated_tx, populated_rx) = mpsc::channel();
+        let (error_tx, errors_rx) = mpsc::channel();
+        let (load_failed_tx, _) = mpsc::channel();
         let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
         let library_replaced = Arc::new(AtomicBool::new(false));
         let run = InitialFetch {
@@ -469,6 +487,8 @@ mod tests {
                 "blackbird-test".to_string(),
             )),
             state: state.clone(),
+            errors: ErrorReporter::new(error_tx),
+            load_failed_tx,
             cache: Some(LibraryCache::new(cache_dir, base_url, "user")),
             generation: Generation::current(&Arc::new(AtomicU64::new(0))),
             transcode: false,
@@ -482,6 +502,7 @@ mod tests {
             run,
             state,
             populated_rx,
+            errors_rx,
             library_replaced,
         }
     }
@@ -515,7 +536,7 @@ mod tests {
         block_on(h.run.run(None));
 
         assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
-        assert!(h.state.read().unwrap().error.is_none());
+        assert_eq!(errors(&h.errors_rx), []);
         assert_eq!(h.populated_rx.try_iter().count(), 1);
         assert!(h.library_replaced.load(Ordering::SeqCst));
         let cached = cache.load().unwrap().expect("the library was cached");
@@ -535,9 +556,10 @@ mod tests {
 
         assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
         assert!(matches!(
-            h.state.read().unwrap().error,
-            Some(AppStateError::LibraryRefreshFailed { .. })
+            errors(&h.errors_rx).as_slice(),
+            [AppStateError::LibraryRefreshFailed { .. }]
         ));
+        assert!(h.state.read().unwrap().library_load_error.is_none());
         assert_eq!(h.populated_rx.try_iter().count(), 1);
     }
 
@@ -548,10 +570,11 @@ mod tests {
         block_on(h.run.run(None));
 
         let st = h.state.read().unwrap();
-        assert!(!st.library.has_loaded_all_tracks);
+        assert!(!st.library.has_loaded_all_tracks());
+        assert!(st.library_load_error.is_some());
         assert!(matches!(
-            st.error,
-            Some(AppStateError::InitialFetchFailed { .. })
+            errors(&h.errors_rx).as_slice(),
+            [AppStateError::InitialFetchFailed { .. }]
         ));
         assert_eq!(h.populated_rx.try_iter().count(), 1);
     }
@@ -594,7 +617,7 @@ mod tests {
         assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
         // Only the cache load populated the library.
         assert_eq!(h.populated_rx.try_iter().count(), 1);
-        assert!(h.state.read().unwrap().error.is_none());
+        assert_eq!(errors(&h.errors_rx), []);
     }
 
     #[test]
@@ -608,8 +631,9 @@ mod tests {
         block_on(h.run.run(None));
 
         let st = h.state.read().unwrap();
-        assert!(!st.library.has_loaded_all_tracks);
-        assert!(st.error.is_none());
+        assert!(!st.library.has_loaded_all_tracks());
+        assert!(st.library_load_error.is_none());
+        assert_eq!(errors(&h.errors_rx), []);
         assert_eq!(h.populated_rx.try_iter().count(), 0);
         assert!(slot.lock().unwrap().is_none());
     }
@@ -681,7 +705,7 @@ mod tests {
 
         assert!(!block_on(h.run.apply(fetched(&["t1"]))));
 
-        assert!(!h.state.read().unwrap().library.has_loaded_all_tracks);
+        assert!(!h.state.read().unwrap().library.has_loaded_all_tracks());
         assert_eq!(h.populated_rx.try_iter().count(), 0);
         assert!(!h.library_replaced.load(Ordering::SeqCst));
     }
@@ -727,8 +751,8 @@ mod tests {
         assert!(st.started_loading_track.is_none());
         assert!(st.queue.current_target().is_none());
         assert!(matches!(
-            st.error,
-            Some(AppStateError::LibraryRefreshFailed { .. })
+            errors(&h.errors_rx).as_slice(),
+            [AppStateError::LibraryRefreshFailed { .. }]
         ));
     }
 }

@@ -123,6 +123,9 @@ pub enum PlaybackToLogicMessage {
     PositionChanged(TrackAndPosition),
     TrackEnded,
     FailedToPlayTrack(TrackId, String),
+    /// The track staged for gapless playback couldn't be decoded. The
+    /// current track keeps playing, and ends as if nothing had been staged.
+    FailedToQueueNextTrack(TrackId, String),
     /// Audio can't be played at all: the audio device couldn't be opened, or
     /// audio support wasn't compiled in. Sent when that is discovered, and
     /// again whenever a track is loaded.
@@ -296,8 +299,8 @@ fn run(
                     match controller.append_next(track) {
                         Ok(()) => tracing::debug!("Appended next track {track_id}"),
                         Err(e) => {
-                            tracing::warn!("Failed to decode next track {track_id}: {e}");
-                            let _ = logic_tx.send(PTLM::FailedToPlayTrack(track_id, e.to_string()));
+                            let _ = logic_tx
+                                .send(PTLM::FailedToQueueNextTrack(track_id, e.to_string()));
                         }
                     }
                 }

@@ -51,14 +51,14 @@ pub enum TrackIndicator {
 /// applying hover underline if needed.
 pub fn render_track_line(
     track_id: &TrackId,
-    app_state: &bc::AppState,
+    library: &bc::Library,
     style: &shared_style::Style,
     is_selected: bool,
     indicator: TrackIndicator,
     dimmed: bool,
     width: u16,
 ) -> Line<'static> {
-    let details = TrackDisplayDetails::from_track_id(track_id, app_state);
+    let details = TrackDisplayDetails::from_track_id(track_id, library);
     let Some(details) = details else {
         return Line::from(Span::styled(
             format!("[{track_id}]"),
@@ -610,8 +610,8 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
     let line = if let Some(lyrics_line) = lyrics_line {
         let mut spans = Vec::new();
         // Timestamp prefix, matching the full lyrics panel style.
-        if let Some(start_ms) = lyrics_line.start {
-            let timestamp_secs = (start_ms / 1000) as u32;
+        if let Some(start) = lyrics_line.start {
+            let timestamp_secs = start.as_secs() as u32;
             let timestamp_str = blackbird_core::util::seconds_to_hms_string(timestamp_secs, false);
             spans.push(Span::styled(
                 format!(" {timestamp_str:>6} "),
@@ -621,7 +621,7 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
             spans.push(Span::raw(" "));
         }
         spans.push(Span::styled(
-            &lyrics_line.value,
+            &lyrics_line.text,
             Style::default().fg(style.general.text().to_color()),
         ));
         Line::from(spans)
@@ -671,7 +671,7 @@ pub fn handle_scrub_volume_click(app: &mut App, scrub_area: Rect, x: u16) {
             let clamped_x = x.min(sv.scrub_bar.x + interactive - 1);
             let ratio = (clamped_x - sv.scrub_bar.x) as f32 / interactive as f32;
             // Set preview ratio for instant visual feedback; the actual seek
-            // is deferred until mouse-up via `seek_current_immediate`.
+            // is deferred until mouse-up via `LogicRequestMessage::SeekImmediate`.
             app.scrub_preview_ratio = Some(ratio);
         }
     }
@@ -1005,11 +1005,11 @@ mod render_tests {
     /// details are unavailable, and that the indicator prefix is correct.
     #[test]
     fn test_render_track_line_fallback() {
-        use blackbird_core::AppState;
+        use blackbird_core::Library;
         use blackbird_core::blackbird_state::TrackId;
 
-        // Empty state: no tracks, so from_track_id returns None.
-        let state = AppState::default();
+        // Empty library: no tracks, so from_track_id returns None.
+        let state = Library::default();
 
         let style = blackbird_client_shared::style::Style::default();
         let track_id = TrackId("nonexistent".into());

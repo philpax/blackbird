@@ -39,7 +39,7 @@ The current-track sidebar is split into ordered components configured under `[la
 - `components` — the ordered component list, e.g. `["lyrics", "similar_songs"]` (default).
 - `similar_songs_count` — how many similar songs to request (default 20).
 
-Similar songs come from the server's OpenSubsonic surface. blackbird discovers the server's extensions via `getOpenSubsonicExtensions` at load/reload: when the server advertises `sonicSimilarity` (e.g. Navidrome with the AudioMuse-AI plugin), the sonic-similarity endpoint is used; otherwise it falls back to `getSimilarSongs2`.
+Similar songs come from the server's OpenSubsonic surface. blackbird discovers the server's extensions via `getOpenSubsonicExtensions` at load/reload: when the server advertises `sonicSimilarity` (e.g. Navidrome with the AudioMuse-AI plugin), the sonic-similarity endpoint is used; otherwise it falls back to the standard Subsonic `getSimilarSongs`.
 
 ---
 

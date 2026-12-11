@@ -1,8 +1,6 @@
 //! Media controls (MPRIS / Windows SMTC) shared between the blackbird clients.
-use std::sync::{Arc, RwLock};
-
 use blackbird_core::{
-    AppState, LogicRequestHandle, LogicRequestMessage, PlaybackState, PlaybackToLogicMessage,
+    Logic, LogicRequestHandle, LogicRequestMessage, PlaybackState, PlaybackToLogicMessage,
     PlaybackToLogicRx, TrackDisplayDetails,
 };
 use souvlaki::{
@@ -12,7 +10,6 @@ use souvlaki::{
 pub struct Controls {
     controls: MediaControls,
     playback_to_logic_rx: PlaybackToLogicRx,
-    state: Arc<RwLock<AppState>>,
 }
 
 impl Controls {
@@ -20,7 +17,6 @@ impl Controls {
         hwnd: Option<*mut std::ffi::c_void>,
         playback_to_logic_rx: PlaybackToLogicRx,
         logic_request: LogicRequestHandle,
-        state: Arc<RwLock<AppState>>,
     ) -> Result<Self, souvlaki::Error> {
         let mut controls = MediaControls::new(PlatformConfig {
             dbus_name: "blackbird",
@@ -68,17 +64,18 @@ impl Controls {
         Ok(Self {
             controls,
             playback_to_logic_rx,
-            state,
         })
     }
 
-    pub fn update(&mut self) {
+    /// Updates the controls from the playback events since the last call,
+    /// looking tracks up in `logic`'s library.
+    pub fn update(&mut self, logic: &Logic) {
         while let Ok(event) = self.playback_to_logic_rx.try_recv() {
             let result = match event {
                 PlaybackToLogicMessage::TrackStarted(track_and_position) => {
                     let display_details = TrackDisplayDetails::from_track_and_position(
                         &track_and_position,
-                        &self.state.read().unwrap(),
+                        &logic.library(),
                     );
                     if let Some(display_details) = display_details {
                         self.controls.set_metadata(MediaMetadata {
@@ -110,6 +107,7 @@ impl Controls {
                 }
                 PlaybackToLogicMessage::TrackEnded
                 | PlaybackToLogicMessage::FailedToPlayTrack(..)
+                | PlaybackToLogicMessage::FailedToQueueNextTrack(..)
                 | PlaybackToLogicMessage::PlaybackUnavailable(..) => {
                     // PlaybackStateChanged will take care of this
                     Ok(())

@@ -1,5 +1,5 @@
 use blackbird_client_shared::cover_art_cache::Resolution;
-use blackbird_core::{PlaybackMode, PlaybackState};
+use blackbird_core::{self as bc, PlaybackMode, PlaybackState};
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
@@ -39,14 +39,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // -- Track info --
     let album_starred = app
         .logic
-        .get_state()
-        .read()
-        .unwrap()
-        .library
-        .albums
-        .get(&tdd.album_id)
-        .map(|a| a.starred)
-        .unwrap_or(false);
+        .library()
+        .album(&tdd.album_id)
+        .is_some_and(|a| a.starred);
 
     // Determine heart hover state based on mouse position.
     let info_area = np.track_info;
@@ -130,14 +125,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_idle(frame: &mut Frame, app: &App, area: Rect) {
     let style = &app.config.style;
-    let track_count = app
-        .logic
-        .get_state()
-        .read()
-        .unwrap()
-        .library
-        .track_ids
-        .len();
+    let track_count = app.logic.library().track_count();
     let has_loaded = app.logic.has_loaded_all_tracks();
 
     let mut lines = vec![Line::from(Span::styled(
@@ -298,14 +286,9 @@ pub fn handle_mouse_click(app: &mut App, area: Rect, x: u16, y: u16) {
                 if let Some(track_id) = app.logic.get_playing_track_id() {
                     let starred = app
                         .logic
-                        .get_state()
-                        .read()
-                        .unwrap()
-                        .library
-                        .track_map
-                        .get(&track_id)
-                        .map(|t| t.starred)
-                        .unwrap_or(false);
+                        .library()
+                        .track(&track_id)
+                        .is_some_and(|t| t.starred);
                     app.logic.set_track_starred(&track_id, !starred);
                     app.library.mark_dirty();
                 }
@@ -314,14 +297,9 @@ pub fn handle_mouse_click(app: &mut App, area: Rect, x: u16, y: u16) {
             {
                 let starred = app
                     .logic
-                    .get_state()
-                    .read()
-                    .unwrap()
-                    .library
-                    .albums
-                    .get(&details.album_id)
-                    .map(|a| a.starred)
-                    .unwrap_or(false);
+                    .library()
+                    .album(&details.album_id)
+                    .is_some_and(|a| a.starred);
                 app.logic.set_album_starred(&details.album_id, !starred);
                 app.library.mark_dirty();
             }
@@ -353,10 +331,18 @@ pub fn handle_mouse_click(app: &mut App, area: Rect, x: u16, y: u16) {
             if rel_x >= btn_start {
                 let btn_x = rel_x - btn_start;
                 match btn_x {
-                    super::layout::TRANSPORT_BTN_PREV => app.logic.previous(),
-                    super::layout::TRANSPORT_BTN_PLAY => app.logic.toggle_current(),
-                    super::layout::TRANSPORT_BTN_STOP => app.logic.stop_current(),
-                    super::layout::TRANSPORT_BTN_NEXT => app.logic.next(),
+                    super::layout::TRANSPORT_BTN_PREV => {
+                        app.logic.handle(bc::LogicRequestMessage::Previous)
+                    }
+                    super::layout::TRANSPORT_BTN_PLAY => {
+                        app.logic.handle(bc::LogicRequestMessage::ToggleCurrent)
+                    }
+                    super::layout::TRANSPORT_BTN_STOP => {
+                        app.logic.handle(bc::LogicRequestMessage::StopCurrent)
+                    }
+                    super::layout::TRANSPORT_BTN_NEXT => {
+                        app.logic.handle(bc::LogicRequestMessage::Next)
+                    }
                     _ => {}
                 }
             }
@@ -472,10 +458,13 @@ mod tests {
     /// Builds a queue. The test server never responds, so the initial fetch
     /// can't fail and reject or cancel a transport action's playback request.
     fn queue_with(app: &mut App, tracks: &[&str], index: usize) {
-        let state = app.logic.get_state();
-        let mut st = state.write().unwrap();
-        st.queue
-            .set_order(tracks.iter().map(|t| TrackId((*t).into())).collect(), index);
+        app.logic
+            .set_queue_order(tracks.iter().map(|t| TrackId((*t).into())).collect(), index);
+    }
+
+    /// The track the queue is on, which a transport button moves to.
+    fn queue_current(app: &App) -> Option<TrackId> {
+        app.logic.queue_window(0).current().cloned()
     }
 
     #[test]
@@ -484,10 +473,7 @@ mod tests {
         queue_with(&mut app, &["t1", "t2"], 0);
         let size = Rect::new(0, 0, 120, 24);
         click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_NEXT);
-        let state = app.logic.get_state();
-        let st = state.read().unwrap();
-        assert_eq!(st.queue.current_index(), 1);
-        assert_eq!(st.queue.current_target(), Some(&TrackId("t2".into())));
+        assert_eq!(queue_current(&app), Some(TrackId("t2".into())));
     }
 
     #[test]
@@ -496,10 +482,7 @@ mod tests {
         queue_with(&mut app, &["t1", "t2"], 1);
         let size = Rect::new(0, 0, 120, 24);
         click_transport(&mut app, size, crate::ui::layout::TRANSPORT_BTN_PREV);
-        let state = app.logic.get_state();
-        let st = state.read().unwrap();
-        assert_eq!(st.queue.current_index(), 0);
-        assert_eq!(st.queue.current_target(), Some(&TrackId("t1".into())));
+        assert_eq!(queue_current(&app), Some(TrackId("t1".into())));
     }
 
     #[test]

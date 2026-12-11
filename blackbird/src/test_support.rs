@@ -48,6 +48,7 @@ pub(crate) fn test_app() -> TestApp {
         similar_songs_loaded_rx,
         library_populated_rx,
         track_updated_rx,
+        error_rx,
     } = receivers;
     let logic = bc::Logic::new(args);
     let playback_to_logic_rx = logic.subscribe_to_playback_events();
@@ -61,14 +62,10 @@ pub(crate) fn test_app() -> TestApp {
         similar_songs_loaded_rx,
         library_populated_rx,
         track_updated_rx,
+        error_rx,
         LogBuffer::new(),
     );
-    app.logic
-        .get_state()
-        .write()
-        .unwrap()
-        .library
-        .has_loaded_all_tracks = true;
+    app.logic.set_has_loaded_all_tracks(true);
     app.config.layout.base.sidebar.enabled = false;
 
     TestApp {

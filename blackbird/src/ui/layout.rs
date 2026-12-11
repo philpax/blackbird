@@ -773,15 +773,11 @@ mod tests {
         let _ = app.lyrics.shared.on_track_started(track_id, true);
         let lyrics_data = bc::LyricsData {
             track_id: track_id.clone(),
-            lyrics: Some(bc::bs::StructuredLyrics {
-                display_artist: None,
-                display_title: None,
-                lang: None,
-                offset: None,
+            lyrics: Some(bc::Lyrics {
                 synced: true,
-                line: vec![bc::bs::LyricLine {
-                    start: Some(0),
-                    value: "First line".to_string(),
+                lines: vec![bc::LyricLine {
+                    start: Some(std::time::Duration::ZERO),
+                    text: "First line".to_string(),
                 }],
             }),
         };
@@ -1011,12 +1007,7 @@ mod tests {
         let mut app = test_app();
         app.focused_panel = FocusedPanel::Library;
         app.config.layout.base.sidebar.enabled = true;
-        app.logic
-            .get_state()
-            .write()
-            .unwrap()
-            .library
-            .has_loaded_all_tracks = false;
+        app.logic.set_has_loaded_all_tracks(false);
         assert_visible_components(&mut app, &[VisibleComponent::MainPanel], "Loading");
 
         // --- Library with sidebar + inline on + synced ---

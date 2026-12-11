@@ -87,6 +87,7 @@ pub struct App {
     pub similar_songs_loaded_rx: std::sync::mpsc::Receiver<bc::SimilarSongsData>,
     pub library_populated_rx: std::sync::mpsc::Receiver<()>,
     pub track_updated_rx: std::sync::mpsc::Receiver<()>,
+    pub error_rx: std::sync::mpsc::Receiver<bc::AppStateError>,
 
     // Global UI orchestration
     pub focused_panel: FocusedPanel,
@@ -160,6 +161,7 @@ impl App {
         similar_songs_loaded_rx: std::sync::mpsc::Receiver<bc::SimilarSongsData>,
         library_populated_rx: std::sync::mpsc::Receiver<()>,
         track_updated_rx: std::sync::mpsc::Receiver<()>,
+        error_rx: std::sync::mpsc::Receiver<bc::AppStateError>,
         log_buffer: LogBuffer,
     ) -> Self {
         // Compute derived flags before `config` is moved into the struct.
@@ -175,6 +177,7 @@ impl App {
             similar_songs_loaded_rx,
             library_populated_rx,
             track_updated_rx,
+            error_rx,
 
             last_config_check: Instant::now(),
             last_config_reload_error: None,
@@ -297,13 +300,10 @@ impl App {
             changed = true;
             if let PlaybackToLogicMessage::TrackStarted(tap) = event {
                 // Scroll to the new track unless it is already visible.
-                let visible = {
-                    let state = self.logic.get_state();
-                    let state = state.read().unwrap();
-                    self.library
-                        .find_flat_index_for_track(&state, &tap.track_id)
-                        .is_some_and(|idx| self.library.is_index_visible(idx))
-                };
+                let visible = self
+                    .library
+                    .find_flat_index_for_track(&tap.track_id)
+                    .is_some_and(|idx| self.library.is_index_visible(idx));
                 if !visible {
                     self.library.scroll_to_track = Some(tap.track_id.clone());
                 }
@@ -354,8 +354,6 @@ impl App {
                     && self.config.layout.base.sidebar.enabled;
                 if similar_enabled || panel_open {
                     self.similar_songs.on_fetch_started(&tap.track_id);
-                    // A new track wipes any stale similar/extension fetch error.
-                    self.logic.clear_similar_errors();
                     self.logic.request_similar_songs(
                         &tap.track_id,
                         self.config.layout.base.sidebar.similar_songs_count,
@@ -382,11 +380,6 @@ impl App {
                 .is_some_and(|id| id == &similar_data.track_id)
             {
                 self.similar_songs.on_loaded(&similar_data);
-                // A successful delivery (non-empty result, meaning the server
-                // responded) clears any stale similar/extension fetch error.
-                if !similar_data.similar.is_empty() {
-                    self.logic.clear_similar_errors();
-                }
             }
         }
 
@@ -404,15 +397,13 @@ impl App {
             self.library.ensure_selection_on_track(&self.logic);
 
             // Populate the background art prefetch queue with all album cover art IDs.
-            let state = self.logic.get_state();
-            let state = state.read().unwrap();
-            let ids: Vec<_> = state
-                .library
-                .groups
+            let ids: Vec<_> = self
+                .logic
+                .library()
+                .groups()
                 .iter()
                 .filter_map(|g| g.cover_art_id.clone())
                 .collect();
-            drop(state);
             self.cover_art_cache.populate_prefetch_queue(ids);
         }
 
@@ -422,11 +413,15 @@ impl App {
             self.library.mark_dirty();
         }
 
+        // Errors are shown in the log panel.
+        while let Ok(error) = self.error_rx.try_recv() {
+            changed = true;
+            log_error(&error, &self.logic.library());
+        }
+
         // Handle scroll-to-track.
         if let Some(track_id) = self.library.scroll_to_track.take() {
-            let state = self.logic.get_state();
-            let state = state.read().unwrap();
-            if let Some(index) = self.library.find_flat_index_for_track(&state, &track_id) {
+            if let Some(index) = self.library.find_flat_index_for_track(&track_id) {
                 self.library.selected_index = index;
                 self.library.center_viewport_on_selection();
                 changed = true;
@@ -700,16 +695,29 @@ impl App {
     }
 
     pub fn seek_relative(&mut self, seconds: i64) {
-        if let Some(details) = self.logic.get_track_display_details() {
-            let current = details.track_position;
-            let delta = Duration::from_secs(seconds.unsigned_abs());
-            let new_pos = if seconds > 0 {
-                current + delta
-            } else {
-                current.saturating_sub(delta)
-            };
-            self.logic.seek_current(new_pos);
+        self.logic
+            .handle(bc::LogicRequestMessage::SeekBy { seconds });
+    }
+}
+
+/// The log target of errors reported by the logic, so that they can be told
+/// apart from the logic's own logging.
+const ERROR_LOG_TARGET: &str = "blackbird::error";
+
+/// Logs an error reported by the logic. Failures that leave something
+/// usable behind (a cached library, missing cover art or similar songs) are
+/// warnings; the rest are errors.
+fn log_error(error: &bc::AppStateError, library: &bc::Library) {
+    let name = error.display_name();
+    let message = error.display_message(library);
+    match error {
+        bc::AppStateError::LibraryRefreshFailed { .. }
+        | bc::AppStateError::CoverArtFetchFailed { .. }
+        | bc::AppStateError::SimilarSongsFetchFailed { .. }
+        | bc::AppStateError::OpenSubsonicExtensionsFetchFailed { .. } => {
+            tracing::warn!(target: ERROR_LOG_TARGET, "{name}: {message}");
         }
+        _ => tracing::error!(target: ERROR_LOG_TARGET, "{name}: {message}"),
     }
 }
 
@@ -717,20 +725,17 @@ impl App {
 mod tests {
     use std::time::Duration;
 
+    use blackbird_core::{self as bc, blackbird_state::TrackId};
     use ratatui::{Terminal, backend::TestBackend};
+    use tracing_subscriber::layer::SubscriberExt as _;
 
-    use super::{MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL};
-    use crate::test_support::test_app;
+    use super::{ERROR_LOG_TARGET, MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL};
+    use crate::{log_buffer::LogBufferLayer, test_support::test_app};
 
     /// Sets whether the library reports itself as fully loaded, which is what
     /// selects the animated loading screen over the track list.
     fn set_loaded(app: &mut crate::app::App, loaded: bool) {
-        app.logic
-            .get_state()
-            .write()
-            .unwrap()
-            .library
-            .has_loaded_all_tracks = loaded;
+        app.logic.set_has_loaded_all_tracks(loaded);
     }
 
     /// Renders one frame the way the event loop does, and reports whether the
@@ -795,7 +800,7 @@ mod tests {
         // The test server never responds, so the initial fetch can't report
         // an error that the library area would draw instead of the loading
         // screen.
-        assert!(app.logic.get_error().is_none());
+        assert!(app.logic.library_load_error().is_none());
 
         set_loaded(&mut app, false);
 
@@ -811,5 +816,50 @@ mod tests {
         set_loaded(&mut app, true);
         assert_eq!(render_frame(&mut app), None);
         assert!(!app.needs_redraw);
+    }
+
+    #[test]
+    fn reported_errors_appear_in_the_log_panel() {
+        let mut app = test_app();
+        let (error_tx, error_rx) = std::sync::mpsc::channel();
+        app.error_rx = error_rx;
+        error_tx
+            .send(bc::AppStateError::StarTrackFailed {
+                track_id: TrackId("t1".into()),
+                error: "boom".into(),
+            })
+            .unwrap();
+        error_tx
+            .send(bc::AppStateError::CoverArtFetchFailed {
+                cover_art_id: bc::blackbird_state::CoverArtId("c1".into()),
+                error: "gone".into(),
+            })
+            .unwrap();
+
+        let subscriber =
+            tracing_subscriber::registry().with(LogBufferLayer::new(app.logs.log_buffer.clone()));
+        tracing::subscriber::with_default(subscriber, || app.tick());
+
+        let logged: Vec<_> = app
+            .logs
+            .log_buffer
+            .get_entries()
+            .into_iter()
+            .filter(|entry| entry.target == ERROR_LOG_TARGET)
+            .map(|entry| (entry.level, entry.message))
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                (
+                    tracing::Level::ERROR,
+                    "Failed to star track: `unknown track t1`: boom".to_string()
+                ),
+                (
+                    tracing::Level::WARN,
+                    "Failed to fetch cover art: `c1`: gone".to_string()
+                ),
+            ]
+        );
     }
 }

@@ -5,10 +5,11 @@
 use std::sync::mpsc::{Receiver, channel};
 
 pub use blackbird_state::test_support::*;
+use blackbird_state::{RawLibrary, TrackId};
 
 use crate::{
-    AudioSettings, CoverArt, LogicArgs, LyricsData, PlaybackMode, ServerSettings, SimilarSongsData,
-    SortOrder,
+    AppStateError, AudioSettings, CoverArt, Logic, LogicArgs, LyricsData, PlaybackMode,
+    ServerSettings, SimilarSongsData, SortOrder,
 };
 
 /// The receiving ends of the channels a [`Logic`](crate::Logic) built from
@@ -19,6 +20,7 @@ pub struct LogicReceivers {
     pub similar_songs_loaded_rx: Receiver<SimilarSongsData>,
     pub library_populated_rx: Receiver<()>,
     pub track_updated_rx: Receiver<()>,
+    pub error_rx: Receiver<AppStateError>,
 }
 
 impl LogicArgs {
@@ -33,6 +35,7 @@ impl LogicArgs {
         let (similar_songs_loaded_tx, similar_songs_loaded_rx) = channel();
         let (library_populated_tx, library_populated_rx) = channel();
         let (track_updated_tx, track_updated_rx) = channel();
+        let (error_tx, error_rx) = channel();
         let args = LogicArgs {
             server: ServerSettings {
                 base_url: base_url.to_string(),
@@ -50,6 +53,7 @@ impl LogicArgs {
             similar_songs_loaded_tx,
             library_populated_tx,
             track_updated_tx,
+            error_tx,
         };
         let receivers = LogicReceivers {
             cover_art_loaded_rx,
@@ -57,7 +61,28 @@ impl LogicArgs {
             similar_songs_loaded_rx,
             library_populated_rx,
             track_updated_rx,
+            error_rx,
         };
         (args, receivers)
+    }
+}
+
+/// Setters for tests that need the logic in a particular state.
+impl Logic {
+    /// Marks the library loaded (or not), whatever it holds.
+    pub fn set_has_loaded_all_tracks(&self, loaded: bool) {
+        self.write_state().library.set_has_loaded_all_tracks(loaded);
+    }
+
+    /// Replaces the library with `raw`.
+    pub fn replace_library(&self, raw: RawLibrary) {
+        let mut st = self.write_state();
+        let sort_order = st.sort_order;
+        st.library.replace(raw.build(), sort_order, None);
+    }
+
+    /// Replaces the queue's ordering and position.
+    pub fn set_queue_order(&self, tracks: Vec<TrackId>, current_index: usize) {
+        self.write_state().queue.set_order(tracks, current_index);
     }
 }

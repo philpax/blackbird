@@ -755,14 +755,11 @@ impl LibraryState {
 
     /// Rebuilds the cached flat library from the current state.
     fn rebuild_flat_library(&mut self, logic: &bc::Logic) {
-        let state = logic.get_state();
-        let state = state.read().unwrap();
+        let library = logic.library();
 
-        let groups = state.library.groups.iter().map(|group| {
-            let created = state
-                .library
-                .albums
-                .get(&group.album_id)
+        let groups = library.groups().iter().map(|group| {
+            let created = library
+                .album(&group.album_id)
                 .map(|a| a.created.to_string());
 
             let header = LibraryEntry::GroupHeader {
@@ -781,7 +778,7 @@ impl LibraryState {
                 .iter()
                 .enumerate()
                 .filter_map(|(track_index, track_id)| {
-                    let track = state.library.track_map.get(track_id)?;
+                    let track = library.track(track_id)?;
                     Some(LibraryEntry::Track {
                         id: track.id.clone(),
                         title: track.title.to_string(),
@@ -806,11 +803,7 @@ impl LibraryState {
     }
 
     /// Finds the flat index for a given track in the library.
-    pub fn find_flat_index_for_track(
-        &self,
-        _state: &bc::AppState,
-        target_track_id: &TrackId,
-    ) -> Option<usize> {
+    pub fn find_flat_index_for_track(&self, target_track_id: &TrackId) -> Option<usize> {
         self.cached_flat_library.iter().position(
             |entry| matches!(entry, LibraryEntry::Track { id, .. } if id == target_track_id),
         )
@@ -1125,19 +1118,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     if !has_loaded {
         // Check if the initial fetch failed (server unreachable, auth error, etc.).
-        if let Some(bc::AppStateError::InitialFetchFailed { ref error }) = app.logic.get_error() {
-            draw_connection_error(frame, &app.config.style, error, app.config_path(), inner);
+        if let Some(error) = app.logic.library_load_error() {
+            draw_connection_error(frame, &app.config.style, &error, app.config_path(), inner);
             return;
         }
 
-        let track_count = app
-            .logic
-            .get_state()
-            .read()
-            .unwrap()
-            .library
-            .track_ids
-            .len();
+        let track_count = app.logic.library().track_count();
         // The loading screen animates, so it asks to be redrawn for as long as
         // it is on screen; nothing else changes during the initial fetch.
         app.request_render_animation(super::loading::FRAME_INTERVAL);
@@ -1811,12 +1797,12 @@ pub fn handle_key(app: &mut App, action: Action) {
 
     match action {
         Action::Quit => app.quit_confirming = true,
-        Action::PlayPause => app.logic.toggle_current(),
-        Action::Next => app.logic.next(),
-        Action::Previous => app.logic.previous(),
-        Action::NextGroup => app.logic.next_group(),
-        Action::PreviousGroup => app.logic.previous_group(),
-        Action::Stop => app.logic.stop_current(),
+        Action::PlayPause => app.logic.handle(bc::LogicRequestMessage::ToggleCurrent),
+        Action::Next => app.logic.handle(bc::LogicRequestMessage::Next),
+        Action::Previous => app.logic.handle(bc::LogicRequestMessage::Previous),
+        Action::NextGroup => app.logic.handle(bc::LogicRequestMessage::NextGroup),
+        Action::PreviousGroup => app.logic.handle(bc::LogicRequestMessage::PreviousGroup),
+        Action::Stop => app.logic.handle(bc::LogicRequestMessage::StopCurrent),
         Action::CyclePlaybackMode(dir) => app.cycle_playback_mode(dir),
         Action::ToggleSortOrder(dir) => {
             let scroll_target = app.library.selected_track_id().cloned();
@@ -1846,13 +1832,10 @@ pub fn handle_key(app: &mut App, action: Action) {
         Action::SeekForward => app.seek_relative(super::layout::SEEK_STEP_SECS),
         Action::Star => {
             if let Some(track_id) = app.logic.get_playing_track_id() {
-                let state = app.logic.get_state();
-                let starred = state
-                    .read()
-                    .unwrap()
-                    .library
-                    .track_map
-                    .get(&track_id)
+                let starred = app
+                    .logic
+                    .library()
+                    .track(&track_id)
                     .is_some_and(|t| t.starred);
                 app.logic.set_track_starred(&track_id, !starred);
                 app.library.mark_dirty();
@@ -2291,11 +2274,7 @@ mod tests {
     /// Replaces the app's library with the given albums, each an album ID and
     /// its track IDs.
     fn set_library(app: &crate::app::App, albums: &[(&str, &[&str])]) {
-        app.logic.get_state().write().unwrap().library.replace(
-            raw_library(albums).build(),
-            bc::SortOrder::Alphabetical,
-            None,
-        );
+        app.logic.replace_library(raw_library(albums));
     }
 
     fn select_track(app: &mut crate::app::App, track_id: &str) {
