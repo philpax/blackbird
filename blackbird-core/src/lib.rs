@@ -4,13 +4,13 @@ pub use blackbird_state;
 use blackbird_state::{AlbumId, CoverArtId, Track, TrackId};
 use blackbird_subsonic as bs;
 use smol_str::SmolStr;
+use tokio::sync::broadcast::error::TryRecvError;
 
 use std::{
-    ops::Deref,
-    path::{Path, PathBuf},
+    ops::{Deref, RangeInclusive},
+    path::PathBuf,
     sync::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::Duration,
@@ -25,23 +25,19 @@ mod playback_thread;
 use playback_thread::{LogicToPlaybackMessage, PlaybackThread, PlaybackThreadSendHandle};
 pub use playback_thread::{PlaybackState, PlaybackToLogicMessage, PlaybackToLogicRx};
 
-mod tokio_thread;
-use tokio_thread::TokioThread;
-
 mod in_flight;
-use in_flight::InFlight;
 
 pub(crate) mod queue;
+use queue::GroupDirection;
 pub use queue::QueueWindow;
-use queue::{GroupDirection, LoadFailure};
 
 mod app_state;
-use app_state::{AppState, ScrobbleState};
+use app_state::AppState;
 pub use app_state::{PlaybackMode, SortOrder, TrackAndPosition};
 
 mod error;
-pub use error::AppStateError;
 use error::ErrorReporter;
+pub use error::{LogicError, Named, StarredItem};
 
 mod lyrics;
 pub use lyrics::{LyricLine, Lyrics};
@@ -50,22 +46,29 @@ mod library;
 pub use library::{Library, LibraryGeneration};
 
 mod initial_fetch;
-use initial_fetch::{Generation, InitialFetch};
+use initial_fetch::InitialFetch;
 
 mod library_cache;
-use library_cache::LibraryCache;
+
+mod scrobble;
+use scrobble::ScrobbleState;
+
+mod session;
+use session::{Internal, Session, TaskContext};
+
+/// How to reach a server.
+pub use blackbird_shared::config::Server;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 pub struct Logic {
-    // N.B. `playback_thread` must be declared before `tokio_thread` so that it
-    // drops first. `TokioThread` drop blocks while spawned tasks (which hold
-    // `PlaybackThreadSendHandle` clones) complete; if that runs before
-    // `PlaybackThread::Drop` sends `Shutdown`, audio keeps playing until the
-    // runtime finishes shutting down.
-    playback_thread: Option<PlaybackThread>,
-    tokio_thread: TokioThread,
+    // N.B. `session` must be declared before `runtime` so that it drops
+    // first. Dropping the runtime waits for its worker threads to finish
+    // what they are running; if that ran before the session's playback
+    // thread was told to shut down, audio would keep playing meanwhile.
+    session: Session,
+    runtime: tokio::runtime::Runtime,
 
     /// Broadcast channel for playback events. Owned by `Logic` so that
     /// subscribers (media controls, TUI event loop) can be created before the
@@ -73,80 +76,19 @@ pub struct Logic {
     playback_event_tx: tokio::sync::broadcast::Sender<PlaybackToLogicMessage>,
     playback_to_logic_rx: PlaybackToLogicRx,
 
-    /// Slot where the async `initial_fetch` task deposits a newly created
-    /// `PlaybackThread` once the server connection succeeds. `update()` moves
-    /// it into `self.playback_thread` on the main thread.
-    playback_thread_slot: Arc<std::sync::Mutex<Option<PlaybackThread>>>,
-    /// Set by the async `initial_fetch` task whenever it replaces the library.
-    /// A restored track may start loading before the queue exists, and a
-    /// refreshed library may change the queue, so `update()` re-establishes
-    /// what depends on the queue on the main thread.
-    library_replaced: Arc<AtomicBool>,
-    /// Bumped whenever the server settings change, so that a stale
-    /// `initial_fetch` run (or track load) stops touching the state.
-    library_generation: Arc<AtomicU64>,
     /// Where the library cache is kept, if caching is enabled.
     library_cache_dir: Option<PathBuf>,
 
     logic_request_tx: LogicRequestHandle,
     logic_request_rx: Receiver<LogicRequestMessage>,
-    /// Track loads that failed for the queue target, which the target is
-    /// skipped past on the main thread.
-    load_failed_tx: Sender<LoadFailure>,
-    load_failed_rx: Receiver<LoadFailure>,
 
     cover_art_loaded_tx: Sender<CoverArt>,
     lyrics_loaded_tx: Sender<LyricsData>,
     similar_songs_loaded_tx: Sender<SimilarSongsData>,
     library_populated_tx: Sender<()>,
-    track_updated_tx: Sender<()>,
     errors: ErrorReporter,
 
     state: Arc<RwLock<AppState>>,
-    session: Session,
-}
-
-/// The name blackbird identifies itself to the server with.
-const CLIENT_NAME: &str = "blackbird";
-
-/// How to reach a server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerSettings {
-    pub base_url: String,
-    pub username: String,
-    pub password: String,
-    /// Whether to have the server transcode tracks before streaming them.
-    pub transcode: bool,
-}
-
-/// Everything that belongs to the connection to one server. Replaced as a
-/// whole when the server settings change, so that nothing carries over.
-struct Session {
-    client: Arc<bs::Client>,
-    transcode: bool,
-    library_cache: Option<LibraryCache>,
-    lyrics_requests: InFlight<TrackId>,
-    similar_requests: InFlight<TrackId>,
-}
-
-impl Session {
-    fn new(server: ServerSettings, library_cache_dir: Option<&Path>) -> Self {
-        let library_cache =
-            library_cache_dir.map(|dir| LibraryCache::new(dir, &server.base_url, &server.username));
-        let client = Arc::new(bs::Client::new(
-            server.base_url,
-            server.username,
-            server.password,
-            CLIENT_NAME.to_string(),
-        ));
-        Self {
-            client,
-            transcode: server.transcode,
-            library_cache,
-            lyrics_requests: InFlight::default(),
-            similar_requests: InFlight::default(),
-        }
-    }
 }
 
 /// Delivers `value` to a client over `tx`. The client may stop listening
@@ -180,7 +122,7 @@ pub enum LogicRequestMessage {
     },
     Next,
     /// Go to the previous track, or restart the current one if it has been
-    /// playing for a few seconds.
+    /// playing for longer than [`RESTART_THRESHOLD`].
     Previous,
     NextGroup,
     PreviousGroup,
@@ -207,6 +149,18 @@ pub struct CoverArt {
     pub requested_size: Option<usize>,
 }
 
+/// How long a requested track must have been loading before frontends say
+/// so; see [`Logic::should_show_loading_indicator`].
+const LOADING_INDICATOR_DELAY: Duration = Duration::from_millis(100);
+
+/// How long a track must have played for [`LogicRequestMessage::Previous`]
+/// to restart it rather than go to the previous track.
+pub const RESTART_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// The numbers of similar songs that can be requested; see
+/// [`Logic::request_similar_songs`].
+pub const SIMILAR_SONGS_COUNT: RangeInclusive<usize> = 1..=100;
+
 /// How many albums either side of the next track's album have their cover
 /// art kept warm, approximating a page of albums.
 pub(crate) const NEXT_TRACK_SURROUNDING_GROUPS: usize = 3;
@@ -222,10 +176,17 @@ pub struct LyricsData {
 pub struct SimilarSongsData {
     pub track_id: TrackId,
     /// The similar tracks, which need not be in the library. Empty if the
-    /// fetch failed, which is reported as an [`AppStateError`].
+    /// fetch failed, which is reported as a [`LogicError`].
     pub similar: Vec<Track>,
 }
 
+/// The duration shown for a track whose duration the server didn't give.
+/// Not zero, so that frontends can divide positions by it.
+const UNKNOWN_TRACK_DURATION: Duration = Duration::from_secs(1);
+
+/// What frontends show about a track. Its [`Display`](std::fmt::Display)
+/// output is the line identifying it: "artist - title", followed by the album
+/// artist in parentheses if it differs from the track artist.
 #[derive(Debug, Clone)]
 pub struct TrackDisplayDetails {
     pub album_id: AlbumId,
@@ -237,7 +198,6 @@ pub struct TrackDisplayDetails {
     pub track_artist: Option<SmolStr>,
     pub track_duration: Duration,
     pub track_position: Duration,
-    pub show_time: bool,
     pub starred: bool,
     pub play_count: Option<u64>,
 }
@@ -256,42 +216,29 @@ impl TrackDisplayDetails {
             track_id: track.id.clone(),
             track_title: track.title.clone(),
             track_artist: track.artist.clone(),
-            track_duration: Duration::from_secs(track.duration.unwrap_or(1) as u64),
+            track_duration: track.duration.map_or(UNKNOWN_TRACK_DURATION, |secs| {
+                Duration::from_secs(secs.into())
+            }),
             track_position: track_and_position.position,
-            show_time: true,
             starred: track.starred,
             play_count: track.play_count,
         })
     }
 
-    /// Returns the artist name, or the album artist if the track artist is not set.
-    pub fn artist(&self) -> &str {
-        self.track_artist.as_deref().unwrap_or(&self.album_artist)
-    }
-
-    /// Sets whether to show the time in the string report.
-    pub fn set_show_time(mut self, show_time: bool) -> Self {
-        self.show_time = show_time;
-        self
-    }
-
-    /// Assumes a position of 0
+    /// The details of `track_id`, at a position of zero.
     pub fn from_track_id(track_id: &TrackId, library: &Library) -> Option<TrackDisplayDetails> {
         TrackDisplayDetails::from_track_and_position(
             &TrackAndPosition {
                 track_id: track_id.clone(),
-                position: Duration::from_secs(0),
+                position: Duration::ZERO,
             },
             library,
         )
     }
 
-    /// Returns a string representation of the track, including the album artist, track title, and duration,
-    /// or the track ID if no information is available.
-    pub fn string_report_without_time(track_id: &TrackId, library: &Library) -> String {
-        TrackDisplayDetails::from_track_id(track_id, library)
-            .map(|i| i.set_show_time(false).to_string())
-            .unwrap_or_else(|| format!("unknown track {track_id}"))
+    /// Returns the artist name, or the album artist if the track artist is not set.
+    pub fn artist(&self) -> &str {
+        self.track_artist.as_deref().unwrap_or(&self.album_artist)
     }
 }
 impl std::fmt::Display for TrackDisplayDetails {
@@ -301,24 +248,16 @@ impl std::fmt::Display for TrackDisplayDetails {
         if artist != self.album_artist {
             write!(f, " ({})", self.album_artist)?;
         }
-        if self.show_time {
-            write!(
-                f,
-                " [{}/{}]",
-                util::seconds_to_hms_string(self.track_position.as_secs() as u32, false),
-                util::seconds_to_hms_string(self.track_duration.as_secs() as u32, false)
-            )?;
-        }
         Ok(())
     }
 }
 
 pub struct LogicArgs {
-    pub server: ServerSettings,
+    pub server: Server,
     pub audio: AudioSettings,
     pub sort_order: SortOrder,
     pub playback_mode: PlaybackMode,
-    pub last_playback: Option<(TrackId, Duration)>,
+    pub last_playback: Option<TrackAndPosition>,
     /// The directory to keep the library cache in, or `None` to always fetch
     /// the library from the server before showing it.
     pub library_cache_dir: Option<PathBuf>,
@@ -336,10 +275,8 @@ pub struct LogicReceivers {
     pub similar_songs_loaded_rx: Receiver<SimilarSongsData>,
     /// A notification each time the library has been (re)populated.
     pub library_populated_rx: Receiver<()>,
-    /// A notification each time track details changed (e.g. a play count).
-    pub track_updated_rx: Receiver<()>,
     /// Failures, as they happen.
-    pub error_rx: Receiver<AppStateError>,
+    pub error_rx: Receiver<LogicError>,
 }
 
 impl Logic {
@@ -360,26 +297,32 @@ impl Logic {
         let (lyrics_loaded_tx, lyrics_loaded_rx) = mpsc::channel();
         let (similar_songs_loaded_tx, similar_songs_loaded_rx) = mpsc::channel();
         let (library_populated_tx, library_populated_rx) = mpsc::channel();
-        let (track_updated_tx, track_updated_rx) = mpsc::channel();
         let (error_tx, error_rx) = mpsc::channel();
         let receivers = LogicReceivers {
             cover_art_loaded_rx,
             lyrics_loaded_rx,
             similar_songs_loaded_rx,
             library_populated_rx,
-            track_updated_rx,
             error_rx,
         };
 
         let mut state = AppState::new(audio, sort_order, playback_mode);
-        // Scroll the UI to the last played track.
-        if let Some((track_id, _)) = &last_playback {
-            state.scroll_target = Some(track_id.clone());
+        if let Some(last_playback) = &last_playback {
+            state.scroll_target = Some(last_playback.track_id.clone());
         }
         let state = Arc::new(RwLock::new(state));
-        let session = Session::new(server, library_cache_dir.as_deref());
+        let errors = ErrorReporter::new(error_tx);
+        let session = Session::new(
+            server,
+            library_cache_dir.as_deref(),
+            state.clone(),
+            errors.clone(),
+        );
 
-        let tokio_thread = TokioThread::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("the async runtime should start");
 
         // Create the broadcast channel for playback events. The playback thread
         // is created later (after a successful server connection), but
@@ -387,35 +330,26 @@ impl Logic {
         let (playback_event_tx, playback_to_logic_rx) =
             tokio::sync::broadcast::channel::<PlaybackToLogicMessage>(100);
 
-        let (logic_request_tx, logic_request_rx) =
-            std::sync::mpsc::channel::<LogicRequestMessage>();
-        let (load_failed_tx, load_failed_rx) = std::sync::mpsc::channel();
+        let (logic_request_tx, logic_request_rx) = mpsc::channel::<LogicRequestMessage>();
 
         let logic = Logic {
-            tokio_thread,
+            session,
+            runtime,
 
-            playback_thread: None,
             playback_event_tx,
             playback_to_logic_rx,
-            playback_thread_slot: Arc::new(std::sync::Mutex::new(None)),
-            library_replaced: Arc::new(AtomicBool::new(false)),
-            library_generation: Arc::new(AtomicU64::new(0)),
             library_cache_dir,
 
             logic_request_tx: LogicRequestHandle(logic_request_tx),
             logic_request_rx,
-            load_failed_tx,
-            load_failed_rx,
 
             cover_art_loaded_tx,
             lyrics_loaded_tx,
             similar_songs_loaded_tx,
             library_populated_tx,
-            track_updated_tx,
-            errors: ErrorReporter::new(error_tx),
+            errors,
 
             state,
-            session,
         };
         logic.initial_fetch(last_playback);
         (logic, receivers)
@@ -427,73 +361,32 @@ impl Logic {
     pub fn update(&mut self) -> bool {
         let mut changed = false;
 
-        // Check if the async initial_fetch deposited a playback thread.
-        if self.playback_thread.is_none()
-            && let Some(pt) = self.playback_thread_slot.lock().unwrap().take()
-        {
-            self.playback_thread = Some(pt);
-            changed = true;
-            self.load_pending_target();
-        }
-
-        if self.library_replaced.swap(false, Ordering::SeqCst) {
-            self.refresh_after_library_replaced();
-            changed = true;
-        }
-
-        while let Ok(event) = self.playback_to_logic_rx.try_recv() {
+        let events: Vec<Internal> = self.session.events.try_iter().collect();
+        for event in events {
             changed = true;
             match event {
-                PlaybackToLogicMessage::TrackStarted(track_and_position) => {
-                    tracing::debug!(
-                        "TrackStarted: {}",
-                        TrackDisplayDetails::string_report_without_time(
-                            &track_and_position.track_id,
-                            &self.library(),
-                        )
-                    );
-                    {
-                        let mut st = self.write_state();
-                        st.started_loading_track = None;
-                        st.queue.track_started(&track_and_position.track_id);
-                        st.scrobble_state =
-                            ScrobbleState::for_track(track_and_position.track_id.clone());
-                        st.current_track_and_position = Some(track_and_position);
-                    }
-                    self.ensure_cache_window();
+                Internal::PlaybackReady(playback_thread) => {
+                    self.session.playback_thread = Some(playback_thread);
+                    self.load_pending_target();
                 }
-                PlaybackToLogicMessage::PositionChanged(track_and_duration) => {
-                    self.write_state().current_track_and_position =
-                        Some(track_and_duration.clone());
-                    self.update_scrobble_state(&track_and_duration);
-                }
-                PlaybackToLogicMessage::TrackEnded => {
-                    tracing::debug!("TrackEnded: scheduling advance to next track");
-                    self.handle_track_end_advance();
-                }
-                PlaybackToLogicMessage::FailedToPlayTrack(track_id, error) => {
-                    self.errors
-                        .report(AppStateError::DecodeTrackFailed { track_id, error });
-                    self.schedule_next_track();
-                }
-                PlaybackToLogicMessage::FailedToQueueNextTrack(track_id, error) => {
-                    self.errors
-                        .report(AppStateError::DecodeTrackFailed { track_id, error });
-                }
-                PlaybackToLogicMessage::PlaybackUnavailable(error) => {
-                    self.write_state().started_loading_track = None;
-                    self.errors
-                        .report(AppStateError::AudioUnavailable { error });
-                }
-                PlaybackToLogicMessage::PlaybackStateChanged(s) => {
-                    self.write_state().playback_state = s;
-                }
+                Internal::LibraryReplaced => self.refresh_after_library_replaced(),
+                Internal::LoadFailed(failure) => self.skip_failed_target(failure),
+                // Only the gapless next track below depends on the cache.
+                Internal::TrackCached => {}
             }
         }
 
-        while let Ok(failure) = self.load_failed_rx.try_recv() {
+        loop {
+            let event = match self.playback_to_logic_rx.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                Err(TryRecvError::Lagged(skipped)) => {
+                    tracing::warn!("Missed {skipped} playback events");
+                    continue;
+                }
+            };
             changed = true;
-            self.skip_failed_target(failure);
+            self.handle_playback_event(event);
         }
 
         while let Ok(request) = self.logic_request_rx.try_recv() {
@@ -501,9 +394,62 @@ impl Logic {
             self.handle(request);
         }
 
-        self.append_gapless_next();
+        // Whether the next track can be staged only changes along with
+        // something handled above; while playing, position updates arrive
+        // regularly, so a change made directly through the API (e.g. of the
+        // playback mode) is picked up soon after.
+        if changed {
+            self.append_gapless_next();
+        }
 
         changed
+    }
+
+    fn handle_playback_event(&self, event: PlaybackToLogicMessage) {
+        match event {
+            PlaybackToLogicMessage::TrackStarted(track_and_position) => {
+                {
+                    let mut st = self.write_state();
+                    tracing::debug!(
+                        "TrackStarted: {}",
+                        Named::track(&track_and_position.track_id, &st.library)
+                    );
+                    st.queue.track_started(&track_and_position.track_id);
+                    st.scrobble_state =
+                        ScrobbleState::for_track(track_and_position.track_id.clone());
+                    st.current_track_and_position = Some(track_and_position);
+                }
+                self.ensure_cache_window();
+            }
+            PlaybackToLogicMessage::PositionChanged(track_and_position) => {
+                self.write_state().current_track_and_position = Some(track_and_position.clone());
+                self.update_scrobble_state(&track_and_position);
+            }
+            PlaybackToLogicMessage::TrackEnded => {
+                tracing::debug!("TrackEnded: scheduling advance to next track");
+                self.schedule_next_track();
+            }
+            PlaybackToLogicMessage::FailedToPlayTrack(track_id, error) => {
+                self.report_decode_failure(&track_id, error);
+                self.schedule_next_track();
+            }
+            PlaybackToLogicMessage::FailedToQueueNextTrack(track_id, error) => {
+                self.report_decode_failure(&track_id, error);
+            }
+            PlaybackToLogicMessage::PlaybackUnavailable(error) => {
+                self.write_state().queue.cancel_pending_play();
+                self.errors.report(LogicError::AudioUnavailable { error });
+            }
+            PlaybackToLogicMessage::PlaybackStateChanged(s) => {
+                self.write_state().playback_state = s;
+            }
+        }
+    }
+
+    fn report_decode_failure(&self, track_id: &TrackId, error: String) {
+        let track = Named::track(track_id, &self.read_state().library);
+        self.errors
+            .report(LogicError::DecodeTrackFailed { track, error });
     }
 }
 impl Logic {
@@ -605,16 +551,14 @@ impl Logic {
     }
 
     fn previous(&self) {
-        // If we're past 5 seconds of the track, seek to the start instead of going to previous track
-        // I bristle a little at pulling in unnecessary information just to get the position / duration,
-        // but this is getting called once every few minutes, so I'll get over it.
-        if let Some(details) = self.get_track_display_details()
-            && details.track_position > Duration::from_secs(5)
+        if self
+            .get_playing_position()
+            .is_some_and(|position| position > RESTART_THRESHOLD)
         {
-            self.seek_current(Duration::from_secs(0));
-            return;
+            self.seek_current(Duration::ZERO);
+        } else {
+            self.schedule_previous_track();
         }
-        self.schedule_previous_track();
     }
 }
 impl Logic {
@@ -627,12 +571,15 @@ impl Logic {
 }
 impl Logic {
     pub fn request_cover_art(&self, cover_art_id: &CoverArtId, size: Option<usize>) {
-        let client = self.session.client.clone();
-        let errors = self.errors.clone();
+        let tasks = self.session.tasks.clone();
         let cover_art_id = cover_art_id.clone();
         let cover_art_loaded_tx = self.cover_art_loaded_tx.clone();
-        self.tokio_thread.spawn(async move {
-            match client.get_cover_art(cover_art_id.0.as_str(), size).await {
+        self.spawn(async move {
+            match tasks
+                .client
+                .get_cover_art(cover_art_id.0.as_str(), size)
+                .await
+            {
                 Ok(cover_art) => {
                     deliver(
                         &cover_art_loaded_tx,
@@ -644,7 +591,7 @@ impl Logic {
                         "cover art",
                     );
                 }
-                Err(e) => errors.report(AppStateError::CoverArtFetchFailed {
+                Err(e) => tasks.errors.report(LogicError::CoverArtFetchFailed {
                     cover_art_id,
                     error: e.to_string(),
                 }),
@@ -664,66 +611,69 @@ impl Logic {
     /// immediately to avoid latency, assuming that the server will confirm
     /// the change, and rolled back if it doesn't.
     fn set_starred(&self, item: StarItem, starred: bool) {
-        let client = self.session.client.clone();
-        let state = self.state.clone();
-        let generation = Generation::current(&self.library_generation);
-        let track_updated_tx = self.track_updated_tx.clone();
-        let errors = self.errors.clone();
-        let playback_tx = self.playback_thread.as_ref().map(|pt| pt.send_handle());
+        let tasks = self.session.tasks.clone();
+        let playback_tx = self
+            .session
+            .playback_thread
+            .as_ref()
+            .map(|pt| pt.send_handle());
 
-        self.tokio_thread.spawn(async move {
-            let Ok(previous) = item.apply(&state, &generation, starred, playback_tx.as_ref())
-            else {
+        self.spawn(async move {
+            let Ok(previous) = item.apply(&tasks, starred, playback_tx.as_ref()) else {
                 return;
             };
-            // Notify clients that the optimistic update landed. Without this, a
-            // render that ran between this spawn and the state write above
-            // rebuilt the library cache from stale data and marked it clean,
-            // leaving the heart stuck on the old value until an unrelated event
-            // dirtied it again.
-            deliver(&track_updated_tx, (), "a track update");
 
             let result = if starred {
-                client.star([item.target()]).await
+                tasks.client.star([item.target()]).await
             } else {
-                client.unstar([item.target()]).await
+                tasks.client.unstar([item.target()]).await
             };
             let Err(e) = result else {
                 return;
             };
 
             let rollback = match previous {
-                Some(previous) => item.apply(&state, &generation, previous, playback_tx.as_ref()),
+                Some(previous) => item.apply(&tasks, previous, playback_tx.as_ref()),
                 None => Ok(None),
             };
             // A failure for a previous server's library is of no interest.
             if rollback.is_err() {
                 return;
             }
-            errors.report(item.failure(starred, e.to_string()));
-            // The optimistic update was just rolled back; notify clients so they
-            // show the reverted state.
-            deliver(&track_updated_tx, (), "a track update");
+            let item = item.named(&tasks.read_state().library);
+            tasks.errors.report(LogicError::SetStarredFailed {
+                item,
+                starred,
+                error: e.to_string(),
+            });
         });
     }
 
     /// Fetches the lyrics of `track_id`, delivering them on
     /// `lyrics_loaded_tx`. `None` is delivered if the track has no lyrics or
-    /// the fetch fails. A request for a track whose lyrics are already being
-    /// fetched is skipped.
+    /// the fetch fails, which is reported as a [`LogicError`]. A request for
+    /// a track whose lyrics are already being fetched is skipped.
     pub fn request_lyrics(&self, track_id: &TrackId) {
         let Some(in_flight) = self.session.lyrics_requests.begin(track_id.clone()) else {
             return;
         };
-        let client = self.session.client.clone();
+        let tasks = self.session.tasks.clone();
         let track_id = track_id.clone();
         let lyrics_loaded_tx = self.lyrics_loaded_tx.clone();
 
-        self.tokio_thread.spawn(async move {
-            let lyrics = match client.get_lyrics_by_song_id(track_id.0.as_str()).await {
+        self.spawn(async move {
+            let lyrics = match tasks
+                .client
+                .get_lyrics_by_song_id(track_id.0.as_str())
+                .await
+            {
                 Ok(lyrics_list) => Lyrics::choose(lyrics_list),
                 Err(e) => {
-                    tracing::debug!("Failed to fetch lyrics for track {track_id}: {e}");
+                    let track = Named::track(&track_id, &tasks.read_state().library);
+                    tasks.errors.report(LogicError::LyricsFetchFailed {
+                        track,
+                        error: e.to_string(),
+                    });
                     None
                 }
             };
@@ -732,8 +682,9 @@ impl Logic {
         });
     }
 
-    /// Fetch similar songs for the given track, delivering the result on
-    /// `similar_songs_loaded_tx`.
+    /// Fetch up to `count` similar songs for the given track, delivering the
+    /// result on `similar_songs_loaded_tx`. `count` is clamped to
+    /// [`SIMILAR_SONGS_COUNT`].
     ///
     /// The endpoint is chosen from the server's advertised capabilities:
     /// `getSonicSimilarTracks` when it advertises the `sonicSimilarity`
@@ -741,25 +692,23 @@ impl Logic {
     /// in the response are left out.
     ///
     /// On failure an empty list is delivered (so the UI clears any stale
-    /// results) and `AppStateError::SimilarSongsFetchFailed` is reported.
+    /// results) and `LogicError::SimilarSongsFetchFailed` is reported.
     ///
     /// A request for a track whose similar songs are already being fetched
     /// is skipped.
     pub fn request_similar_songs(&self, track_id: &TrackId, count: usize) {
-        // A hand-edited config must not bypass the settings UI's 1..=100 clamp.
-        let count = count.clamp(1, 100);
+        let count = count.clamp(*SIMILAR_SONGS_COUNT.start(), *SIMILAR_SONGS_COUNT.end());
         let Some(in_flight) = self.session.similar_requests.begin(track_id.clone()) else {
             return;
         };
 
-        let client = self.session.client.clone();
-        let state = self.state.clone();
-        let errors = self.errors.clone();
+        let tasks = self.session.tasks.clone();
         let track_id = track_id.clone();
         let similar_songs_loaded_tx = self.similar_songs_loaded_tx.clone();
 
-        self.tokio_thread.spawn(async move {
-            let endpoint = similar_endpoint_for(&state.read().unwrap().open_subsonic_extensions);
+        self.spawn(async move {
+            let endpoint = similar_endpoint_for(&tasks.read_state().open_subsonic_extensions);
+            let client = &tasks.client;
             let result = match endpoint {
                 SimilarEndpoint::SonicSimilarTracks => {
                     client
@@ -780,8 +729,9 @@ impl Logic {
                     .map(Track::from)
                     .collect(),
                 Err(e) => {
-                    errors.report(AppStateError::SimilarSongsFetchFailed {
-                        track_id: track_id.clone(),
+                    let track = Named::track(&track_id, &tasks.read_state().library);
+                    tasks.errors.report(LogicError::SimilarSongsFetchFailed {
+                        track,
                         error: e.to_string(),
                     });
                     vec![]
@@ -799,7 +749,7 @@ impl Logic {
 
 /// The server settings changed since a task started, so its result no
 /// longer applies.
-struct StaleGeneration;
+struct StaleSession;
 
 /// Something that can be starred.
 enum StarItem {
@@ -811,19 +761,15 @@ impl StarItem {
     /// Sets whether the item is starred in the library, returning whether it
     /// was starred before, or `None` if it isn't in the library. A queue that
     /// depends on starred items is rebuilt. Fails, changing nothing, if the
-    /// library belongs to a later `generation` of the server settings.
+    /// session the task belongs to has been replaced.
     fn apply(
         &self,
-        state: &RwLock<AppState>,
-        generation: &Generation,
+        tasks: &TaskContext,
         starred: bool,
         playback_tx: Option<&PlaybackThreadSendHandle>,
-    ) -> Result<Option<bool>, StaleGeneration> {
+    ) -> Result<Option<bool>, StaleSession> {
         let (previous, clear_next) = {
-            let mut st = state.write().unwrap();
-            if !generation.is_current() {
-                return Err(StaleGeneration);
-            }
+            let mut st = tasks.write_state().ok_or(StaleSession)?;
             let previous = match self {
                 StarItem::Track(track_id) => st.library.set_track_starred(track_id, starred),
                 StarItem::Album(album_id) => st.library.set_album_starred(album_id, starred),
@@ -847,25 +793,11 @@ impl StarItem {
         }
     }
 
-    /// The error for a failure to set whether the item is starred.
-    fn failure(&self, starred: bool, error: String) -> AppStateError {
-        match (self, starred) {
-            (StarItem::Track(track_id), true) => AppStateError::StarTrackFailed {
-                track_id: track_id.clone(),
-                error,
-            },
-            (StarItem::Track(track_id), false) => AppStateError::UnstarTrackFailed {
-                track_id: track_id.clone(),
-                error,
-            },
-            (StarItem::Album(album_id), true) => AppStateError::StarAlbumFailed {
-                album_id: album_id.clone(),
-                error,
-            },
-            (StarItem::Album(album_id), false) => AppStateError::UnstarAlbumFailed {
-                album_id: album_id.clone(),
-                error,
-            },
+    /// Names the item as it appears in `library`, for an error.
+    fn named(&self, library: &Library) -> StarredItem {
+        match self {
+            StarItem::Track(track_id) => StarredItem::Track(Named::track(track_id, library)),
+            StarItem::Album(album_id) => StarredItem::Album(Named::album(album_id, library)),
         }
     }
 }
@@ -911,18 +843,13 @@ impl Logic {
             .map(|tp| tp.position)
     }
 
-    /// Whether a track is loaded for playback (playing, paused, or
-    /// stopped at a position).
-    pub fn is_track_loaded(&self) -> bool {
-        self.read_state().current_track_and_position.is_some()
-    }
-
     /// Whether a requested track has been loading long enough that the
     /// frontend should say so. Loads that finish quickly never show it.
     pub fn should_show_loading_indicator(&self) -> bool {
         self.read_state()
-            .started_loading_track
-            .is_some_and(|t| t.elapsed() > Duration::from_millis(100))
+            .queue
+            .play_pending_since()
+            .is_some_and(|since| since.elapsed() > LOADING_INDICATOR_DELAY)
     }
 
     pub fn has_loaded_all_tracks(&self) -> bool {
@@ -984,11 +911,6 @@ impl Logic {
         self.send_to_playback(LogicToPlaybackMessage::SetVolume(volume));
     }
 
-    /// Returns whether ReplayGain is currently being applied.
-    pub fn get_apply_replaygain(&self) -> bool {
-        self.read_state().audio.replaygain.enabled
-    }
-
     /// Enables or disables ReplayGain application. Takes effect immediately
     /// for every queued source, including the one playing right now. No-op
     /// if the value is unchanged.
@@ -1002,11 +924,6 @@ impl Logic {
         if changed {
             self.send_to_playback(LogicToPlaybackMessage::SetApplyReplayGain(enabled));
         }
-    }
-
-    /// Returns the current ReplayGain preamp, in dB.
-    pub fn get_replaygain_preamp_db(&self) -> f32 {
-        self.read_state().audio.replaygain.preamp_db
     }
 
     /// Sets the ReplayGain preamp in dB. Takes effect immediately for every
@@ -1082,10 +999,6 @@ impl Logic {
             st.scroll_target = None;
         }
     }
-
-    pub fn should_shutdown(&self) -> bool {
-        self.tokio_thread.should_shutdown()
-    }
 }
 
 /// Read access to the library of a [`Logic`], from [`Logic::library`].
@@ -1111,166 +1024,17 @@ pub enum PlayPick {
 }
 
 impl Logic {
-    /// Updates the scrobble state based on current playback position.
-    /// Scrobbles the track when criteria are met:
-    /// - Minimum 10 seconds of listening time
-    /// - Either 30 seconds OR 50% of track duration (whichever comes first)
-    fn update_scrobble_state(&self, track_and_position: &TrackAndPosition) {
-        let mut state = self.write_state();
-
-        // Get track duration first (before taking mutable borrow)
-        let Some(track_duration) = state
-            .library
-            .track_map
-            .get(&track_and_position.track_id)
-            .and_then(|track| track.duration)
-            .map(|duration| Duration::from_secs(duration as u64))
-        else {
-            return;
-        };
-
-        let scrobble_state = &mut state.scrobble_state;
-
-        // Ensure we're tracking the correct track
-        if scrobble_state.track_id.as_ref() != Some(&track_and_position.track_id) {
-            tracing::debug!(
-                "Scrobble state track mismatch: expected {:?}, got {}",
-                scrobble_state.track_id,
-                track_and_position.track_id
-            );
-            return;
-        }
-
-        // If already scrobbled, nothing to do
-        if scrobble_state.has_scrobbled {
-            return;
-        }
-
-        let current_position = track_and_position.position;
-        let last_position = scrobble_state.last_position;
-
-        // Update accumulated listening time
-        // If the position moved forward naturally (not a seek backward), add the difference
-        if current_position >= last_position {
-            let delta = current_position - last_position;
-            scrobble_state.accumulated_listening_time += delta;
-            tracing::trace!(
-                "Scrobble: position advanced +{:.1}s, accumulated: {:.1}s",
-                delta.as_secs_f32(),
-                scrobble_state.accumulated_listening_time.as_secs_f32()
-            );
-        } else {
-            tracing::debug!(
-                "Scrobble: seek backward detected ({:.1}s -> {:.1}s), accumulated time unchanged: {:.1}s",
-                last_position.as_secs_f32(),
-                current_position.as_secs_f32(),
-                scrobble_state.accumulated_listening_time.as_secs_f32()
-            );
-        }
-        scrobble_state.last_position = current_position;
-
-        let accumulated_time = scrobble_state.accumulated_listening_time;
-
-        // Check scrobble criteria:
-        // 1. Minimum 10 seconds of listening
-        const MIN_LISTENING_TIME: Duration = Duration::from_secs(10);
-        if accumulated_time < MIN_LISTENING_TIME {
-            tracing::trace!(
-                "Scrobble: minimum listening time not met ({:.1}s / {:.1}s)",
-                accumulated_time.as_secs_f32(),
-                MIN_LISTENING_TIME.as_secs_f32()
-            );
-            return;
-        }
-
-        // 2. Either 30 seconds OR 50% of track (whichever comes first)
-        const SCROBBLE_TIME_THRESHOLD: Duration = Duration::from_secs(30);
-        let half_duration = track_duration / 2;
-        let scrobble_threshold = SCROBBLE_TIME_THRESHOLD.min(half_duration);
-
-        tracing::debug!(
-            "Scrobble: checking threshold - accumulated: {:.1}s, threshold: {:.1}s (50% of {:.1}s)",
-            accumulated_time.as_secs_f32(),
-            scrobble_threshold.as_secs_f32(),
-            track_duration.as_secs_f32()
-        );
-
-        if accumulated_time >= scrobble_threshold {
-            // Mark as scrobbled immediately to prevent duplicate scrobbles
-            scrobble_state.has_scrobbled = true;
-
-            // Get current timestamp in milliseconds since epoch
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-
-            tracing::info!(
-                "Scrobbling track: {} (listened: {:.1}s / {:.1}s)",
-                track_and_position.track_id,
-                accumulated_time.as_secs_f32(),
-                track_duration.as_secs_f32()
-            );
-
-            // Make async API call.
-            self.tokio_thread.spawn({
-                let client = self.session.client.clone();
-                let state = self.state.clone();
-                let generation = Generation::current(&self.library_generation);
-                let track_id = track_and_position.track_id.clone();
-                let track_updated_tx = self.track_updated_tx.clone();
-
-                async move {
-                    if let Err(e) = client
-                        .scrobble(track_id.0.as_str(), Some(timestamp), Some(true))
-                        .await
-                    {
-                        tracing::error!("Failed to scrobble track {}: {}", track_id, e);
-                        // Note: We don't update the UI error state for scrobble failures
-                        // as they're not critical to the user experience
-                    }
-
-                    // Reload track from API to update play count
-                    match client.get_song(track_id.0.as_str()).await {
-                        Ok(child) => {
-                            {
-                                let mut st = state.write().unwrap();
-                                if !generation.is_current() {
-                                    return;
-                                }
-                                st.library.update_track(child.into());
-                            }
-                            tracing::debug!("Updated track {track_id} from API after scrobble");
-                            deliver(&track_updated_tx, (), "a track update");
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to reload track {} to update play count: {}",
-                                track_id,
-                                e
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    }
-}
-impl Logic {
     /// Reloads the library from a different server. Stops playback, drops
     /// everything that belonged to the previous server, and re-fetches.
-    pub fn reload_library(&mut self, server: ServerSettings) {
-        // Shut down the playback thread (closes the audio device).
-        self.playback_thread = None;
-
-        // Stop any run of the initial fetch, and any track load, for the old
-        // server from touching the state from here on.
-        self.library_generation.fetch_add(1, Ordering::SeqCst);
-        // A playback thread for the old server may have been deposited but not
-        // yet picked up.
-        self.playback_thread_slot.lock().unwrap().take();
-
-        self.session = Session::new(server, self.library_cache_dir.as_deref());
+    pub fn reload_library(&mut self, server: Server) {
+        // Replacing the session retires it, so that none of its tasks touch
+        // the state from here on, and shuts down its playback thread.
+        self.session = Session::new(
+            server,
+            self.library_cache_dir.as_deref(),
+            self.state.clone(),
+            self.errors.clone(),
+        );
         {
             let mut st = self.write_state();
             *st = st.for_new_server();
@@ -1280,27 +1044,25 @@ impl Logic {
         self.initial_fetch(None);
     }
 
-    fn initial_fetch(&self, restore_track: Option<(TrackId, Duration)>) {
+    fn initial_fetch(&self, restore: Option<TrackAndPosition>) {
         let run = InitialFetch {
-            client: self.session.client.clone(),
-            state: self.state.clone(),
-            errors: self.errors.clone(),
-            load_failed_tx: self.load_failed_tx.clone(),
+            tasks: self.session.tasks.clone(),
             cache: self.session.library_cache.clone(),
-            generation: Generation::current(&self.library_generation),
-            transcode: self.session.transcode,
             library_populated_tx: self.library_populated_tx.clone(),
             playback_event_tx: self.playback_event_tx.clone(),
             new_playback_thread: PlaybackThread::new,
-            playback_thread_slot: self.playback_thread_slot.clone(),
-            library_replaced: self.library_replaced.clone(),
         };
-        self.tokio_thread.spawn(run.run(restore_track));
+        self.spawn(run.run(restore));
+    }
+
+    /// Runs `task` on the async runtime.
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        drop(self.runtime.spawn(task));
     }
 
     /// Sends a message to the playback thread, if it is running.
     fn send_to_playback(&self, message: LogicToPlaybackMessage) {
-        if let Some(ref pt) = self.playback_thread {
+        if let Some(pt) = &self.session.playback_thread {
             pt.send(message);
         }
     }
@@ -1319,6 +1081,11 @@ mod tests {
     use blackbird_test_support::MockServer;
 
     use super::*;
+    use crate::{
+        playback_thread::TrackLoadMode,
+        queue::{LoadFailure, RequestId},
+        test_support::raw_library,
+    };
 
     /// What a quiet logic needs kept alive: the server it talks to, and the
     /// receivers of what it delivers.
@@ -1329,7 +1096,7 @@ mod tests {
 
     impl Quiet {
         /// The errors reported since the last call.
-        fn errors(&self) -> Vec<AppStateError> {
+        fn errors(&self) -> Vec<LogicError> {
             self.receivers.error_rx.try_iter().collect()
         }
     }
@@ -1340,10 +1107,19 @@ mod tests {
     /// for the duration of the test.
     fn quiet_logic() -> (Logic, Quiet) {
         let server = MockServer::never_responding();
-        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
-        logic.library_generation.fetch_add(1, Ordering::SeqCst);
+        let (mut logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
+        // A fresh session for the same server, whose initial fetch never ran.
+        logic.session = Session::new(
+            Server {
+                base_url: server.base_url().to_string(),
+                ..LogicArgs::for_test(server.base_url()).server
+            },
+            None,
+            logic.state.clone(),
+            logic.errors.clone(),
+        );
         // Anything the initial fetch did before it went stale is undone; it
-        // can't write again once the generation has moved on.
+        // can't write again once its session has been retired.
         *logic.write_state() = AppState::default();
         (
             logic,
@@ -1358,20 +1134,14 @@ mod tests {
     fn play_requested_before_the_playback_thread_is_loaded_once_it_arrives() {
         let (mut logic, _server) = quiet_logic();
         let track_id = TrackId("t".into());
-        let request_id = {
-            let mut st = logic.write_state();
-            st.started_loading_track = Some(std::time::Instant::now());
-            st.queue.claim_target(track_id.clone())
-        };
+        logic.schedule_play_track(&track_id);
+        assert!(!logic.read_state().queue.is_loading(&track_id));
         deposit_playback_thread(&logic);
 
         logic.update();
 
-        assert!(logic.playback_thread.is_some());
-        assert_eq!(
-            logic.read_state().queue.pending_request(&track_id),
-            Some(request_id)
-        );
+        assert!(logic.session.playback_thread.is_some());
+        assert!(logic.read_state().queue.is_loading(&track_id));
     }
 
     #[test]
@@ -1384,9 +1154,9 @@ mod tests {
         let st = logic.read_state();
         assert!(matches!(
             quiet.errors().as_slice(),
-            [AppStateError::PlaybackUnavailable { .. }]
+            [LogicError::PlaybackUnavailable { .. }]
         ));
-        assert!(st.started_loading_track.is_none());
+        assert!(!st.queue.has_pending_play());
         assert!(st.queue.current_target().is_none());
     }
 
@@ -1417,10 +1187,13 @@ mod tests {
     /// it connected.
     fn deposit_playback_thread(logic: &Logic) {
         let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
-        *logic.playback_thread_slot.lock().unwrap() = Some(PlaybackThread::for_test(
-            AudioSettings::default(),
-            playback_event_tx,
-        ));
+        logic
+            .session
+            .tasks
+            .notify(Internal::PlaybackReady(PlaybackThread::for_test(
+                AudioSettings::default(),
+                playback_event_tx,
+            )));
     }
 
     /// Sets up a logic with a playback thread whose current track is `track_id`,
@@ -1428,7 +1201,7 @@ mod tests {
     fn logic_playing(
         track_id: &TrackId,
         playback_state: PlaybackState,
-    ) -> (Logic, Quiet, queue::RequestId) {
+    ) -> (Logic, Quiet, RequestId) {
         let (mut logic, server) = quiet_logic();
         let request_id = {
             let mut st = logic.write_state();
@@ -1457,8 +1230,8 @@ mod tests {
         assert_eq!(st.queue.current_target(), Some(&track_id));
         let request_id = st.queue.target_request_id().unwrap();
         assert_ne!(request_id, stopped);
-        assert!(st.started_loading_track.is_some());
-        assert_eq!(st.queue.pending_request(&track_id), Some(request_id));
+        assert!(st.queue.play_pending_since().is_some());
+        assert!(st.queue.is_loading(&track_id));
     }
 
     #[test]
@@ -1471,7 +1244,7 @@ mod tests {
         let st = logic.read_state();
         let request_id = st.queue.target_request_id().unwrap();
         assert_ne!(request_id, stopped);
-        assert_eq!(st.queue.pending_request(&track_id), Some(request_id));
+        assert!(st.queue.is_loading(&track_id));
     }
 
     #[test]
@@ -1485,8 +1258,8 @@ mod tests {
         // playback thread and nothing new is scheduled.
         let st = logic.read_state();
         assert_eq!(st.queue.target_request_id(), Some(paused));
-        assert!(st.started_loading_track.is_none());
-        assert!(!st.queue.has_pending_requests());
+        assert!(!st.queue.has_pending_play());
+        assert!(!st.queue.is_loading(&track_id));
     }
 
     #[test]
@@ -1496,18 +1269,17 @@ mod tests {
             .write_state()
             .queue
             .set_next_track_appended(TrackId("next".into()));
-        logic.library_replaced.store(true, Ordering::SeqCst);
+        logic.session.tasks.notify(Internal::LibraryReplaced);
 
         logic.update();
 
         assert!(logic.read_state().queue.next_track_appended().is_none());
-        assert!(!logic.library_replaced.load(Ordering::SeqCst));
     }
 
     #[test]
     fn unavailable_playback_is_reported_and_stops_the_loading_indicator() {
         let (mut logic, quiet) = quiet_logic();
-        logic.write_state().started_loading_track = Some(std::time::Instant::now());
+        logic.write_state().queue.play_target(TrackLoadMode::Play);
         logic
             .playback_event_tx
             .send(PlaybackToLogicMessage::PlaybackUnavailable(
@@ -1517,10 +1289,10 @@ mod tests {
 
         logic.update();
 
-        assert!(logic.read_state().started_loading_track.is_none());
+        assert!(!logic.read_state().queue.has_pending_play());
         assert!(matches!(
             quiet.errors().as_slice(),
-            [AppStateError::AudioUnavailable { error }] if error == "no audio device"
+            [LogicError::AudioUnavailable { error }] if error == "no audio device"
         ));
     }
 
@@ -1536,7 +1308,7 @@ mod tests {
             st.playback_mode = PlaybackMode::Shuffle;
         }
 
-        logic.reload_library(ServerSettings {
+        logic.reload_library(Server {
             base_url: new_server.base_url().to_string(),
             username: "other".into(),
             password: "password".into(),
@@ -1549,7 +1321,7 @@ mod tests {
         assert!(st.library_load_error.is_none());
         // Settings survive the switch.
         assert_eq!(st.playback_mode, PlaybackMode::Shuffle);
-        assert!(logic.session.transcode);
+        assert!(logic.session.tasks.transcode);
     }
 
     #[test]
@@ -1695,7 +1467,7 @@ mod tests {
         let reported = receivers
             .error_rx
             .try_iter()
-            .any(|e| matches!(e, AppStateError::SimilarSongsFetchFailed { track_id, .. } if track_id.0 == "seed"));
+            .any(|e| matches!(e, LogicError::SimilarSongsFetchFailed { track, .. } if track.id.0 == "seed"));
         assert!(reported);
     }
 
@@ -1724,24 +1496,24 @@ mod tests {
         // Superseded by a later pick of the same track: no skip.
         logic.write_state().queue.claim_target(tracks[0].clone());
         logic
-            .load_failed_tx
-            .send(LoadFailure {
+            .session
+            .tasks
+            .notify(Internal::LoadFailed(LoadFailure {
                 track_id: tracks[0].clone(),
                 request_id: failed,
-            })
-            .unwrap();
+            }));
         logic.update();
         assert_eq!(logic.read_state().queue.current_target(), Some(&tracks[0]));
 
         // Still the target: skip to the next track.
         let failed = logic.write_state().queue.claim_target(tracks[0].clone());
         logic
-            .load_failed_tx
-            .send(LoadFailure {
+            .session
+            .tasks
+            .notify(Internal::LoadFailed(LoadFailure {
                 track_id: tracks[0].clone(),
                 request_id: failed,
-            })
-            .unwrap();
+            }));
         logic.update();
         assert_eq!(logic.read_state().queue.current_target(), Some(&tracks[1]));
     }
@@ -1766,7 +1538,57 @@ mod tests {
         );
         assert!(matches!(
             quiet.errors().as_slice(),
-            [AppStateError::DecodeTrackFailed { track_id, .. }] if track_id.0 == "next"
+            [LogicError::DecodeTrackFailed { track, .. }] if track.id.0 == "next"
+        ));
+    }
+
+    /// Repeating one track needs no special handling at the end of the
+    /// track: its queue is the track alone, so advancing replays it.
+    #[test]
+    fn repeat_one_replays_the_track_when_it_ends() {
+        let track_id = TrackId("t2".into());
+        let (mut logic, _quiet, request_id) = logic_playing(&track_id, PlaybackState::Playing);
+        logic.replace_library(raw_library(&[("a1", &["t1", "t2", "t3"])]));
+        logic.set_playback_mode(PlaybackMode::RepeatOne);
+        logic
+            .playback_event_tx
+            .send(PlaybackToLogicMessage::TrackEnded)
+            .unwrap();
+
+        logic.update();
+
+        let st = logic.read_state();
+        assert_eq!(st.queue.current_target(), Some(&track_id));
+        assert_ne!(st.queue.target_request_id(), Some(request_id));
+        assert!(st.queue.is_loading(&track_id));
+    }
+
+    /// Picking a track whose audio is already being fetched (e.g. by the
+    /// prefetch) waits for that download instead of starting another, and
+    /// plays the track once it arrives.
+    #[test]
+    fn playing_a_track_that_is_loading_waits_for_its_download() {
+        let (logic, _quiet, _) = logic_playing(&TrackId("t".into()), PlaybackState::Playing);
+        let next = TrackId("next".into());
+        logic.write_state().queue.begin_load(next.clone());
+
+        logic.schedule_play_track(&next);
+        let mut st = logic.write_state();
+        assert!(matches!(
+            queue::start_pending_play(&mut st, true),
+            queue::TargetStart::Wait
+        ));
+
+        st.queue.cache(next.clone(), &[1, 2, 3]);
+        assert!(matches!(
+            queue::start_pending_play(&mut st, true),
+            queue::TargetStart::Send(LogicToPlaybackMessage::LoadTrack { track, mode: TrackLoadMode::Play })
+                if track.track_id == next
+        ));
+        // Handed over once only.
+        assert!(matches!(
+            queue::start_pending_play(&mut st, true),
+            queue::TargetStart::Wait
         ));
     }
 }

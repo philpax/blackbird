@@ -73,8 +73,8 @@
           nativeBuildInputs = with pkgs; [ pkg-config ];
           buildInputs = deps;
 
-          # The test suite needs audio and display devices that are unavailable
-          # in the build sandbox.
+          # The tests are run by CI and in the development shell; the package
+          # build only produces the binary.
           doCheck = false;
 
           meta = {
@@ -99,8 +99,13 @@
         # does not build the binary (bring your own Rust toolchain, e.g. via
         # rustup). Binaries built by that toolchain have no RPATH for the
         # system libraries, so the shell also puts them on LD_LIBRARY_PATH.
+        # clang and lld are the linker that .cargo/config.toml asks for.
         devShells.default = pkgs.mkShell {
-          nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            clang
+            lld
+          ];
           buildInputs = deps;
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath deps;
         };

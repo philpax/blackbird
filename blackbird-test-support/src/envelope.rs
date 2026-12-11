@@ -8,7 +8,8 @@
 
 use serde_json::json;
 
-/// The API version reported in every mock response.
+/// The API version reported in every mock response, which must match
+/// `blackbird_subsonic::Client::API_VERSION` (pinned by a test there).
 pub const API_VERSION: &str = "1.16.1";
 
 /// A successful response carrying the given fields, which may be empty (as

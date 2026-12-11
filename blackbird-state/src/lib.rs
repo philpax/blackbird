@@ -31,9 +31,9 @@ pub mod test_support;
 /// Creates a collator configured for sorting artist and album names.
 ///
 /// The collator is configured with:
-/// - Primary strength (ignores case and diacritics)
-/// - Numeric ordering enabled
-/// - Case level off
+/// - Primary strength (ignores case and diacritics).
+/// - Numeric ordering enabled.
+/// - Case level off.
 ///
 /// This means "E" and "È" will compare as equal, and "Track 2" will sort before "Track 10".
 pub fn create_collator() -> icu_collator::CollatorBorrowed<'static> {
@@ -148,9 +148,9 @@ pub struct FetchAllOutput {
     pub albums: FxHashMap<AlbumId, Album>,
     /// The tracks that were fetched.
     pub track_map: FxHashMap<TrackId, Track>,
-    /// The sorted track IDs.
-    pub track_ids: Vec<TrackId>,
-    /// The groups that were constructed.
+    /// The groups that were constructed, in no particular order. Ordering
+    /// them is up to the user, e.g. with [`AlphabeticalOrder`]; the tracks
+    /// within each group are in disc and track order.
     pub groups: Vec<Arc<Group>>,
     /// Tracks that were dropped because they have no album, or their album
     /// wasn't fetched (e.g. because a server scan ran during the fetch).
@@ -192,7 +192,7 @@ pub async fn fetch_raw(
 }
 
 impl RawLibrary {
-    /// Sorts the tracks and groups them into albums.
+    /// Groups the tracks into albums.
     pub fn build(self) -> FetchAllOutput {
         let RawLibrary {
             albums,
@@ -220,8 +220,8 @@ impl RawLibrary {
     }
 }
 
-/// Groups `tracks` into albums and sorts them alphabetically (see
-/// [`AlphabeticalOrder`]). Every track must have an album in `albums`.
+/// Groups `tracks` into albums, ordering the tracks within each group. Every
+/// track must have an album in `albums`.
 fn build_library(
     albums: FxHashMap<AlbumId, Album>,
     tracks: FxHashMap<TrackId, Track>,
@@ -261,8 +261,8 @@ fn build_library(
         group_members[index].push(track_id);
     }
 
-    let order = AlphabeticalOrder::new();
-    let mut groups: Vec<Arc<Group>> = group_members
+    let collator = create_collator();
+    let groups: Vec<Arc<Group>> = group_members
         .into_iter()
         .map(|mut members| {
             // Tracks that are otherwise equal are ordered by ID, so that the
@@ -274,7 +274,7 @@ fn build_library(
                     .then_with(|| {
                         (track_a.track.unwrap_or_default()).cmp(&track_b.track.unwrap_or_default())
                     })
-                    .then_with(|| order.collator.compare(&track_a.title, &track_b.title))
+                    .then_with(|| collator.compare(&track_a.title, &track_b.title))
                     .then_with(|| a.cmp(b))
             });
 
@@ -304,17 +304,10 @@ fn build_library(
             })
         })
         .collect();
-    groups.sort_by(|a, b| order.compare(a, b));
-
-    let track_ids = groups
-        .iter()
-        .flat_map(|group| group.tracks.iter().cloned())
-        .collect();
 
     FetchAllOutput {
         albums,
         track_map: tracks,
-        track_ids,
         groups,
         orphaned_track_ids,
     }
@@ -604,33 +597,16 @@ mod tests {
         }
 
         let output = raw.build();
-        let groups: Vec<Vec<&str>> = output
+        let mut groups: Vec<(Vec<&str>, u32)> = output
             .groups
             .iter()
-            .map(|g| g.tracks.iter().map(|t| t.0.as_str()).collect())
+            .map(|g| (g.tracks.iter().map(|t| t.0.as_str()).collect(), g.duration))
             .collect();
-        assert_eq!(groups, [vec!["d1t1", "d1t2", "d2t1"], vec!["b1"]]);
-        let durations: Vec<u32> = output.groups.iter().map(|g| g.duration).collect();
-        assert_eq!(durations, [360, 180]);
-        let flat: Vec<&str> = output.track_ids.iter().map(|t| t.0.as_str()).collect();
-        assert_eq!(flat, ["d1t1", "d1t2", "d2t1", "b1"]);
-    }
-
-    #[test]
-    fn tracks_with_the_same_position_but_different_ids_are_distinct() {
-        let first = track("t1", Some("a1"), 1);
-        let second = track("t2", Some("a1"), 1);
-        assert_ne!(first, second);
-        assert!(first < second);
-        assert_eq!(first, first.clone());
-    }
-
-    #[test]
-    fn albums_with_the_same_details_but_different_ids_are_distinct() {
-        let first = album("a1", "Album");
-        let second = album("a2", "Album");
-        assert_ne!(first, second);
-        assert!(first < second);
+        groups.sort();
+        assert_eq!(
+            groups,
+            [(vec!["b1"], 180), (vec!["d1t1", "d1t2", "d2t1"], 360)]
+        );
     }
 
     #[test]
@@ -649,16 +625,15 @@ mod tests {
         }
 
         let output = raw.build();
-        assert_eq!(
-            output.track_ids,
-            vec![TrackId("t2".into()), TrackId("t1".into())]
-        );
         assert_eq!(output.track_map.len(), 2);
         assert_eq!(
             output.orphaned_track_ids,
             vec![TrackId("t3".into()), TrackId("t4".into())]
         );
         assert_eq!(output.groups.len(), 1);
-        assert_eq!(output.groups[0].tracks, output.track_ids);
+        assert_eq!(
+            output.groups[0].tracks,
+            [TrackId("t2".into()), TrackId("t1".into())]
+        );
     }
 }

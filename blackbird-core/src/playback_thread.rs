@@ -1,5 +1,8 @@
 use std::{
-    sync::mpsc::{Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender},
+    },
     time::Duration,
 };
 
@@ -30,19 +33,19 @@ pub enum TrackLoadMode {
 )]
 pub struct TrackPlayback {
     pub track_id: TrackId,
-    pub data: Vec<u8>,
+    /// Shared with the audio cache, as a track's audio can be tens of
+    /// megabytes.
+    pub data: Arc<[u8]>,
     /// ReplayGain coefficients. `None` means the track has no metadata and
     /// is played back untouched (no preamp or clipping clamp applied).
     pub replaygain: Option<ReplayGainTrackInfo>,
 }
 
+/// The playback thread. Dropping it tells the thread to shut down, without
+/// waiting for it to do so.
 pub struct PlaybackThread {
-    /// Wrapped in `Option` so that `Drop` can close the channel before joining
-    /// the thread.
+    /// Wrapped in `Option` so that `Drop` can take it to send the shutdown.
     logic_to_playback_tx: Option<PlaybackThreadSendHandle>,
-    /// Kept to prevent the thread from being detached until the struct is
-    /// dropped (at which point the process is exiting anyway).
-    _playback_thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -180,10 +183,10 @@ impl PlaybackThread {
 
     fn spawn(body: impl FnOnce(Receiver<LogicToPlaybackMessage>) + Send + 'static) -> Self {
         let (logic_to_playback_tx, logic_to_playback_rx) = std::sync::mpsc::channel();
-        let playback_thread_handle = std::thread::spawn(move || body(logic_to_playback_rx));
+        // Detached, as `Drop` doesn't wait for the thread to finish.
+        std::thread::spawn(move || body(logic_to_playback_rx));
         Self {
             logic_to_playback_tx: Some(PlaybackThreadSendHandle(logic_to_playback_tx)),
-            _playback_thread_handle: Some(playback_thread_handle),
         }
     }
 
@@ -404,7 +407,7 @@ mod tests {
             .send(LogicToPlaybackMessage::LoadTrack {
                 track: TrackPlayback {
                     track_id: TrackId("t".into()),
-                    data: vec![],
+                    data: Arc::from([]),
                     replaygain: None,
                 },
                 mode: TrackLoadMode::Play,

@@ -7,7 +7,7 @@ use crate::{ArtistId, CoverArtId, bs};
 /// maximum the endpoint allows.
 const ALBUM_LIST_PAGE_SIZE: usize = 500;
 
-/// An album ID
+/// An album ID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AlbumId(pub SmolStr);
@@ -19,28 +19,26 @@ impl std::fmt::Display for AlbumId {
 
 /// An album, as `blackbird` cares about it.
 ///
-/// Albums are ordered by artist and then name (both ignoring case), with the
-/// year between them and the album ID as the final tiebreak. Equality agrees
-/// with that order, so two albums are only equal if they have the same ID.
+/// Two albums are equal if they have the same ID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Album {
-    /// The album ID
+    /// The album ID.
     pub id: AlbumId,
-    /// The album name
+    /// The album name.
     pub name: SmolStr,
-    /// The album artist name
+    /// The album artist name.
     pub artist: SmolStr,
-    /// The artist ID
+    /// The artist ID.
     pub artist_id: Option<ArtistId>,
-    /// The album cover art ID
+    /// The album cover art ID.
     pub cover_art_id: Option<CoverArtId>,
-    /// The number of tracks in the album
+    /// The number of tracks in the album.
     pub track_count: u32,
-    /// The total duration of the album in seconds
+    /// The total duration of the album in seconds.
     pub duration: u32,
-    /// The release year of the album
+    /// The release year of the album.
     pub year: Option<i32>,
-    /// The genre of the album
+    /// The genre of the album.
     pub _genre: Option<String>,
     /// Whether the album is starred.
     pub starred: bool,
@@ -69,31 +67,10 @@ impl From<bs::AlbumID3> for Album {
 }
 impl PartialEq for Album {
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
+        self.id == other.id
     }
 }
 impl Eq for Album {}
-impl PartialOrd for Album {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Album {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (
-            self.artist.to_lowercase(),
-            self.year,
-            self.name.to_lowercase(),
-            &self.id,
-        )
-            .cmp(&(
-                other.artist.to_lowercase(),
-                other.year,
-                other.name.to_lowercase(),
-                &other.id,
-            ))
-    }
-}
 impl Album {
     /// Returns all albums; does not include tracks.
     pub async fn fetch_all(client: &bs::Client) -> bs::ClientResult<Vec<Album>> {

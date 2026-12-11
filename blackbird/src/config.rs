@@ -135,16 +135,6 @@ impl Config {
         }
     }
 
-    /// The settings for connecting to the configured server.
-    pub fn server_settings(&self) -> bc::ServerSettings {
-        bc::ServerSettings {
-            base_url: self.shared.server.base_url.clone(),
-            username: self.shared.server.username.clone(),
-            password: self.shared.server.password.clone(),
-            transcode: self.shared.server.transcode,
-        }
-    }
-
     /// The configured audio settings.
     pub fn audio_settings(&self) -> bc::AudioSettings {
         bc::AudioSettings {

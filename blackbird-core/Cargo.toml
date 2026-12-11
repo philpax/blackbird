@@ -18,6 +18,7 @@ tracing = { workspace = true }
 
 blackbird-subsonic = { path = "../blackbird-subsonic", features = ["opensubsonic"] }
 blackbird-state = { path = "../blackbird-state" }
+blackbird-shared = { path = "../blackbird-shared" }
 
 icu_normalizer = { workspace = true }
 icu_properties = { workspace = true }

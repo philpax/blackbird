@@ -17,9 +17,9 @@ pub struct Group {
     pub duration: u32,
     /// The tracks in the group.
     pub tracks: Vec<TrackId>,
-    /// The album cover art ID
+    /// The album cover art ID.
     pub cover_art_id: Option<CoverArtId>,
-    /// The associated album's ID
+    /// The associated album's ID.
     pub album_id: AlbumId,
     /// Whether the group is starred.
     pub starred: bool,

@@ -5,25 +5,24 @@
 //! [`QueueState`] keeps its fields private so that the rules tying them
 //! together (request ids, wraparound, the gapless next track) live here.
 use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock, mpsc::Sender},
+    collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use blackbird_state::TrackId;
-use blackbird_subsonic::{self as bs, ClientResult};
+use blackbird_subsonic::ClientResult;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 use crate::{
-    AppState, AppStateError, Logic, PlayPick, PlaybackMode,
+    AppState, Logic, PlayPick, PlaybackMode,
     audio::replaygain_for_track,
-    deliver,
-    error::ErrorReporter,
-    initial_fetch::Generation,
+    error::{LogicError, Named},
     library::Library,
     playback_thread::{
         LogicToPlaybackMessage, PlaybackThreadSendHandle, TrackLoadMode, TrackPlayback,
     },
+    session::{Internal, TaskContext},
 };
 
 /// How many tracks either side of the current one have their audio kept in
@@ -33,8 +32,8 @@ const CACHE_RADIUS: usize = 2;
 /// The format tracks are transcoded to when transcoding is enabled.
 const TRANSCODE_FORMAT: &str = "mp3";
 
-/// Identifies a track load, so that a response can tell whether the target
-/// it was loading for has been claimed by a later request since.
+/// Identifies a claim of the queue target, so that something acting for the
+/// claim can tell whether the target has been claimed again since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RequestId(u64);
 
@@ -44,21 +43,34 @@ impl std::fmt::Display for RequestId {
     }
 }
 
-/// What a track load is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoadIntent {
-    /// Hand the track to the playback thread in the given mode, if it is
-    /// still the target when it arrives.
-    Playback(TrackLoadMode),
-    /// Only fill the audio cache.
-    Prefetch,
-}
-
 /// Which way to move between groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GroupDirection {
     Next,
     Previous,
+}
+
+/// A play of the queue target that hasn't started yet.
+#[derive(Debug, Clone, Copy)]
+struct PendingPlay {
+    mode: TrackLoadMode,
+    /// Whether the target's audio has been handed to the playback thread,
+    /// which starts it shortly.
+    handed_over: bool,
+    since: Instant,
+}
+
+/// What to do to get the pending play of the target going; see
+/// [`start_pending_play`].
+#[derive(Debug)]
+pub(crate) enum TargetStart {
+    /// Hand the target to the playback thread with this message.
+    Send(LogicToPlaybackMessage),
+    /// Download the target, which has been registered as loading.
+    Load(TrackId),
+    /// Nothing to do: there is no pending play, or the target is already on
+    /// its way.
+    Wait,
 }
 
 /// A window of the queue around the current track, in playback order. The
@@ -103,15 +115,19 @@ impl QueueWindow {
 pub(crate) struct QueueState {
     shuffle_seed: u64,
     group_shuffle_seed: u64,
-    audio_cache: HashMap<TrackId, Vec<u8>>,
-    /// The tracks being downloaded, with the request that is downloading each.
-    pending_audio_requests: HashMap<TrackId, RequestId>,
+    audio_cache: HashMap<TrackId, Arc<[u8]>>,
+    /// The tracks being downloaded. A track is only ever downloaded once at a
+    /// time, whoever asked for it.
+    loading: HashSet<TrackId>,
     request_counter: u64,
     /// The track that should be playing, once it has loaded.
     current_target: Option<TrackId>,
     /// The request that claimed `current_target`. A gapless transition moves
     /// the target on without a new claim.
     current_target_request_id: Option<RequestId>,
+    /// The play of `current_target` that is waiting for its audio, or for the
+    /// playback thread to start it.
+    pending_play: Option<PendingPlay>,
     /// The track staged on the playback thread for gapless playback.
     next_track_appended: Option<TrackId>,
     /// The precomputed full playback ordering for the current mode.
@@ -136,10 +152,11 @@ impl QueueState {
             shuffle_seed: seed,
             group_shuffle_seed: next_seed(seed),
             audio_cache: HashMap::new(),
-            pending_audio_requests: HashMap::new(),
+            loading: HashSet::new(),
             request_counter: 0,
             current_target: None,
             current_target_request_id: None,
+            pending_play: None,
             next_track_appended: None,
             ordered_tracks: vec![],
             current_index: 0,
@@ -215,17 +232,15 @@ impl QueueState {
         self.next_index() == Some(0)
     }
 
-    fn next_request_id(&mut self) -> RequestId {
-        self.request_counter = self.request_counter.wrapping_add(1);
-        RequestId(self.request_counter)
-    }
-
     /// Makes `track_id` the track that should be playing, and returns the
-    /// request id that the load for it must present.
+    /// request id that whatever acts for the claim must present. Nothing is
+    /// played until [`Self::play_target`] asks for it.
     pub(crate) fn claim_target(&mut self, track_id: TrackId) -> RequestId {
-        let request_id = self.next_request_id();
+        self.request_counter = self.request_counter.wrapping_add(1);
+        let request_id = RequestId(self.request_counter);
         self.current_target = Some(track_id);
         self.current_target_request_id = Some(request_id);
+        self.pending_play = None;
         request_id
     }
 
@@ -237,10 +252,60 @@ impl QueueState {
         ))
     }
 
-    /// Records that `request_id` is downloading `track_id`, so that the
-    /// prefetch doesn't request it again meanwhile.
-    pub(crate) fn begin_load(&mut self, track_id: TrackId, request_id: RequestId) {
-        self.pending_audio_requests.insert(track_id, request_id);
+    /// Whether `track_id` is still the target that `request_id` claimed.
+    pub(crate) fn holds(&self, track_id: &TrackId, request_id: RequestId) -> bool {
+        self.current_target.as_ref() == Some(track_id)
+            && self.current_target_request_id == Some(request_id)
+    }
+
+    /// Asks for the target to be played in `mode` once its audio is
+    /// available; see [`start_pending_play`].
+    pub(crate) fn play_target(&mut self, mode: TrackLoadMode) {
+        self.pending_play = Some(PendingPlay {
+            mode,
+            handed_over: false,
+            since: Instant::now(),
+        });
+    }
+
+    /// Whether a play is pending, i.e. one was asked for and hasn't started.
+    pub(crate) fn has_pending_play(&self) -> bool {
+        self.pending_play.is_some()
+    }
+
+    /// When a play the user asked for (rather than the restore of the last
+    /// session's track) started waiting, if one is waiting.
+    pub(crate) fn play_pending_since(&self) -> Option<Instant> {
+        self.pending_play
+            .filter(|pending| pending.mode == TrackLoadMode::Play)
+            .map(|pending| pending.since)
+    }
+
+    /// Forgets the pending play, if any; the target stays.
+    pub(crate) fn cancel_pending_play(&mut self) {
+        self.pending_play = None;
+    }
+
+    /// Marks a user-requested play as pending since `since`, or nothing as
+    /// pending, for tests of how frontends show it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_play_pending_since(&mut self, since: Option<Instant>) {
+        self.pending_play = since.map(|since| PendingPlay {
+            mode: TrackLoadMode::Play,
+            handed_over: false,
+            since,
+        });
+    }
+
+    /// Whether `track_id`'s audio is cached, or being downloaded.
+    pub(crate) fn is_cached_or_loading(&self, track_id: &TrackId) -> bool {
+        self.audio_cache.contains_key(track_id) || self.loading.contains(track_id)
+    }
+
+    /// Records that `track_id` is being downloaded, so that nothing requests
+    /// it again meanwhile.
+    pub(crate) fn begin_load(&mut self, track_id: TrackId) {
+        self.loading.insert(track_id);
     }
 
     /// Forgets the gapless next track. The returned message must be sent to
@@ -255,6 +320,7 @@ impl QueueState {
     /// thread.
     pub(crate) fn track_started(&mut self, track_id: &TrackId) {
         self.current_target = Some(track_id.clone());
+        self.pending_play = None;
         // A gapless transition moves to the next track without going through
         // `schedule_next_track`, so the index has to catch up.
         if let Some(next) = self.next_index()
@@ -282,13 +348,8 @@ impl QueueState {
     }
 
     #[cfg(test)]
-    pub(crate) fn pending_request(&self, track_id: &TrackId) -> Option<RequestId> {
-        self.pending_audio_requests.get(track_id).copied()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_pending_requests(&self) -> bool {
-        !self.pending_audio_requests.is_empty()
+    pub(crate) fn is_loading(&self, track_id: &TrackId) -> bool {
+        self.loading.contains(track_id)
     }
 
     #[cfg(test)]
@@ -305,16 +366,50 @@ impl QueueState {
     pub(crate) fn set_next_track_appended(&mut self, track_id: TrackId) {
         self.next_track_appended = Some(track_id);
     }
+
+    #[cfg(test)]
+    pub(crate) fn cache(&mut self, track_id: TrackId, data: &[u8]) {
+        self.audio_cache.insert(track_id, data.into());
+    }
 }
 
 /// Builds the playback payload for `track_id`, attaching its ReplayGain.
-fn playback_for(library: &Library, track_id: TrackId, data: Vec<u8>) -> TrackPlayback {
+fn playback_for(library: &Library, track_id: TrackId, data: Arc<[u8]>) -> TrackPlayback {
     let replaygain = replaygain_for_track(library, &track_id);
     TrackPlayback {
         track_id,
         data,
         replaygain,
     }
+}
+
+/// Works out how to get the target's pending play going: hand the target to
+/// the playback thread if its audio is cached, or download it if it isn't
+/// being downloaded already and `can_load` (i.e. there is a playback thread
+/// to hand it to once it arrives). A download is registered as loading.
+pub(crate) fn start_pending_play(st: &mut AppState, can_load: bool) -> TargetStart {
+    let queue = &mut st.queue;
+    let (Some(track_id), Some(pending)) = (&queue.current_target, &mut queue.pending_play) else {
+        return TargetStart::Wait;
+    };
+    if pending.handed_over {
+        return TargetStart::Wait;
+    }
+    if let Some(data) = queue.audio_cache.get(track_id) {
+        pending.handed_over = true;
+        let mode = pending.mode;
+        tracing::debug!("Handing {track_id} to the playback thread as {mode:?}");
+        return TargetStart::Send(LogicToPlaybackMessage::LoadTrack {
+            track: playback_for(&st.library, track_id.clone(), data.clone()),
+            mode,
+        });
+    }
+    if !can_load || queue.loading.contains(track_id) {
+        return TargetStart::Wait;
+    }
+    let track_id = track_id.clone();
+    queue.loading.insert(track_id.clone());
+    TargetStart::Load(track_id)
 }
 
 /// A track that failed to load while it was the queue target, which the
@@ -329,46 +424,49 @@ pub(crate) struct LoadFailure {
 /// queue's own loads and the restore of the last session's track.
 #[derive(Clone)]
 pub(crate) struct TrackLoader {
-    pub client: Arc<bs::Client>,
-    pub transcode: bool,
-    pub state: Arc<RwLock<AppState>>,
+    pub tasks: TaskContext,
     pub playback_tx: PlaybackThreadSendHandle,
-    pub errors: ErrorReporter,
-    /// Where a failed load of the target is sent for `Logic::update` to skip
-    /// past, as the load runs on a task without access to the `Logic`.
-    pub load_failed_tx: Sender<LoadFailure>,
-    /// Loads stop touching the state once the server settings change.
-    pub generation: Generation,
 }
 
 impl TrackLoader {
-    /// Downloads `track_id` for `request_id`, which must already be
-    /// registered with [`QueueState::begin_load`], and applies the response.
-    pub async fn load(self, track_id: TrackId, request_id: RequestId, intent: LoadIntent) {
-        tracing::debug!("Starting load request for {track_id} (req_id={request_id})");
-        let format = self.transcode.then(|| TRANSCODE_FORMAT.to_string());
-        let response = self.client.stream(track_id.0.as_str(), format, None).await;
+    /// Carries out `start` from a task.
+    pub async fn start(self, start: TargetStart) {
+        match start {
+            TargetStart::Send(message) => self.playback_tx.send(message),
+            TargetStart::Load(track_id) => self.load(track_id).await,
+            TargetStart::Wait => {}
+        }
+    }
+
+    /// Downloads `track_id`, which must already be registered as loading,
+    /// and applies the response.
+    pub async fn load(self, track_id: TrackId) {
+        tracing::debug!("Loading {track_id}");
+        let format = self.tasks.transcode.then(|| TRANSCODE_FORMAT.to_string());
+        let response = self
+            .tasks
+            .client
+            .stream(track_id.0.as_str(), format, None)
+            .await
+            .map(Arc::from);
         let outcome = {
-            let mut st = self.state.write().unwrap();
-            if !self.generation.is_current() {
+            let Some(mut st) = self.tasks.write_state() else {
                 return;
-            }
-            apply_load_response(&mut st, response, &track_id, request_id, intent)
+            };
+            apply_load_response(&mut st, response, &track_id)
         };
         match outcome {
-            LoadOutcome::Done => {}
-            LoadOutcome::Send(message) => self.playback_tx.send(message),
+            LoadOutcome::Cached(message) => {
+                if let Some(message) = message {
+                    self.playback_tx.send(message);
+                }
+                self.tasks.notify(Internal::TrackCached);
+            }
+            LoadOutcome::Ignored => {}
             LoadOutcome::Failed { error, skip } => {
-                self.errors.report(error);
-                if skip {
-                    deliver(
-                        &self.load_failed_tx,
-                        LoadFailure {
-                            track_id,
-                            request_id,
-                        },
-                        "a load failure",
-                    );
+                self.tasks.errors.report(error);
+                if let Some(failure) = skip {
+                    self.tasks.notify(Internal::LoadFailed(failure));
                 }
             }
         }
@@ -378,97 +476,81 @@ impl TrackLoader {
 /// What remains to be done after a load response has been applied.
 #[derive(Debug)]
 enum LoadOutcome {
-    Done,
-    /// Send the message to the playback thread.
-    Send(LogicToPlaybackMessage),
-    /// The target failed to load. Report the error and, if `skip`, skip to
-    /// the next track.
+    /// The track was cached; if it is the target, send the message to the
+    /// playback thread.
+    Cached(Option<LogicToPlaybackMessage>),
+    /// The load failed, but nothing was waiting for it.
+    Ignored,
+    /// The target failed to load. Report the error and, if a failure is
+    /// given, skip past it.
     Failed {
-        error: AppStateError,
-        skip: bool,
+        error: LogicError,
+        skip: Option<LoadFailure>,
     },
 }
 
-/// Applies the response to a load of `track_id` by `request_id`.
+/// Applies the response to a load of `track_id`.
 fn apply_load_response(
     st: &mut AppState,
-    response: ClientResult<Vec<u8>>,
+    response: ClientResult<Arc<[u8]>>,
     track_id: &TrackId,
-    request_id: RequestId,
-    intent: LoadIntent,
 ) -> LoadOutcome {
-    // Forget the request either way, so that the track can be requested again.
-    st.queue.pending_audio_requests.remove(track_id);
-    let data = match (response, intent) {
-        (Ok(data), _) => data,
-        // A prefetch is never for the target (it has its own request), so
-        // its failure only means that the track isn't cached.
-        (Err(e), LoadIntent::Prefetch) => {
-            tracing::debug!("Prefetch of {track_id} failed (req_id={request_id}): {e}");
-            return LoadOutcome::Done;
+    // Forget the load either way, so that the track can be requested again.
+    st.queue.loading.remove(track_id);
+    let is_target = st.queue.current_target.as_ref() == Some(track_id);
+    match response {
+        Ok(data) => {
+            st.queue.audio_cache.insert(track_id.clone(), data);
+            let start = is_target.then(|| start_pending_play(st, false));
+            LoadOutcome::Cached(match start {
+                Some(TargetStart::Send(message)) => Some(message),
+                _ => None,
+            })
         }
-        (Err(e), LoadIntent::Playback(mode)) => {
-            let is_current = st.queue.current_target_request_id == Some(request_id)
-                && st.queue.current_target.as_ref() == Some(track_id);
-            if !is_current {
-                tracing::debug!(
-                    "Load error for stale/non-current {track_id} (req_id={request_id}): {e}"
-                );
-                return LoadOutcome::Done;
-            }
-            tracing::debug!("Load error for current target {track_id} (req_id={request_id}): {e}");
-            let skip = match mode {
+        Err(e) => {
+            let waiting = st
+                .queue
+                .pending_play
+                .filter(|pending| is_target && !pending.handed_over);
+            let (Some(pending), Some((_, request_id))) = (waiting, st.queue.claimed_target())
+            else {
+                tracing::debug!("Load of {track_id}, which nothing is waiting for, failed: {e}");
+                return LoadOutcome::Ignored;
+            };
+            tracing::debug!("Load of the target {track_id} failed: {e}");
+            let skip = match pending.mode {
                 // A paused load is a restore of the last session's track.
                 // Skipping ahead would start playing a track the user never
                 // picked, so leave nothing loaded instead.
                 TrackLoadMode::Paused(_) => {
                     release_target(st, track_id, request_id);
-                    false
+                    None
                 }
-                TrackLoadMode::Play => true,
-            };
-            return LoadOutcome::Failed {
-                error: AppStateError::LoadTrackFailed {
+                TrackLoadMode::Play => Some(LoadFailure {
                     track_id: track_id.clone(),
+                    request_id,
+                }),
+            };
+            LoadOutcome::Failed {
+                error: LogicError::LoadTrackFailed {
+                    track: Named::track(track_id, &st.library),
                     error: e.to_string(),
                 },
                 skip,
-            };
+            }
         }
-    };
-
-    let is_current_target = st.queue.current_target.as_ref() == Some(track_id);
-    let outcome = match intent {
-        LoadIntent::Playback(mode) if is_current_target => {
-            tracing::debug!(
-                "Load complete and current: loading {track_id} as {mode:?} (req_id={request_id})"
-            );
-            LoadOutcome::Send(LogicToPlaybackMessage::LoadTrack {
-                track: playback_for(&st.library, track_id.clone(), data.clone()),
-                mode,
-            })
-        }
-        _ => {
-            tracing::debug!(
-                "Load complete but not sending to playback for {track_id} (req_id={request_id})"
-            );
-            LoadOutcome::Done
-        }
-    };
-    st.queue.audio_cache.insert(track_id.clone(), data);
-    outcome
+    }
 }
 
 /// Releases the queue target `track_id`, claimed by `request_id`, unless
 /// something else has claimed the target since.
 pub(crate) fn release_target(st: &mut AppState, track_id: &TrackId, request_id: RequestId) {
-    if st.queue.current_target_request_id != Some(request_id)
-        || st.queue.current_target.as_ref() != Some(track_id)
-    {
+    if !st.queue.holds(track_id, request_id) {
         return;
     }
     st.queue.current_target = None;
     st.queue.current_target_request_id = None;
+    st.queue.pending_play = None;
 
     // If the queue was built around the track while it wasn't in the library
     // (e.g. a stale cache), the track was prepended to the queue; rebuild the
@@ -518,22 +600,8 @@ fn reshuffle_on_state(st: &mut AppState, anchor: Option<&TrackId>) {
 }
 
 impl Logic {
-    pub(super) fn handle_track_end_advance(&self) {
-        let mode = self.get_playback_mode();
-        tracing::debug!("End-of-track advance handling; mode={:?}", mode);
-        match mode {
-            PlaybackMode::RepeatOne => {
-                if let Some(current) = self.get_playing_track_id() {
-                    tracing::debug!("RepeatOne: replaying current track {current}");
-                    self.schedule_play_track(&current);
-                }
-            }
-            _ => {
-                self.schedule_next_track();
-            }
-        }
-    }
-
+    /// Moves on from a track that ended. Repeating one track needs nothing
+    /// special: its queue is that track alone, which wraps to itself.
     pub(super) fn schedule_next_track(&self) {
         let next = {
             let mut st = self.write_state();
@@ -588,95 +656,57 @@ impl Logic {
     }
 
     pub(super) fn schedule_play_track(&self, track_id: &TrackId) {
-        let (request_id, cached, clear_next) = {
+        let can_load = self.session.playback_thread.is_some();
+        let (start, clear_next) = {
             let mut st = self.write_state();
             // The library can be browsed from the cache without a server, but
             // nothing can be played; say so rather than loading forever.
             if let Some(error) = st.server_unreachable.clone() {
                 drop(st);
                 self.errors
-                    .report(AppStateError::PlaybackUnavailable { error });
+                    .report(LogicError::PlaybackUnavailable { error });
                 return;
             }
             st.scroll_target = Some(track_id.clone());
-            st.started_loading_track = Some(Instant::now());
             let request_id = st.queue.claim_target(track_id.clone());
-            let clear_next = st.queue.invalidate_next();
-            let cached = st
-                .queue
-                .audio_cache
-                .get(track_id)
-                .cloned()
-                .map(|data| playback_for(&st.library, track_id.clone(), data));
+            st.queue.play_target(TrackLoadMode::Play);
             tracing::debug!("Scheduling track {track_id} (req_id={request_id})");
-            (request_id, cached, clear_next)
+            let clear_next = st.queue.invalidate_next();
+            (start_pending_play(&mut st, can_load), clear_next)
         };
         self.send_to_playback(clear_next);
-
-        if let Some(track) = cached {
-            tracing::debug!("Playing from cache: {track_id}");
-            self.send_to_playback(LogicToPlaybackMessage::LoadTrack {
-                track,
-                mode: TrackLoadMode::Play,
-            });
-        } else {
-            self.load_track(
-                track_id.clone(),
-                request_id,
-                LoadIntent::Playback(TrackLoadMode::Play),
-            );
-        }
-
+        self.start_target(start);
         self.ensure_cache_window();
     }
 
-    /// Loads the current target if it was requested before the playback
-    /// thread existed, which `load_track` can't do. Called once the playback
-    /// thread is available.
-    pub(super) fn load_pending_target(&self) {
-        let pending = {
-            let st = self.read_state();
-            st.started_loading_track
-                .and(st.queue.claimed_target())
-                .filter(|(track_id, _)| {
-                    !st.queue.pending_audio_requests.contains_key(track_id)
-                        && !st.queue.audio_cache.contains_key(track_id)
-                })
-        };
-        if let Some((track_id, request_id)) = pending {
-            tracing::debug!("Loading {track_id}, requested before playback was available");
-            self.load_track(
-                track_id,
-                request_id,
-                LoadIntent::Playback(TrackLoadMode::Play),
-            );
+    /// Carries out `start` on the main thread.
+    fn start_target(&self, start: TargetStart) {
+        match start {
+            TargetStart::Send(message) => self.send_to_playback(message),
+            TargetStart::Load(track_id) => {
+                if let Some(loader) = self.track_loader() {
+                    self.spawn(loader.load(track_id));
+                }
+            }
+            TargetStart::Wait => {}
         }
+    }
+
+    /// Starts the target's pending play, if it was requested before the
+    /// playback thread existed and so couldn't be loaded. Called once the
+    /// playback thread is available.
+    pub(super) fn load_pending_target(&self) {
+        let start = start_pending_play(&mut self.write_state(), true);
+        self.start_target(start);
     }
 
     /// The loader for this session, or `None` if there is no playback thread
     /// to load tracks for yet.
     fn track_loader(&self) -> Option<TrackLoader> {
-        let playback_tx = self.playback_thread.as_ref()?.send_handle();
         Some(TrackLoader {
-            client: self.session.client.clone(),
-            transcode: self.session.transcode,
-            state: self.state.clone(),
-            playback_tx,
-            errors: self.errors.clone(),
-            load_failed_tx: self.load_failed_tx.clone(),
-            generation: Generation::current(&self.library_generation),
+            tasks: self.session.tasks.clone(),
+            playback_tx: self.session.playback_thread.as_ref()?.send_handle(),
         })
-    }
-
-    fn load_track(&self, track_id: TrackId, request_id: RequestId, intent: LoadIntent) {
-        let Some(loader) = self.track_loader() else {
-            return;
-        };
-        self.write_state()
-            .queue
-            .begin_load(track_id.clone(), request_id);
-        self.tokio_thread
-            .spawn(loader.load(track_id, request_id, intent));
     }
 
     /// Ensures that the audio cache contains the tracks surrounding the
@@ -700,14 +730,10 @@ impl Logic {
             let mut requests = vec![];
             if loader.is_some() {
                 for track_id in window.tracks() {
-                    if st.queue.audio_cache.contains_key(track_id)
-                        || st.queue.pending_audio_requests.contains_key(track_id)
-                    {
-                        continue;
+                    if !st.queue.is_cached_or_loading(track_id) {
+                        st.queue.begin_load(track_id.clone());
+                        requests.push(track_id.clone());
                     }
-                    let request_id = st.queue.next_request_id();
-                    st.queue.begin_load(track_id.clone(), request_id);
-                    requests.push((track_id.clone(), request_id));
                 }
             }
             tracing::debug!(
@@ -718,12 +744,8 @@ impl Logic {
             requests
         };
         if let Some(loader) = loader {
-            for (track_id, request_id) in requests {
-                self.tokio_thread.spawn(loader.clone().load(
-                    track_id,
-                    request_id,
-                    LoadIntent::Prefetch,
-                ));
+            for track_id in requests {
+                self.spawn(loader.clone().load(track_id));
             }
         }
     }
@@ -781,8 +803,10 @@ impl Logic {
     /// Skips to the next track after the target failed to load, unless
     /// another track has been requested since.
     pub(super) fn skip_failed_target(&self, failure: LoadFailure) {
-        let still_target = self.read_state().queue.claimed_target()
-            == Some((failure.track_id, failure.request_id));
+        let still_target = self
+            .read_state()
+            .queue
+            .holds(&failure.track_id, failure.request_id);
         if still_target {
             self.schedule_next_track();
         }
@@ -850,22 +874,21 @@ impl Logic {
     ///   [`PlayPick::Anchor`] if the track is not in the current ordering
     ///   (e.g. the queue changed between press and release).
     pub fn request_play_track(&self, track_id: &TrackId, pick: PlayPick) {
-        if pick == PlayPick::Navigate {
-            let moved = {
-                let mut st = self.write_state();
-                let position = st.queue.ordered_tracks.iter().position(|t| t == track_id);
-                position.map(|index| st.queue.move_to(index)).is_some()
-            };
-            if moved {
-                self.schedule_play_track(track_id);
-                return;
+        {
+            let mut st = self.write_state();
+            let position = (pick == PlayPick::Navigate)
+                .then(|| st.queue.ordered_tracks.iter().position(|t| t == track_id))
+                .flatten();
+            match position {
+                Some(index) => {
+                    st.queue.move_to(index);
+                }
+                // The queue is re-anchored before the track is scheduled, so
+                // that the audio prefetched is around its new position.
+                None => reshuffle_on_state(&mut st, Some(track_id)),
             }
         }
-
-        // Keep the current track playing until the new one is ready, then
-        // re-anchor the queue on it.
         self.schedule_play_track(track_id);
-        reshuffle_on_state(&mut self.write_state(), Some(track_id));
     }
 }
 
@@ -1360,9 +1383,10 @@ mod tests {
     fn each_claim_gets_a_fresh_request_id() {
         let mut queue = make_queue();
         let first = queue.claim_target(TrackId("a".into()));
-        let second = queue.claim_target(TrackId("b".into()));
+        let second = queue.claim_target(TrackId("a".into()));
         assert_ne!(first, second);
-        assert_eq!(queue.claimed_target(), Some((TrackId("b".into()), second)));
+        assert!(queue.holds(&TrackId("a".into()), second));
+        assert!(!queue.holds(&TrackId("a".into()), first));
     }
 
     #[test]
@@ -1432,141 +1456,143 @@ mod tests {
         }
     }
 
-    /// Sets up a state where `track_id` is the current target, being loaded.
-    fn state_targeting(track_id: &TrackId) -> (AppState, RequestId) {
+    /// Sets up a state where `track_id` is the current target, being loaded
+    /// to be played in `mode`.
+    fn state_targeting(track_id: &TrackId, mode: TrackLoadMode) -> (AppState, RequestId) {
         let mut st = AppState::default();
         let request_id = st.queue.claim_target(track_id.clone());
-        st.queue.begin_load(track_id.clone(), request_id);
+        st.queue.play_target(mode);
+        assert!(matches!(
+            start_pending_play(&mut st, true),
+            TargetStart::Load(_)
+        ));
         (st, request_id)
     }
 
-    fn load_error() -> ClientResult<Vec<u8>> {
+    fn load_error() -> ClientResult<Arc<[u8]>> {
         Err(blackbird_subsonic::ClientError::SubsonicError {
             code: 70,
             message: Some("not found".into()),
         })
     }
 
+    fn audio() -> ClientResult<Arc<[u8]>> {
+        Ok(Arc::from([1, 2, 3]))
+    }
+
     #[test]
     fn failed_paused_restore_clears_target_without_skipping() {
         let track_id = TrackId("gone".into());
-        let (mut st, request_id) = state_targeting(&track_id);
+        let paused = TrackLoadMode::Paused(Duration::from_secs(5));
+        let (mut st, _) = state_targeting(&track_id, paused);
 
-        let outcome = apply_load_response(
-            &mut st,
-            load_error(),
-            &track_id,
-            request_id,
-            LoadIntent::Playback(TrackLoadMode::Paused(Duration::from_secs(5))),
-        );
+        let outcome = apply_load_response(&mut st, load_error(), &track_id);
 
         assert!(matches!(
             outcome,
             LoadOutcome::Failed {
-                error: AppStateError::LoadTrackFailed { .. },
-                skip: false
+                error: LogicError::LoadTrackFailed { .. },
+                skip: None
             }
         ));
         assert_eq!(st.queue.claimed_target(), None);
-        // The failed request is forgotten, so the track can be requested again.
-        assert!(st.queue.pending_audio_requests.is_empty());
+        // The failed load is forgotten, so the track can be requested again.
+        assert!(!st.queue.is_loading(&track_id));
     }
 
     #[test]
     fn failed_play_schedules_skip() {
         let track_id = TrackId("broken".into());
-        let (mut st, request_id) = state_targeting(&track_id);
+        let (mut st, request_id) = state_targeting(&track_id, TrackLoadMode::Play);
 
-        let outcome = apply_load_response(
-            &mut st,
-            load_error(),
-            &track_id,
+        let outcome = apply_load_response(&mut st, load_error(), &track_id);
+
+        let expected = LoadFailure {
+            track_id: track_id.clone(),
             request_id,
-            LoadIntent::Playback(TrackLoadMode::Play),
+        };
+        assert!(
+            matches!(outcome, LoadOutcome::Failed { skip: Some(failure), .. } if failure == expected)
         );
-
-        assert!(matches!(outcome, LoadOutcome::Failed { skip: true, .. }));
         assert_eq!(st.queue.current_target(), Some(&track_id));
     }
 
     #[test]
-    fn failed_load_for_a_superseded_claim_is_ignored() {
+    fn failed_load_of_a_track_that_is_no_longer_the_target_is_ignored() {
         let track_id = TrackId("t".into());
-        let (mut st, stale) = state_targeting(&track_id);
-        st.queue.claim_target(track_id.clone());
+        let (mut st, _) = state_targeting(&track_id, TrackLoadMode::Play);
+        st.queue.claim_target(TrackId("other".into()));
 
-        let outcome = apply_load_response(
-            &mut st,
-            load_error(),
-            &track_id,
-            stale,
-            LoadIntent::Playback(TrackLoadMode::Play),
-        );
+        let outcome = apply_load_response(&mut st, load_error(), &track_id);
 
-        assert!(matches!(outcome, LoadOutcome::Done));
+        assert!(matches!(outcome, LoadOutcome::Ignored));
     }
 
     #[test]
     fn successful_paused_restore_loads_paused_at_position() {
         let track_id = TrackId("restored".into());
-        let (mut st, request_id) = state_targeting(&track_id);
+        let paused = TrackLoadMode::Paused(Duration::from_secs(5));
+        let (mut st, _) = state_targeting(&track_id, paused);
 
-        let outcome = apply_load_response(
-            &mut st,
-            Ok(vec![1, 2, 3]),
-            &track_id,
-            request_id,
-            LoadIntent::Playback(TrackLoadMode::Paused(Duration::from_secs(5))),
-        );
+        let outcome = apply_load_response(&mut st, audio(), &track_id);
 
         match outcome {
-            LoadOutcome::Send(LogicToPlaybackMessage::LoadTrack { track, mode }) => {
+            LoadOutcome::Cached(Some(LogicToPlaybackMessage::LoadTrack { track, mode })) => {
                 assert_eq!(track.track_id, track_id);
-                assert_eq!(mode, TrackLoadMode::Paused(Duration::from_secs(5)));
+                assert_eq!(mode, paused);
             }
             other => panic!("expected a paused load, got {other:?}"),
         }
         assert!(st.queue.audio_cache.contains_key(&track_id));
-        assert!(st.queue.pending_audio_requests.is_empty());
+        assert!(!st.queue.is_loading(&track_id));
+    }
+
+    /// A track claimed twice while its download is in flight is downloaded,
+    /// and handed to the playback thread, once.
+    #[test]
+    fn a_target_claimed_twice_is_loaded_and_played_once() {
+        let track_id = TrackId("t".into());
+        let (mut st, _) = state_targeting(&track_id, TrackLoadMode::Play);
+        st.queue.claim_target(track_id.clone());
+        st.queue.play_target(TrackLoadMode::Play);
+        assert!(matches!(
+            start_pending_play(&mut st, true),
+            TargetStart::Wait
+        ));
+
+        let outcome = apply_load_response(&mut st, audio(), &track_id);
+
+        assert!(matches!(outcome, LoadOutcome::Cached(Some(_))));
+        assert!(matches!(
+            start_pending_play(&mut st, true),
+            TargetStart::Wait
+        ));
     }
 
     #[test]
     fn failed_prefetch_leaves_the_target_alone() {
         let target = TrackId("current".into());
-        let (mut st, target_request) = state_targeting(&target);
+        let (mut st, target_request) = state_targeting(&target, TrackLoadMode::Play);
         let next = TrackId("next".into());
-        let request_id = st.queue.next_request_id();
-        st.queue.begin_load(next.clone(), request_id);
+        st.queue.begin_load(next.clone());
 
-        let outcome = apply_load_response(
-            &mut st,
-            load_error(),
-            &next,
-            request_id,
-            LoadIntent::Prefetch,
-        );
+        let outcome = apply_load_response(&mut st, load_error(), &next);
 
-        assert!(matches!(outcome, LoadOutcome::Done));
+        assert!(matches!(outcome, LoadOutcome::Ignored));
         assert_eq!(st.queue.claimed_target(), Some((target, target_request)));
-        assert!(st.queue.pending_request(&next).is_none());
+        assert!(!st.queue.is_loading(&next));
     }
 
     #[test]
     fn successful_prefetch_only_fills_the_cache() {
-        let track_id = TrackId("next".into());
-        let mut st = AppState::default();
-        st.queue.claim_target(track_id.clone());
-        let request_id = st.queue.next_request_id();
+        let target = TrackId("current".into());
+        let (mut st, _) = state_targeting(&target, TrackLoadMode::Play);
+        let next = TrackId("next".into());
+        st.queue.begin_load(next.clone());
 
-        let outcome = apply_load_response(
-            &mut st,
-            Ok(vec![1]),
-            &track_id,
-            request_id,
-            LoadIntent::Prefetch,
-        );
+        let outcome = apply_load_response(&mut st, audio(), &next);
 
-        assert!(matches!(outcome, LoadOutcome::Done));
-        assert!(st.queue.audio_cache.contains_key(&track_id));
+        assert!(matches!(outcome, LoadOutcome::Cached(None)));
+        assert!(st.queue.audio_cache.contains_key(&next));
     }
 }

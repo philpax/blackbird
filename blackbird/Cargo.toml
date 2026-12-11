@@ -30,5 +30,5 @@ image = { workspace = true }
 [dev-dependencies]
 blackbird-core = { path = "../blackbird-core", default-features = false, features = ["test-support"] }
 blackbird-test-support = { path = "../blackbird-test-support" }
-pretty_assertions = "1.4"
+pretty_assertions = { workspace = true }
 

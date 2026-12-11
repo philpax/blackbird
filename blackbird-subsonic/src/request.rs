@@ -59,13 +59,13 @@ impl Client {
     }
 
     fn parse_response<T: DeserializeOwned>(bytes: &[u8]) -> ClientResult<T> {
-        // Deserialize into an untyped body first so a failed response is
-        // recognized before the endpoint-specific body is parsed. The typed
-        // `SubsonicResponse<T>` uses `#[serde(flatten)]`, which would
-        // otherwise try to parse the body first and report a confusing
-        // "missing field" error instead of the server's actual error.
-        let response: Response<serde_json::Value> = serde_json::from_slice(bytes)?;
-
+        // Check the status first, so a failed response is recognized before
+        // the endpoint-specific body is parsed. The typed body uses
+        // `#[serde(flatten)]`, which would otherwise try to parse the body
+        // first and report a confusing "missing field" error instead of the
+        // server's actual error. The status pass skips the body without
+        // building anything from it.
+        let response: Response<Status> = serde_json::from_slice(bytes)?;
         if response.subsonic_response.status == ResponseStatus::Failed {
             return Err(match response.subsonic_response.error {
                 Some(error) => ClientError::SubsonicError {
@@ -79,12 +79,7 @@ impl Client {
             });
         }
 
-        // For successful responses, re-parse with the typed body. This keeps
-        // the original semantics for unit-tupled bodies (e.g. `ping` uses
-        // `T = ()`, where the body is derived from the envelope's remaining
-        // fields rather than a `null` literal) and for `#[serde(flatten)]`
-        // bodies in general.
-        let response: Response<T> = serde_json::from_slice(bytes)?;
+        let response: Response<Body<T>> = serde_json::from_slice(bytes)?;
         Ok(response.subsonic_response.body)
     }
 
@@ -102,19 +97,24 @@ impl Client {
     }
 }
 
+/// The envelope every response comes in.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Response<T> {
-    subsonic_response: SubsonicResponse<T>,
+    subsonic_response: T,
 }
 
+/// Whether a response succeeded, ignoring its body.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubsonicResponse<T> {
+struct Status {
     status: ResponseStatus,
     error: Option<ResponseError>,
+}
 
-    // Response body
+/// The body of a successful response, made of the envelope's fields. A body
+/// without fields of its own (e.g. that of `ping`) is `()`.
+#[derive(Debug, Deserialize)]
+struct Body<T> {
     #[serde(flatten)]
     body: T,
 }

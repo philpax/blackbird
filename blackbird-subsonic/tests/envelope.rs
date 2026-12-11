@@ -35,3 +35,14 @@ fn ping_with_plain_envelope_succeeds() {
     assert!(result.is_ok(), "ping failed: {result:?}");
     assert_eq!(server.hit_endpoints(), vec!["ping"]);
 }
+
+/// The mock responses report the API version the client speaks. The test
+/// support crate can't depend on this crate (which depends on it for its
+/// tests), so the two constants are pinned together here.
+#[test]
+fn mock_responses_report_the_client_api_version() {
+    assert_eq!(
+        blackbird_test_support::envelope::API_VERSION,
+        blackbird_subsonic::Client::API_VERSION
+    );
+}

@@ -16,7 +16,7 @@ pub struct ArtistID3 {
     /// specification, so servers may omit it.
     #[serde(default)]
     pub album_count: Option<u32>,
-    /// The date the artist was starred. [ISO 8601]
+    /// The date the artist was starred. [ISO 8601].
     pub starred: Option<String>,
     /// The artist MusicBrainzID.
     #[serde(default)]

@@ -1,11 +1,14 @@
 //! Errors reported to frontends as they happen.
 //!
 //! Failures that a frontend should tell the user about, but that don't change
-//! what it shows, are delivered as [`AppStateError`] events rather than kept
-//! in the state. The one failure that does change what is shown, the library
+//! what it shows, are delivered as [`LogicError`] events rather than kept in
+//! the state. The one failure that does change what is shown, the library
 //! failing to load at all, is also kept as state (see
 //! [`Logic::library_load_error`](crate::Logic::library_load_error)).
-use std::sync::mpsc::Sender;
+//!
+//! Tracks and albums are named as they appeared in the library when the error
+//! was reported, so that an error can be shown without the library at hand.
+use std::{fmt, sync::mpsc::Sender};
 
 use blackbird_state::{AlbumId, CoverArtId, TrackId};
 
@@ -13,8 +16,11 @@ use crate::{Library, TrackDisplayDetails, deliver};
 
 /// A failure that a frontend should tell the user about, delivered on
 /// [`LogicReceivers::error_rx`](crate::LogicReceivers::error_rx) as it happens.
+///
+/// The [`Display`](fmt::Display) output reads correctly after "failed to",
+/// e.g. "failed to load track `Artist - Title`: not found".
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppStateError {
+pub enum LogicError {
     /// The library couldn't be loaded, from either the cache or the server.
     InitialFetchFailed {
         error: String,
@@ -33,31 +39,35 @@ pub enum AppStateError {
         error: String,
     },
     LoadTrackFailed {
-        track_id: TrackId,
+        track: Named<TrackId>,
         error: String,
     },
     DecodeTrackFailed {
-        track_id: TrackId,
+        track: Named<TrackId>,
         error: String,
     },
-    StarTrackFailed {
-        track_id: TrackId,
-        error: String,
-    },
-    UnstarTrackFailed {
-        track_id: TrackId,
-        error: String,
-    },
-    StarAlbumFailed {
-        album_id: AlbumId,
-        error: String,
-    },
-    UnstarAlbumFailed {
-        album_id: AlbumId,
+    /// Starring or unstarring an item failed, so the change was rolled back.
+    SetStarredFailed {
+        item: StarredItem,
+        starred: bool,
         error: String,
     },
     SimilarSongsFetchFailed {
-        track_id: TrackId,
+        track: Named<TrackId>,
+        error: String,
+    },
+    LyricsFetchFailed {
+        track: Named<TrackId>,
+        error: String,
+    },
+    ScrobbleFailed {
+        track: Named<TrackId>,
+        error: String,
+    },
+    /// A track's details (e.g. its play count after a scrobble) couldn't be
+    /// re-fetched, so they may be out of date.
+    TrackRefreshFailed {
+        track: Named<TrackId>,
         error: String,
     },
     OpenSubsonicExtensionsFetchFailed {
@@ -70,76 +80,121 @@ pub enum AppStateError {
     },
 }
 
-impl AppStateError {
-    /// A short summary of what failed. Paired with
-    /// [`Self::display_message`], they read as `"{name}: {message}"`.
-    pub fn display_name(&self) -> &'static str {
+impl fmt::Display for LogicError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AppStateError::InitialFetchFailed { .. } => "Failed to complete initial data fetch",
-            AppStateError::LibraryRefreshFailed { .. } => "Failed to refresh library",
-            AppStateError::PlaybackUnavailable { .. } => "Failed to play track",
-            AppStateError::CoverArtFetchFailed { .. } => "Failed to fetch cover art",
-            AppStateError::LoadTrackFailed { .. } => "Failed to load track",
-            AppStateError::DecodeTrackFailed { .. } => "Failed to decode track",
-            AppStateError::StarTrackFailed { .. } => "Failed to star track",
-            AppStateError::UnstarTrackFailed { .. } => "Failed to unstar track",
-            AppStateError::StarAlbumFailed { .. } => "Failed to star album",
-            AppStateError::UnstarAlbumFailed { .. } => "Failed to unstar album",
-            AppStateError::SimilarSongsFetchFailed { .. } => "Failed to fetch similar songs",
-            AppStateError::OpenSubsonicExtensionsFetchFailed { .. } => {
-                "Failed to fetch OpenSubsonic extensions"
+            LogicError::InitialFetchFailed { error } => write!(f, "load the library: {error}"),
+            LogicError::LibraryRefreshFailed { error } => write!(
+                f,
+                "refresh the library, so the cached library shown may be out of date: {error}"
+            ),
+            LogicError::PlaybackUnavailable { error } => {
+                write!(f, "play a track, as the server is unreachable: {error}")
             }
-            AppStateError::AudioUnavailable { .. } => "Failed to play audio",
-        }
-    }
-
-    /// What failed and why, naming tracks as they appear in `library`. See
-    /// [`Self::display_name`].
-    pub fn display_message(&self, library: &Library) -> String {
-        let track = |track_id| TrackDisplayDetails::string_report_without_time(track_id, library);
-        match self {
-            AppStateError::InitialFetchFailed { error } => error.clone(),
-            AppStateError::LibraryRefreshFailed { error } => {
-                format!("showing the cached library, which may be out of date: {error}")
-            }
-            AppStateError::PlaybackUnavailable { error } => {
-                format!("the server is unreachable: {error}")
-            }
-            AppStateError::CoverArtFetchFailed {
+            LogicError::CoverArtFetchFailed {
                 cover_art_id,
                 error,
-            } => format!("`{cover_art_id}`: {error}"),
-            AppStateError::LoadTrackFailed { track_id, error }
-            | AppStateError::DecodeTrackFailed { track_id, error }
-            | AppStateError::StarTrackFailed { track_id, error }
-            | AppStateError::UnstarTrackFailed { track_id, error }
-            | AppStateError::SimilarSongsFetchFailed { track_id, error } => {
-                format!("`{}`: {error}", track(track_id))
+            } => write!(f, "fetch cover art `{cover_art_id}`: {error}"),
+            LogicError::LoadTrackFailed { track, error } => {
+                write!(f, "load track {track}: {error}")
             }
-            AppStateError::StarAlbumFailed { album_id, error }
-            | AppStateError::UnstarAlbumFailed { album_id, error } => {
-                let album = library
-                    .album(album_id)
-                    .map(|album| format!("{} - {}", album.artist, album.name))
-                    .unwrap_or_else(|| format!("unknown album {album_id}"));
-                format!("`{album}`: {error}")
+            LogicError::DecodeTrackFailed { track, error } => {
+                write!(f, "decode track {track}: {error}")
             }
-            AppStateError::OpenSubsonicExtensionsFetchFailed { error }
-            | AppStateError::AudioUnavailable { error } => error.clone(),
+            LogicError::SetStarredFailed {
+                item,
+                starred,
+                error,
+            } => {
+                let verb = if *starred { "star" } else { "unstar" };
+                write!(f, "{verb} {item}: {error}")
+            }
+            LogicError::SimilarSongsFetchFailed { track, error } => {
+                write!(f, "fetch similar songs for {track}: {error}")
+            }
+            LogicError::LyricsFetchFailed { track, error } => {
+                write!(f, "fetch lyrics for {track}: {error}")
+            }
+            LogicError::ScrobbleFailed { track, error } => write!(f, "scrobble {track}: {error}"),
+            LogicError::TrackRefreshFailed { track, error } => {
+                write!(f, "refresh the details of {track}: {error}")
+            }
+            LogicError::OpenSubsonicExtensionsFetchFailed { error } => {
+                write!(f, "fetch the server's OpenSubsonic extensions: {error}")
+            }
+            LogicError::AudioUnavailable { error } => write!(f, "play audio: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for LogicError {}
+
+/// A track or album named in a [`LogicError`]: its ID, and how it appeared in
+/// the library when the error was reported, if it was there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named<Id> {
+    pub id: Id,
+    pub name: Option<String>,
+}
+
+impl Named<TrackId> {
+    /// Names `track_id` as it appears in `library`.
+    pub(crate) fn track(track_id: &TrackId, library: &Library) -> Self {
+        Self {
+            id: track_id.clone(),
+            name: TrackDisplayDetails::from_track_id(track_id, library)
+                .map(|details| details.to_string()),
+        }
+    }
+}
+
+impl Named<AlbumId> {
+    /// Names `album_id` as it appears in `library`.
+    pub(crate) fn album(album_id: &AlbumId, library: &Library) -> Self {
+        Self {
+            id: album_id.clone(),
+            name: library
+                .album(album_id)
+                .map(|album| format!("{} - {}", album.artist, album.name)),
+        }
+    }
+}
+
+impl<Id: fmt::Display> fmt::Display for Named<Id> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.name {
+            Some(name) => write!(f, "`{name}`"),
+            None => write!(f, "`{}`", self.id),
+        }
+    }
+}
+
+/// Something that can be starred, named in a [`LogicError::SetStarredFailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StarredItem {
+    Track(Named<TrackId>),
+    Album(Named<AlbumId>),
+}
+
+impl fmt::Display for StarredItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StarredItem::Track(track) => write!(f, "track {track}"),
+            StarredItem::Album(album) => write!(f, "album {album}"),
         }
     }
 }
 
 /// Where errors are reported, for delivery to the frontend.
 #[derive(Clone)]
-pub(crate) struct ErrorReporter(Sender<AppStateError>);
+pub(crate) struct ErrorReporter(Sender<LogicError>);
 
 impl ErrorReporter {
-    pub fn new(tx: Sender<AppStateError>) -> Self {
+    pub fn new(tx: Sender<LogicError>) -> Self {
         Self(tx)
     }
 
-    pub fn report(&self, error: AppStateError) {
+    pub fn report(&self, error: LogicError) {
         deliver(&self.0, error, "an error");
     }
 }
@@ -160,38 +215,31 @@ mod tests {
     }
 
     #[test]
-    fn messages_name_tracks_and_albums_as_they_appear_in_the_library() {
+    fn errors_name_tracks_and_albums_as_they_appear_in_the_library() {
         let library = library();
-        let track = AppStateError::StarTrackFailed {
-            track_id: TrackId("t1".into()),
+        let track = LogicError::SetStarredFailed {
+            item: StarredItem::Track(Named::track(&TrackId("t1".into()), &library)),
+            starred: true,
             error: "boom".into(),
         };
-        assert_eq!(track.display_message(&library), "`Artist - Track t1`: boom");
-        let album = AppStateError::UnstarAlbumFailed {
-            album_id: AlbumId("a1".into()),
+        assert_eq!(track.to_string(), "star track `Artist - Track t1`: boom");
+        let album = LogicError::SetStarredFailed {
+            item: StarredItem::Album(Named::album(&AlbumId("a1".into()), &library)),
+            starred: false,
             error: "boom".into(),
         };
-        assert_eq!(album.display_message(&library), "`Artist - Album a1`: boom");
+        assert_eq!(album.to_string(), "unstar album `Artist - Album a1`: boom");
     }
 
     #[test]
-    fn messages_fall_back_to_ids_for_unknown_items() {
+    fn errors_fall_back_to_ids_for_unknown_items() {
         let library = library();
-        let track = AppStateError::LoadTrackFailed {
-            track_id: TrackId("gone".into()),
+        let track = LogicError::LoadTrackFailed {
+            track: Named::track(&TrackId("gone".into()), &library),
             error: "boom".into(),
         };
-        assert_eq!(
-            track.display_message(&library),
-            "`unknown track gone`: boom"
-        );
-        let album = AppStateError::StarAlbumFailed {
-            album_id: AlbumId("gone".into()),
-            error: "boom".into(),
-        };
-        assert_eq!(
-            album.display_message(&library),
-            "`unknown album gone`: boom"
-        );
+        assert_eq!(track.to_string(), "load track `gone`: boom");
+        let album = Named::album(&AlbumId("gone".into()), &library);
+        assert_eq!(album.to_string(), "`gone`");
     }
 }

@@ -4,7 +4,9 @@ use blackbird_state::TrackId;
 use blackbird_subsonic::OpenSubsonicExtension;
 use serde::{Deserialize, Serialize};
 
-use crate::{Library, PlaybackState, audio::AudioSettings, queue::QueueState};
+use crate::{
+    Library, PlaybackState, audio::AudioSettings, queue::QueueState, scrobble::ScrobbleState,
+};
 
 /// The sort order for displaying albums in the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -78,16 +80,6 @@ impl PlaybackMode {
         PlaybackMode::LikedGroupShuffle,
     ];
 
-    /// Returns whether this mode organizes playback by groups (albums).
-    pub fn is_group_mode(&self) -> bool {
-        matches!(
-            self,
-            PlaybackMode::GroupRepeat
-                | PlaybackMode::GroupShuffle
-                | PlaybackMode::LikedGroupShuffle
-        )
-    }
-
     /// Returns whether the queue for this mode depends on which tracks and
     /// albums are starred, so that it must be rebuilt when that changes.
     pub fn depends_on_starred(&self) -> bool {
@@ -136,7 +128,6 @@ pub(crate) struct AppState {
     pub library: Library,
 
     pub current_track_and_position: Option<TrackAndPosition>,
-    pub started_loading_track: Option<std::time::Instant>,
     /// The track the frontend's library view should scroll to; see
     /// [`Logic::scroll_target`](crate::Logic::scroll_target).
     pub scroll_target: Option<TrackId>,
@@ -184,7 +175,6 @@ impl AppState {
         Self {
             library: Library::default(),
             current_track_and_position: None,
-            started_loading_track: None,
             scroll_target: None,
             playback_state: PlaybackState::Stopped,
             playback_mode,
@@ -204,29 +194,7 @@ impl AppState {
     }
 }
 
-/// Tracks scrobbling state for the currently playing track.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct ScrobbleState {
-    /// The track we're tracking scrobble state for
-    pub track_id: Option<TrackId>,
-    /// Whether we've already scrobbled this track in the current listening session
-    pub has_scrobbled: bool,
-    /// Total accumulated listening time for this track (handles pauses and seeks)
-    pub accumulated_listening_time: Duration,
-    /// The last position we observed (to detect seeks backward)
-    pub last_position: Duration,
-}
-
-impl ScrobbleState {
-    /// The start of a new listening session of `track_id`.
-    pub fn for_track(track_id: TrackId) -> Self {
-        Self {
-            track_id: Some(track_id),
-            ..Self::default()
-        }
-    }
-}
-
+/// A track, and a position within it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackAndPosition {
     pub track_id: TrackId,

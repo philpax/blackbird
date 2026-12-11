@@ -54,7 +54,7 @@ impl Client {
     ///
     /// # Arguments
     ///
-    /// * `id` - The song ID to get lyrics for
+    /// * `id` - The song ID to get lyrics for.
     ///
     /// # Errors
     ///

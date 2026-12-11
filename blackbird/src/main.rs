@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to {e}"))?;
 
     let (logic, receivers) = bc::Logic::new(bc::LogicArgs {
-        server: config.server_settings(),
+        server: config.shared.server.clone(),
         audio: config.audio_settings(),
         sort_order: config.shared.last_playback.sort_order,
         playback_mode: config.shared.last_playback.playback_mode,

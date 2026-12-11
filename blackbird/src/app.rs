@@ -119,8 +119,7 @@ struct Channels {
     lyrics_loaded_rx: Receiver<bc::LyricsData>,
     similar_songs_loaded_rx: Receiver<bc::SimilarSongsData>,
     library_populated_rx: Receiver<()>,
-    track_updated_rx: Receiver<()>,
-    error_rx: Receiver<bc::AppStateError>,
+    error_rx: Receiver<bc::LogicError>,
 }
 
 /// What a heart stars.
@@ -199,7 +198,6 @@ impl App {
             lyrics_loaded_rx,
             similar_songs_loaded_rx,
             library_populated_rx,
-            track_updated_rx,
             error_rx,
         } = receivers;
         let channels = Channels {
@@ -207,7 +205,6 @@ impl App {
             lyrics_loaded_rx,
             similar_songs_loaded_rx,
             library_populated_rx,
-            track_updated_rx,
             error_rx,
         };
         Self {
@@ -349,17 +346,10 @@ impl App {
             self.cover_art_cache.populate_prefetch_queue(ids);
         }
 
-        // Track details changed (e.g. a play count after a scrobble). The
-        // library's generation changed with them, so the flat library is
-        // rebuilt below.
-        while let Ok(()) = self.channels.track_updated_rx.try_recv() {
-            changed = true;
-        }
-
         // Errors are shown in the log panel.
         while let Ok(error) = self.channels.error_rx.try_recv() {
             changed = true;
-            log_error(&error, &self.logic.library());
+            log_error(&error);
         }
 
         // The library isn't shown until it has loaded, and it changes with
@@ -413,10 +403,6 @@ impl App {
         inertia_active |= sidebar_animating;
         if inertia_active {
             self.request_tick_animation(SMOOTH_FRAME_INTERVAL);
-        }
-
-        if self.logic.should_shutdown() {
-            self.should_quit = true;
         }
 
         // The scrub bar advances during playback.
@@ -545,7 +531,7 @@ impl App {
     pub fn apply_config_changes(&mut self, server_changed: bool) {
         if server_changed {
             self.save_config();
-            self.logic.reload_library(self.config.server_settings());
+            self.logic.reload_library(self.config.shared.server.clone());
         }
         self.sidebar
             .clamp_focus(self.config.sidebar().components().len());
@@ -755,13 +741,7 @@ impl App {
         let paused = self.logic.get_playback_state() == bc::PlaybackState::Paused;
         let pos = util::seconds_to_hms_string(details.track_position.as_secs() as u32, false);
         let dur = util::seconds_to_hms_string(details.track_duration.as_secs() as u32, false);
-        let mut title = format!(
-            "blackbird: {} - {} [{}/{}]",
-            details.artist(),
-            details.track_title,
-            pos,
-            dur
-        );
+        let mut title = format!("blackbird: {details} [{pos}/{dur}]");
         if paused {
             title.push_str(" (paused)");
         }
@@ -781,17 +761,18 @@ const ERROR_LOG_TARGET: &str = "blackbird::error";
 /// Logs an error reported by the logic. Failures that leave something
 /// usable behind (a cached library, missing cover art or similar songs) are
 /// warnings; the rest are errors.
-fn log_error(error: &bc::AppStateError, library: &bc::Library) {
-    let name = error.display_name();
-    let message = error.display_message(library);
+fn log_error(error: &bc::LogicError) {
     match error {
-        bc::AppStateError::LibraryRefreshFailed { .. }
-        | bc::AppStateError::CoverArtFetchFailed { .. }
-        | bc::AppStateError::SimilarSongsFetchFailed { .. }
-        | bc::AppStateError::OpenSubsonicExtensionsFetchFailed { .. } => {
-            tracing::warn!(target: ERROR_LOG_TARGET, "{name}: {message}");
+        bc::LogicError::LibraryRefreshFailed { .. }
+        | bc::LogicError::CoverArtFetchFailed { .. }
+        | bc::LogicError::SimilarSongsFetchFailed { .. }
+        | bc::LogicError::LyricsFetchFailed { .. }
+        | bc::LogicError::ScrobbleFailed { .. }
+        | bc::LogicError::TrackRefreshFailed { .. }
+        | bc::LogicError::OpenSubsonicExtensionsFetchFailed { .. } => {
+            tracing::warn!(target: ERROR_LOG_TARGET, "Failed to {error}");
         }
-        _ => tracing::error!(target: ERROR_LOG_TARGET, "{name}: {message}"),
+        _ => tracing::error!(target: ERROR_LOG_TARGET, "Failed to {error}"),
     }
 }
 
@@ -898,13 +879,17 @@ mod tests {
         let (error_tx, error_rx) = std::sync::mpsc::channel();
         app.channels.error_rx = error_rx;
         error_tx
-            .send(bc::AppStateError::StarTrackFailed {
-                track_id: TrackId("t1".into()),
+            .send(bc::LogicError::SetStarredFailed {
+                item: bc::StarredItem::Track(bc::Named {
+                    id: TrackId("t1".into()),
+                    name: None,
+                }),
+                starred: true,
                 error: "boom".into(),
             })
             .unwrap();
         error_tx
-            .send(bc::AppStateError::CoverArtFetchFailed {
+            .send(bc::LogicError::CoverArtFetchFailed {
                 cover_art_id: bc::blackbird_state::CoverArtId("c1".into()),
                 error: "gone".into(),
             })
@@ -927,11 +912,11 @@ mod tests {
             [
                 (
                     tracing::Level::ERROR,
-                    "Failed to star track: `unknown track t1`: boom".to_string()
+                    "Failed to star track `t1`: boom".to_string()
                 ),
                 (
                     tracing::Level::WARN,
-                    "Failed to fetch cover art: `c1`: gone".to_string()
+                    "Failed to fetch cover art `c1`: gone".to_string()
                 ),
             ]
         );

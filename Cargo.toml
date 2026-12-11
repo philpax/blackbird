@@ -27,6 +27,7 @@ image = { version = "0.25", default-features = false, features = [
     "gif",
 ] }
 md5 = "0.7.0"
+pretty_assertions = "1.4"
 proptest = "1"
 rand = "0.9.0"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
@@ -40,7 +41,7 @@ smallvec = "1.15"
 smol_str = { version = "0.3.5", features = ["serde"] }
 souvlaki = "0.8.3"
 tempfile = "3"
-tokio = { version = "1.43.1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+tokio = { version = "1.43.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "0.8.20"
 tracing = "0.1.41"
 tracing-subscriber = "0.3.19"
@@ -91,9 +92,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.smol_str]
-opt-level = 3
-
-[profile.release.package.image]
 opt-level = 3
 
 [profile.profiling]

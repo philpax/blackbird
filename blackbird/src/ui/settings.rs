@@ -15,6 +15,7 @@ use blackbird_client_shared::{
     cycle,
     style::{self as shared_style, FieldInfo},
 };
+use blackbird_core::SIMILAR_SONGS_COUNT;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -401,8 +402,8 @@ fn sections() -> Vec<Section> {
                 Field::number(
                     "Similar songs count",
                     access!(shared.layout.shared.sidebar.similar_songs_count),
-                    1,
-                    100,
+                    *SIMILAR_SONGS_COUNT.start(),
+                    *SIMILAR_SONGS_COUNT.end(),
                 ),
             ],
         },

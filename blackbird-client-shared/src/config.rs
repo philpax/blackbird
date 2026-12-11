@@ -5,7 +5,7 @@
 //! only it uses; see `CONTRIBUTING.md` for the convention.
 use std::time::Duration;
 
-use blackbird_core::{PlaybackMode, SortOrder, blackbird_state::TrackId};
+use blackbird_core::{PlaybackMode, SortOrder, TrackAndPosition, blackbird_state::TrackId};
 use blackbird_shared::config::Server;
 use serde::{Deserialize, Serialize};
 
@@ -345,12 +345,13 @@ pub struct LastPlayback {
 }
 
 impl LastPlayback {
-    /// Returns the track ID and position if a track was saved, suitable for
+    /// Returns the track and position if a track was saved, suitable for
     /// passing to `LogicArgs::last_playback`.
-    pub fn as_track_and_position(&self) -> Option<(TrackId, Duration)> {
-        self.track_id
-            .clone()
-            .map(|id| (id, Duration::from_secs_f64(self.track_position_secs)))
+    pub fn as_track_and_position(&self) -> Option<TrackAndPosition> {
+        self.track_id.clone().map(|track_id| TrackAndPosition {
+            track_id,
+            position: Duration::from_secs_f64(self.track_position_secs),
+        })
     }
 }
 

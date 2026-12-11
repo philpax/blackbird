@@ -185,8 +185,15 @@ impl Library {
     }
 }
 
-/// Changing the library, which only the logic does.
+/// Changing the library, which only the logic does. Every change must call
+/// [`Self::changed`].
 impl Library {
+    /// Moves the library on to a new [`LibraryGeneration`], so that frontends
+    /// rebuild what they derived from it.
+    fn changed(&mut self) {
+        self.generation = LibraryGeneration::next();
+    }
+
     pub(crate) fn populate(
         &mut self,
         track_map: FxHashMap<TrackId, Track>,
@@ -254,7 +261,7 @@ impl Library {
         sort_order: SortOrder,
         keep_track: Option<&TrackId>,
     ) {
-        self.generation = LibraryGeneration::next();
+        self.changed();
         for track_id in &previous.locally_starred_tracks {
             if let (Some(local), Some(track)) = (
                 previous.track_map.get(track_id),
@@ -320,26 +327,26 @@ impl Library {
     /// has loaded. [`Self::carry_over_from`] decides whether they survive a
     /// replacement of the library.
     pub(crate) fn insert_track_details(&mut self, track: Track) {
-        self.generation = LibraryGeneration::next();
+        self.changed();
         self.track_map.insert(track.id.clone(), track);
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_has_loaded_all_tracks(&mut self, loaded: bool) {
-        self.generation = LibraryGeneration::next();
+        self.changed();
         self.has_loaded_all_tracks = loaded;
     }
 
     /// Replaces a single track's data, e.g. after re-fetching it to pick up a
     /// new play count.
     pub(crate) fn update_track(&mut self, track: Track) {
-        self.generation = LibraryGeneration::next();
+        self.changed();
         self.locally_played_tracks.insert(track.id.clone());
         self.track_map.insert(track.id.clone(), track);
     }
 
     pub(crate) fn set_track_starred(&mut self, track_id: &TrackId, starred: bool) -> Option<bool> {
-        self.generation = LibraryGeneration::next();
+        self.changed();
         self.locally_starred_tracks.insert(track_id.clone());
         let mut old_starred = None;
         if let Some(track) = self.track_map.get_mut(track_id) {
@@ -355,7 +362,7 @@ impl Library {
     }
 
     fn apply_album_starred(&mut self, album_id: &AlbumId, starred: bool) -> Option<bool> {
-        self.generation = LibraryGeneration::next();
+        self.changed();
         let mut old_starred = None;
 
         if let Some(album) = self.albums.get_mut(album_id) {
@@ -449,7 +456,7 @@ impl Library {
     /// Resorts the library groups based on the given sort order and rebuilds
     /// the structures that depend on the order.
     pub(crate) fn resort(&mut self, order: SortOrder) {
-        self.generation = LibraryGeneration::next();
+        self.changed();
         // Sort a permutation of the groups rather than the groups themselves,
         // so that the comparators can use per-group data computed once up
         // front instead of on every comparison.
@@ -630,7 +637,7 @@ fn fold_lookalikes(s: &str) -> String {
             // Double curly quotes: " " „ ‟ -> "
             // Dashes: – — ― -> -
             // Ellipsis: … -> . (collapsed to ASCII punctuation, then stripped/spaced)
-            // Various Unicode spaces -> ASCII space
+            // Various Unicode spaces -> ASCII space.
             match c {
                 '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
                 '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
