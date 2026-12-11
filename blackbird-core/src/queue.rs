@@ -598,7 +598,7 @@ impl Logic {
                     .report(AppStateError::PlaybackUnavailable { error });
                 return;
             }
-            st.last_requested_track_for_ui_scroll = Some(track_id.clone());
+            st.scroll_target = Some(track_id.clone());
             st.started_loading_track = Some(Instant::now());
             let request_id = st.queue.claim_target(track_id.clone());
             let clear_next = st.queue.invalidate_next();

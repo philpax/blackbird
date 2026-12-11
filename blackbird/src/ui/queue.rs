@@ -1,180 +1,155 @@
-use blackbird_client_shared::style as shared_style;
-use blackbird_core::{self as bc, PlayPick, blackbird_state::TrackId};
+//! The queue view: the tracks around the playing one, in play order. The
+//! same view is the queue panel and the queue sidebar component.
+
+use blackbird_client_shared::style::Style as SharedStyle;
+use blackbird_core::{self as bc, PlayPick, QueueWindow};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
-    widgets::{Block, Borders, List, ListItem, ListState},
+    style::{Color, Style},
+    widgets::{Block, Borders, Paragraph},
 };
 
 use crate::{app::App, input::Handled, keys::Action};
 
-use super::ToColor;
-
-pub struct QueueState {
-    /// Keyboard-selected line index. `None` = auto-follow current track.
-    pub selected_index: Option<usize>,
-}
-
-impl QueueState {
-    pub fn new() -> Self {
-        Self {
-            selected_index: None,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.selected_index = None;
-    }
-}
+use super::{
+    ToColor, ViewContext,
+    list_view::{ListView, TrackRows},
+    sidebar::SidebarView,
+};
 
 /// Number of tracks to show before and after the current track in the queue window.
 pub(crate) const QUEUE_RADIUS: usize = 50;
 
-/// Resolve a visible index in the current queue window (see
-/// [`bc::Logic::queue_window`]) to its track id. Returns `None` if `index` is
-/// out of range or the queue is empty.
-pub fn queue_window_track_at(logic: &bc::Logic, index: usize) -> Option<TrackId> {
-    logic.queue_window(QUEUE_RADIUS).get(index).cloned()
+/// The queue around the playing track.
+fn window(logic: &bc::Logic) -> QueueWindow {
+    logic.queue_window(QUEUE_RADIUS)
 }
 
-/// Navigate within the existing queue to the track at `index`, preserving the
-/// current ordering so next/previous still reach the surrounding tracks.
-/// No-op if `index` is out of range.
-pub fn play_queue_index(logic: &bc::Logic, index: usize) {
-    if let Some(track_id) = queue_window_track_at(logic, index) {
-        logic.request_play_track(&track_id, PlayPick::Navigate);
+/// A view of the queue: a list of the queue window that plays the track
+/// activated in it.
+#[derive(Debug, Default)]
+pub(crate) struct QueueView {
+    pub list: ListView,
+}
+
+impl QueueView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Selects and centres the playing track, as when the view opens or the
+    /// track changes.
+    pub fn reset(&mut self, logic: &bc::Logic) {
+        let window = window(logic);
+        self.list.reset();
+        if let Some(current) = window.current_index() {
+            self.list.select_centered(current, window.len());
+        }
+    }
+
+    /// Navigates within the queue to the track at `index` of the window,
+    /// keeping the queue's order, so that next and previous still reach the
+    /// tracks around it. The queue can change between a press and its
+    /// release, so an index that is no longer in the window does nothing.
+    fn play(logic: &bc::Logic, index: usize) {
+        if let Some(track_id) = window(logic).get(index) {
+            logic.request_play_track(track_id, PlayPick::Navigate);
+        }
     }
 }
 
-/// Draws the queue panel, returning the index of the first item drawn.
-pub fn draw(
-    frame: &mut Frame,
-    queue_state: &QueueState,
-    style: &shared_style::Style,
-    logic: &bc::Logic,
-    area: Rect,
-) -> usize {
-    let mode = logic.get_playback_mode();
-    let block = Block::default()
-        .title(format!(" Queue [{}] ", mode))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(style.panels.border().to_color()));
+impl SidebarView for QueueView {
+    fn title(&self) -> &'static str {
+        " Queue "
+    }
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    fn border_color(&self, style: &SharedStyle) -> Color {
+        style.sidebar.queue_border().to_color()
+    }
 
-    let window = logic.queue_window(QUEUE_RADIUS);
-
-    let Some(current_list_index) = window.current_index() else {
-        let msg = ratatui::widgets::Paragraph::new("No tracks in the queue.")
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(msg, inner);
-        return 0;
-    };
-
-    let library = logic.library();
-
-    let selected_index = queue_state.selected_index;
-    let mut items: Vec<ListItem> = Vec::with_capacity(window.len());
-
-    for (idx, track_id) in window.tracks().iter().enumerate() {
-        let is_current = idx == current_list_index;
-        let is_selected = selected_index == Some(idx);
-
-        let indicator = if is_current {
-            super::TrackIndicator::Playing
-        } else if is_selected {
-            super::TrackIndicator::Selected
-        } else {
-            super::TrackIndicator::None
+    fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
+        let window = window(cx.logic);
+        let Some(current) = window.current_index() else {
+            let message = Paragraph::new("No tracks in the queue.")
+                .style(Style::default().fg(cx.style.library.track_duration().to_color()));
+            frame.render_widget(message, area);
+            return;
         };
-
-        let dimmed = idx < current_list_index;
-
-        let line = super::render_track_line(
-            track_id,
-            &library,
-            style,
-            is_selected,
-            indicator,
-            dimmed,
-            inner.width, // no scrollbar in fullscreen queue
+        let library = cx.logic.library();
+        self.list.draw_tracks(
+            frame,
+            area,
+            TrackRows {
+                tracks: window.tracks(),
+                current: Some(current),
+                library: &library,
+                style: cx.style,
+            },
+            cx.mouse,
+            focused,
         );
-
-        items.push(ListItem::new(line));
     }
 
-    let list = List::new(items);
+    fn handle_action(&mut self, cx: &ViewContext, action: Action) -> Handled {
+        let len = window(cx.logic).len();
+        match action {
+            Action::Select => Self::play(cx.logic, self.list.selected()),
+            _ if self.list.navigate(action, len) => {}
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
 
-    // The focused item is centred. The selection is drawn by
-    // `render_track_line`, so the list is given no selection: it draws from
-    // exactly this offset.
-    let focus_line = selected_index.unwrap_or(current_list_index);
-    let offset = focus_line.saturating_sub(inner.height as usize / 2);
-    let mut list_state = ListState::default().with_offset(offset);
-    frame.render_stateful_widget(list, inner, &mut list_state);
-    offset
+    fn wheel(&mut self, cx: &ViewContext, direction: i32, steps: usize) {
+        self.list.wheel(direction, steps, window(cx.logic).len());
+    }
+
+    fn press(&mut self, cx: &ViewContext, area: Rect, x: u16, y: u16) -> bool {
+        self.list.press(area, window(cx.logic).len(), x, y);
+        true
+    }
+
+    fn drag(&mut self, cx: &ViewContext, area: Rect, x: u16, y: u16) {
+        self.list.drag(area, window(cx.logic).len(), x, y);
+    }
+
+    /// A click plays the track clicked.
+    fn release(&mut self, cx: &ViewContext) {
+        if let Some(index) = self.list.release() {
+            Self::play(cx.logic, index);
+        }
+    }
+
+    fn tick(&mut self, cx: &ViewContext) -> bool {
+        self.list.tick(window(cx.logic).len())
+    }
+
+    fn inertia_active(&self) -> bool {
+        self.list.inertia_active()
+    }
+
+    fn on_track_started(&mut self, cx: &ViewContext) {
+        self.reset(cx.logic);
+    }
 }
 
 /// Handles `action` with the queue panel focused.
 pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
-    let (queue_state, logic) = (&mut app.queue, &app.logic);
-    match action {
-        Action::MoveUp => move_selection(queue_state, logic, -1),
-        Action::MoveDown => move_selection(queue_state, logic, 1),
-        Action::PageUp => move_selection(
-            queue_state,
-            logic,
-            -(super::layout::PAGE_SCROLL_SIZE as i32),
-        ),
-        Action::PageDown => {
-            move_selection(queue_state, logic, super::layout::PAGE_SCROLL_SIZE as i32)
-        }
-        Action::Select => play_selected(queue_state, logic),
-        _ => return Handled::No,
-    }
-    Handled::Yes
+    let (queue, cx) = app.queue_view();
+    queue.handle_action(&cx, action)
 }
 
-/// Handles a click at row `y` of the queue panel's list, drawn into `list`
-/// starting from item `offset`: plays the clicked track.
-pub fn handle_mouse_click(
-    queue_state: &mut QueueState,
-    logic: &bc::Logic,
-    list: Rect,
-    offset: usize,
-    y: u16,
-) {
-    if y < list.y || y >= list.bottom() {
-        return;
-    }
-    let clicked_index = offset + (y - list.y) as usize;
-    if clicked_index < logic.queue_window(QUEUE_RADIUS).len() {
-        play_queue_index(logic, clicked_index);
-        queue_state.selected_index = None;
-    }
-}
-
-fn move_selection(queue_state: &mut QueueState, logic: &bc::Logic, delta: i32) {
-    let window = logic.queue_window(QUEUE_RADIUS);
-    let Some(current_list_index) = window.current_index() else {
-        return;
-    };
-    let current_sel = queue_state.selected_index.unwrap_or(current_list_index);
-    let new_index = (current_sel as i32 + delta).clamp(0, window.len() as i32 - 1) as usize;
-    queue_state.selected_index = Some(new_index);
-}
-
-fn play_selected(queue_state: &mut QueueState, logic: &bc::Logic) {
-    let Some(selected) = queue_state.selected_index else {
-        return;
-    };
-    play_queue_index(logic, selected);
-    queue_state.selected_index = None;
-}
-
-/// Move selection by `delta` (for scroll events).
-pub fn scroll_selection(queue_state: &mut QueueState, logic: &bc::Logic, delta: i32) {
-    move_selection(queue_state, logic, delta);
+/// Draws the queue panel: the queue view in a frame titled with the playback
+/// mode.
+pub(crate) fn draw_panel(frame: &mut Frame, app: &mut App) {
+    let (panel, list) = (app.layout.panel, app.layout.panel_list);
+    let mode = app.logic.get_playback_mode();
+    let block = Block::default()
+        .title(format!(" Queue [{mode}] "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.config.shared.style.panels.border().to_color()));
+    frame.render_widget(block, panel);
+    let (queue, cx) = app.queue_view();
+    queue.draw(frame, &cx, list, true);
 }

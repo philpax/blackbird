@@ -413,9 +413,6 @@ pub const TRACK_INDENT: usize = 5;
 pub const HEART_COL_OFFSET: usize = 2;
 
 pub struct LibraryGeometry {
-    pub total_lines: usize,
-    pub visible_height: usize,
-    pub has_scrollbar: bool,
     pub list_width: usize,
     pub heart_col: usize,
 }
@@ -436,9 +433,6 @@ pub fn library_geometry(
     let list_width = (area.width as usize).saturating_sub(reserved);
     let heart_col = area.x as usize + list_width.saturating_sub(HEART_COL_OFFSET);
     LibraryGeometry {
-        total_lines,
-        visible_height,
-        has_scrollbar,
         list_width,
         heart_col,
     }

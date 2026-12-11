@@ -3,7 +3,10 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
 };
 
 use blackbird_state::{
@@ -20,6 +23,28 @@ use crate::SortOrder;
 
 const SEARCH_CACHE_SIZE: usize = 50;
 
+/// Identifies one state of the library's contents. It changes whenever the
+/// library does (including when it is replaced or re-sorted), so a frontend
+/// can cache what it derives from the library and rebuild only when the
+/// generation it built from is no longer current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LibraryGeneration(u64);
+
+impl LibraryGeneration {
+    /// A generation no library has had before. Generations are unique across
+    /// libraries, so a replaced library can't repeat its predecessor's.
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, AtomicOrdering::Relaxed))
+    }
+}
+
+impl Default for LibraryGeneration {
+    fn default() -> Self {
+        Self::next()
+    }
+}
+
 /// The tracks, albums, and groups of the library, in the current sort order,
 /// with a search index over them.
 ///
@@ -35,6 +60,7 @@ pub struct Library {
     pub(crate) groups: Vec<Arc<Group>>,
     pub(crate) albums: FxHashMap<AlbumId, Album>,
     has_loaded_all_tracks: bool,
+    generation: LibraryGeneration,
 
     /// The index into `groups` of each album's group.
     album_to_group_index: FxHashMap<AlbumId, usize>,
@@ -127,6 +153,12 @@ impl Library {
     /// Whether the library has been loaded, from the cache or the server.
     pub fn has_loaded_all_tracks(&self) -> bool {
         self.has_loaded_all_tracks
+    }
+
+    /// The current state of the library's contents; see
+    /// [`LibraryGeneration`].
+    pub fn generation(&self) -> LibraryGeneration {
+        self.generation
     }
 
     /// Returns the index into [`Self::groups`] of the group containing
@@ -222,6 +254,7 @@ impl Library {
         sort_order: SortOrder,
         keep_track: Option<&TrackId>,
     ) {
+        self.generation = LibraryGeneration::next();
         for track_id in &previous.locally_starred_tracks {
             if let (Some(local), Some(track)) = (
                 previous.track_map.get(track_id),
@@ -287,22 +320,26 @@ impl Library {
     /// has loaded. [`Self::carry_over_from`] decides whether they survive a
     /// replacement of the library.
     pub(crate) fn insert_track_details(&mut self, track: Track) {
+        self.generation = LibraryGeneration::next();
         self.track_map.insert(track.id.clone(), track);
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_has_loaded_all_tracks(&mut self, loaded: bool) {
+        self.generation = LibraryGeneration::next();
         self.has_loaded_all_tracks = loaded;
     }
 
     /// Replaces a single track's data, e.g. after re-fetching it to pick up a
     /// new play count.
     pub(crate) fn update_track(&mut self, track: Track) {
+        self.generation = LibraryGeneration::next();
         self.locally_played_tracks.insert(track.id.clone());
         self.track_map.insert(track.id.clone(), track);
     }
 
     pub(crate) fn set_track_starred(&mut self, track_id: &TrackId, starred: bool) -> Option<bool> {
+        self.generation = LibraryGeneration::next();
         self.locally_starred_tracks.insert(track_id.clone());
         let mut old_starred = None;
         if let Some(track) = self.track_map.get_mut(track_id) {
@@ -318,6 +355,7 @@ impl Library {
     }
 
     fn apply_album_starred(&mut self, album_id: &AlbumId, starred: bool) -> Option<bool> {
+        self.generation = LibraryGeneration::next();
         let mut old_starred = None;
 
         if let Some(album) = self.albums.get_mut(album_id) {
@@ -411,6 +449,7 @@ impl Library {
     /// Resorts the library groups based on the given sort order and rebuilds
     /// the structures that depend on the order.
     pub(crate) fn resort(&mut self, order: SortOrder) {
+        self.generation = LibraryGeneration::next();
         // Sort a permutation of the groups rather than the groups themselves,
         // so that the comparators can use per-group data computed once up
         // front instead of on every comparison.
@@ -747,6 +786,39 @@ mod tests {
                 .collect();
             assert_eq!(parts, whole, "for {artist:?} / {album:?} / {title:?}");
         }
+    }
+
+    /// Every change a frontend shows moves the generation on, so a frontend
+    /// can tell that what it built from the library is out of date.
+    #[test]
+    fn changes_move_the_generation_on() {
+        let mut library = Library::default();
+        library.replace(
+            fetched(&[("t1", "a1"), ("t2", "a2")]),
+            SortOrder::Alphabetical,
+            None,
+        );
+        let mut seen = vec![library.generation()];
+        let mut assert_moved = |library: &Library, change: &str| {
+            assert!(!seen.contains(&library.generation()), "{change}");
+            seen.push(library.generation());
+        };
+
+        library.set_track_starred(&tid("t1"), true);
+        assert_moved(&library, "starring a track");
+        library.apply_album_starred(&AlbumId("a1".into()), true);
+        assert_moved(&library, "starring an album");
+        library.resort(SortOrder::NewestFirst);
+        assert_moved(&library, "resorting");
+        library.update_track(track("t2", "a2"));
+        assert_moved(&library, "updating a track");
+        library.set_has_loaded_all_tracks(true);
+        assert_moved(&library, "finishing loading");
+
+        // Reading doesn't.
+        let generation = library.generation();
+        let _ = library.search("track");
+        assert_eq!(library.generation(), generation);
     }
 
     #[test]

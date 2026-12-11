@@ -137,8 +137,9 @@ pub(crate) struct AppState {
 
     pub current_track_and_position: Option<TrackAndPosition>,
     pub started_loading_track: Option<std::time::Instant>,
-    // bit ugly but cbf plumbing it better
-    pub last_requested_track_for_ui_scroll: Option<TrackId>,
+    /// The track the frontend's library view should scroll to; see
+    /// [`Logic::scroll_target`](crate::Logic::scroll_target).
+    pub scroll_target: Option<TrackId>,
     pub playback_state: PlaybackState,
     pub playback_mode: PlaybackMode,
     pub sort_order: SortOrder,
@@ -184,7 +185,7 @@ impl AppState {
             library: Library::default(),
             current_track_and_position: None,
             started_loading_track: None,
-            last_requested_track_for_ui_scroll: None,
+            scroll_target: None,
             playback_state: PlaybackState::Stopped,
             playback_mode,
             sort_order,

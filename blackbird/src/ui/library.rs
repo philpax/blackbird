@@ -1,11 +1,13 @@
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use blackbird_client_shared::{
-    config::AlbumArtStyle, cover_art_cache::Resolution, library_scroll, style::HeartState,
+    config::{AlbumArtStyle, Layout},
+    cover_art_cache::Resolution,
+    style::HeartState,
 };
 use blackbird_core::{
     self as bc, SortOrder,
-    blackbird_state::{CoverArtId, TrackId},
+    blackbird_state::{AlbumId, CoverArtId, TrackId},
     util::seconds_to_hms_string,
 };
 use ratatui::{
@@ -19,7 +21,6 @@ use ratatui_image::{
     protocol::Protocol,
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
-use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
@@ -30,7 +31,17 @@ use crate::{
     ui::album_art_overlay::AlbumArtOverlay,
 };
 
-use super::{ToColor, heart_to_tui, string_to_color};
+use super::{
+    ToColor,
+    flat_library::{BuildKey, FlatLibrary, LibraryEntry},
+    heart_to_tui,
+    scroll::{DragKind, InertiaTick, Release, Scroller},
+    string_to_color,
+};
+
+/// Lines past the bottom of the screen whose entries are built too, so that
+/// partly visible entries are drawn whole.
+const VISIBLE_BUFFER_LINES: usize = 5;
 
 /// Context for rendering a single `LibraryEntry` into a `ListItem`.
 ///
@@ -431,7 +442,7 @@ pub(crate) fn render_library_entry<'a>(
 /// The visible-entry window and target area shared by the image overlay
 /// render passes drawn on top of the library `List`.
 struct OverlayWindow<'a> {
-    entries: &'a [LibraryEntry],
+    flat: &'a FlatLibrary,
     /// Index of the first visible entry.
     item_offset: usize,
     /// One past the index of the last visible entry.
@@ -489,24 +500,6 @@ fn large_art_row_spans<'a>(
     spans.push(Span::raw(" ".repeat(art.right_margin as usize)));
 }
 
-/// Converts a line offset to an item offset. Uses `>` so that an item whose
-/// span *contains* the offset is included (important for 2-line group headers
-/// whose first line may be above the viewport).
-fn compute_item_offset(entries: &[LibraryEntry], line_offset: usize) -> usize {
-    let mut item_offset = 0usize;
-    let mut current_line = 0usize;
-    for (i, entry) in entries.iter().enumerate() {
-        let next_line = current_line + entry.height();
-        if next_line > line_offset {
-            item_offset = i;
-            return item_offset.min(entries.len().saturating_sub(1));
-        }
-        current_line = next_line;
-        item_offset = i + 1;
-    }
-    item_offset.min(entries.len().saturating_sub(1))
-}
-
 /// Returns the width of the scroll indicator based on sort order.
 /// Alphabetical uses single letters (1 char), year-based modes use full years (4 chars).
 /// Modes without labels still need 1 column for the scrollbar track.
@@ -517,456 +510,55 @@ fn scroll_indicator_width(sort_order: SortOrder) -> usize {
     }
 }
 
-/// A single entry in the flat library list.
-#[derive(Debug, Clone)]
-pub enum LibraryEntry {
-    GroupHeader {
-        artist: String,
-        album: String,
-        year: Option<i32>,
-        /// The date the album was added to the library (ISO 8601 format).
-        created: Option<String>,
-        duration: u32,
-        starred: bool,
-        album_id: blackbird_core::blackbird_state::AlbumId,
-        cover_art_id: Option<blackbird_core::blackbird_state::CoverArtId>,
-    },
-    Track {
-        id: TrackId,
-        title: String,
-        artist: Option<String>,
-        album_artist: String,
-        track_number: Option<u32>,
-        disc_number: Option<u32>,
-        duration: Option<u32>,
-        starred: bool,
-        play_count: Option<u64>,
-        /// The group's cover art ID (used in `BelowAlbum` mode).
-        cover_art_id: Option<CoverArtId>,
-        /// 0-based index of this track within its group (used in `BelowAlbum` mode).
-        track_index_in_group: usize,
-    },
-    /// Padding entry added after the last track in a `BelowAlbum` group when
-    /// the group has fewer tracks than the art height, so the art is fully visible.
-    GroupSpacer {
-        /// The group's cover art ID (used to render art continuation rows).
-        cover_art_id: Option<CoverArtId>,
-        /// The track index within the group this spacer row corresponds to
-        /// (i.e., `track_count + spacer_index`), used for art row calculation.
-        art_row_index: usize,
-    },
-    /// Blank row between albums for visual spacing.
-    AlbumGap,
-}
-
-impl LibraryEntry {
-    /// Returns the track ID of the entry, if it is a track.
-    pub fn track_id(&self) -> Option<&TrackId> {
-        match self {
-            LibraryEntry::Track { id, .. } => Some(id),
-            LibraryEntry::GroupHeader { .. }
-            | LibraryEntry::GroupSpacer { .. }
-            | LibraryEntry::AlbumGap => None,
-        }
-    }
-
-    pub fn height(&self) -> usize {
-        match self {
-            LibraryEntry::GroupHeader { .. } => 2,
-            LibraryEntry::Track { .. }
-            | LibraryEntry::GroupSpacer { .. }
-            | LibraryEntry::AlbumGap => 1,
-        }
-    }
-
-    /// The cover art id of the group this entry belongs to, if any.
-    pub fn cover_art_id(&self) -> Option<&CoverArtId> {
-        match self {
-            LibraryEntry::GroupHeader { cover_art_id, .. }
-            | LibraryEntry::Track { cover_art_id, .. }
-            | LibraryEntry::GroupSpacer { cover_art_id, .. } => cover_art_id.as_ref(),
-            LibraryEntry::AlbumGap => None,
-        }
-    }
-}
-
-/// Assembles a flat list of library entries from `(header, tracks)` group pairs,
-/// inserting spacer and gap entries according to the layout configuration.
-///
-/// This is the single source of truth for the structural layout of the flat
-/// library. Both the real library and the settings preview use this function.
-pub(crate) fn assemble_flat_library(
-    groups: impl IntoIterator<Item = (LibraryEntry, Vec<LibraryEntry>)>,
-    album_art_style: AlbumArtStyle,
-    album_spacing: usize,
-) -> Vec<LibraryEntry> {
-    let groups: Vec<_> = groups.into_iter().collect();
-    let group_count = groups.len();
-    let mut result = Vec::new();
-
-    for (group_index, (header, tracks)) in groups.into_iter().enumerate() {
-        let cover_art_id = match &header {
-            LibraryEntry::GroupHeader { cover_art_id, .. } => cover_art_id.clone(),
-            _ => None,
-        };
-        let track_count = tracks.len();
-
-        result.push(header);
-        result.extend(tracks);
-
-        // In BelowAlbum mode, pad short groups so the art is fully visible.
-        if album_art_style == AlbumArtStyle::BelowAlbum
-            && track_count < super::layout::LARGE_ART_TERM_ROWS
-        {
-            for si in 0..(super::layout::LARGE_ART_TERM_ROWS - track_count) {
-                result.push(LibraryEntry::GroupSpacer {
-                    cover_art_id: cover_art_id.clone(),
-                    art_row_index: track_count + si,
-                });
-            }
-        }
-
-        // Add blank gap rows between albums (not after the last group).
-        if group_index + 1 < group_count {
-            for _ in 0..album_spacing {
-                result.push(LibraryEntry::AlbumGap);
-            }
-        }
-    }
-
-    result
-}
-
-pub fn total_entry_lines(entries: &[LibraryEntry]) -> usize {
-    entries.iter().map(LibraryEntry::height).sum()
-}
-
-/// Returns the entry index whose line span contains `target_line`, if any.
-fn entry_at_line(entries: &[LibraryEntry], target_line: usize) -> Option<usize> {
-    entry_and_line_at(entries, target_line).map(|(index, _)| index)
-}
-
-/// Returns the entry whose line span contains `target_line`, with the line
-/// of the entry `target_line` is, if any.
-fn entry_and_line_at(entries: &[LibraryEntry], target_line: usize) -> Option<(usize, usize)> {
-    let mut current_line = 0usize;
-    for (i, entry) in entries.iter().enumerate() {
-        let h = entry.height();
-        if target_line < current_line + h {
-            return Some((i, target_line - current_line));
-        }
-        current_line += h;
-    }
-    None
-}
-
-/// The entry drawn at row `y` of a library drawn into `area` with
-/// `top_line` on its first row, with the line of the entry that row shows.
-fn entry_at_row(
-    entries: &[LibraryEntry],
-    area: Rect,
-    top_line: usize,
-    y: u16,
-) -> Option<(usize, usize)> {
-    if y < area.y || y >= area.bottom() {
-        return None;
-    }
-    entry_and_line_at(entries, top_line + (y - area.y) as usize)
-}
-
+/// The library view's state: the flat library, the selection, and the
+/// viewport.
 pub struct LibraryState {
-    pub selected_index: usize,
-    pub needs_scroll_to_playing: bool,
-    pub scroll_to_track: Option<TrackId>,
-
-    /// Shared scroll/drag/inertia mechanism.
-    pub viewport: super::scroll::Scroller,
-
-    // Mouse interaction
-    pub click_pending: Option<(u16, u16, usize)>,
-    pub drag_selected_index: Option<usize>,
-
-    // Private cache
-    cached_flat_library: Vec<LibraryEntry>,
-    flat_library_dirty: bool,
-    album_art_style: AlbumArtStyle,
-    album_spacing: usize,
+    /// The selected entry, which is a track whenever the library has one.
+    selected_index: usize,
+    viewport: Scroller,
+    /// The entry under the cursor during a content drag, which is
+    /// underlined.
+    drag_selected: Option<usize>,
+    /// Whether the selection is to be centred once the viewport's height is
+    /// known, as when a track was selected before the library was first
+    /// drawn.
+    center_pending: bool,
+    flat: FlatLibrary,
 }
 
 impl LibraryState {
     pub fn new() -> Self {
         Self {
             selected_index: 0,
-            needs_scroll_to_playing: true,
-            scroll_to_track: None,
-
-            viewport: super::scroll::Scroller::new(),
-
-            click_pending: None,
-            drag_selected_index: None,
-
-            cached_flat_library: Vec::new(),
-            flat_library_dirty: true,
-            album_art_style: AlbumArtStyle::default(),
-            album_spacing: 1,
+            viewport: Scroller::new(),
+            drag_selected: None,
+            center_pending: false,
+            flat: FlatLibrary::default(),
         }
-    }
-
-    /// Update the album art style used for spacer entry generation.
-    pub fn set_album_art_style(&mut self, style: AlbumArtStyle) {
-        if self.album_art_style != style {
-            self.album_art_style = style;
-            self.flat_library_dirty = true;
-        }
-    }
-
-    /// Update the album spacing (blank rows between albums).
-    pub fn set_album_spacing(&mut self, spacing: usize) {
-        if self.album_spacing != spacing {
-            self.album_spacing = spacing;
-            self.flat_library_dirty = true;
-        }
-    }
-
-    /// Marks the flat library cache as dirty, forcing a rebuild on next access.
-    pub fn mark_dirty(&mut self) {
-        self.flat_library_dirty = true;
     }
 
     /// Returns the track ID of the currently selected entry, if it is a track.
     pub fn selected_track_id(&self) -> Option<&TrackId> {
-        self.cached_flat_library
-            .get(self.selected_index)?
-            .track_id()
+        self.flat.get(self.selected_index)?.track_id()
     }
 
-    /// Returns the cached flat library, rebuilding if needed.
-    pub fn get_flat_library(&mut self, logic: &bc::Logic) -> &[LibraryEntry] {
-        self.ensure_flat_library(logic);
-        &self.cached_flat_library
-    }
-
-    /// Ensures the flat library cache is up to date, rebuilding if dirty.
-    /// Call this before using [`flat_library`] to avoid stale data.
-    pub fn ensure_flat_library(&mut self, logic: &bc::Logic) {
-        if self.flat_library_dirty {
-            self.rebuild_flat_library(logic);
-            self.flat_library_dirty = false;
+    /// Rebuilds the flat library if the library, the layout settings, or the
+    /// sort order changed since it was built, keeping the selected track on
+    /// the same screen row. Returns whether it was rebuilt.
+    pub fn refresh(&mut self, logic: &bc::Logic, layout: &Layout) -> bool {
+        let key = BuildKey::of(logic, layout);
+        if self.flat.is_current(key) {
+            return false;
         }
+        self.rebuild_keeping_selection(FlatLibrary::build(logic, key));
+        true
     }
 
-    /// Returns a shared reference to the cached flat library.
-    /// The caller must ensure the cache is fresh by calling
-    /// [`ensure_flat_library`] first.
-    pub fn flat_library(&self) -> &[LibraryEntry] {
-        &self.cached_flat_library
-    }
-
-    /// Returns the length of the flat library without requiring mutable access.
-    pub fn flat_library_len(&self) -> usize {
-        self.cached_flat_library.len()
-    }
-
-    /// Returns a clone of the entry at the given index, if it exists.
-    pub fn get_library_entry(&mut self, logic: &bc::Logic, index: usize) -> Option<LibraryEntry> {
-        self.ensure_flat_library(logic);
-        self.cached_flat_library.get(index).cloned()
-    }
-
-    /// Rebuilds the cached flat library from the current state.
-    fn rebuild_flat_library(&mut self, logic: &bc::Logic) {
-        let library = logic.library();
-
-        let groups = library.groups().iter().map(|group| {
-            let created = library
-                .album(&group.album_id)
-                .map(|a| a.created.to_string());
-
-            let header = LibraryEntry::GroupHeader {
-                artist: group.artist.to_string(),
-                album: group.album.to_string(),
-                year: group.year,
-                created,
-                duration: group.duration,
-                starred: group.starred,
-                album_id: group.album_id.clone(),
-                cover_art_id: group.cover_art_id.clone(),
-            };
-
-            let tracks: Vec<_> = group
-                .tracks
-                .iter()
-                .enumerate()
-                .filter_map(|(track_index, track_id)| {
-                    let track = library.track(track_id)?;
-                    Some(LibraryEntry::Track {
-                        id: track.id.clone(),
-                        title: track.title.to_string(),
-                        artist: track.artist.as_ref().map(|a| a.to_string()),
-                        album_artist: group.artist.to_string(),
-                        track_number: track.track,
-                        disc_number: track.disc_number,
-                        duration: track.duration,
-                        starred: track.starred,
-                        play_count: track.play_count,
-                        cover_art_id: group.cover_art_id.clone(),
-                        track_index_in_group: track_index,
-                    })
-                })
-                .collect();
-
-            (header, tracks)
-        });
-
-        self.cached_flat_library =
-            assemble_flat_library(groups, self.album_art_style, self.album_spacing);
-    }
-
-    /// Finds the flat index for a given track in the library.
-    pub fn find_flat_index_for_track(&self, target_track_id: &TrackId) -> Option<usize> {
-        self.cached_flat_library.iter().position(
-            |entry| matches!(entry, LibraryEntry::Track { id, .. } if id == target_track_id),
-        )
-    }
-
-    /// Sets `viewport.line` to center `selected_index` in the visible area.
-    pub fn center_viewport_on_selection(&mut self) {
-        let mut line_offset = 0usize;
-        for entry in self.cached_flat_library.iter().take(self.selected_index) {
-            line_offset += entry.height();
-        }
-        let half_height = (self.viewport.visible_height / 2).saturating_sub(1);
-        let total_lines = total_entry_lines(&self.cached_flat_library);
-        let max_viewport = self.viewport.max_line(total_lines);
-        self.viewport.line = line_offset.saturating_sub(half_height).min(max_viewport);
-    }
-
-    /// Centers the viewport on `selected_index` only if it is outside the
-    /// visible area. Leaves the viewport untouched when the cursor is already
-    /// on-screen, avoiding jarring snaps during keyboard navigation.
-    pub fn ensure_viewport_shows_selection(&mut self) {
-        let mut line_offset = 0usize;
-        for entry in self.cached_flat_library.iter().take(self.selected_index) {
-            line_offset += entry.height();
-        }
-        let entry_height = self
-            .cached_flat_library
-            .get(self.selected_index)
-            .map(LibraryEntry::height)
-            .unwrap_or(1);
-
-        let above = line_offset < self.viewport.line;
-        let below = line_offset + entry_height > self.viewport.line + self.viewport.visible_height;
-
-        // Only scroll if the selected entry is completely outside the viewport.
-        if above || below {
-            self.center_viewport_on_selection();
-        }
-    }
-
-    /// Returns whether the entry at the given flat index is visible in the
-    /// current viewport.
-    pub fn is_index_visible(&self, index: usize) -> bool {
-        let mut line_offset = 0usize;
-        for entry in self.cached_flat_library.iter().take(index) {
-            line_offset += entry.height();
-        }
-        let entry_height = self
-            .cached_flat_library
-            .get(index)
-            .map(LibraryEntry::height)
-            .unwrap_or(0);
-        let viewport_end = self.viewport.line + self.viewport.visible_height;
-        line_offset + entry_height > self.viewport.line && line_offset < viewport_end
-    }
-
-    /// Sets `selected_index` to the nearest track at the viewport center.
-    pub fn snap_cursor_to_viewport_center(&mut self) {
-        let total_lines = total_entry_lines(&self.cached_flat_library);
-        let max_viewport = self.viewport.max_line(total_lines);
-        let center_line = self.viewport.line.min(max_viewport) + self.viewport.visible_height / 2;
-        if let Some(idx) = entry_at_line(&self.cached_flat_library, center_line) {
-            let target = match self.cached_flat_library.get(idx) {
-                Some(LibraryEntry::Track { .. }) => Some(idx),
-                Some(LibraryEntry::GroupHeader { .. }) => {
-                    match self.cached_flat_library.get(idx + 1) {
-                        Some(LibraryEntry::Track { .. }) => Some(idx + 1),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some(t) = target {
-                self.selected_index = t;
-            }
-        }
-    }
-
-    /// Navigates to the first track in the given album.
-    pub fn scroll_to_album(
-        &mut self,
-        logic: &bc::Logic,
-        album_id: &blackbird_core::blackbird_state::AlbumId,
-    ) {
-        if self.flat_library_dirty {
-            self.rebuild_flat_library(logic);
-            self.flat_library_dirty = false;
-        }
-        let mut found_header = false;
-        for (i, entry) in self.cached_flat_library.iter().enumerate() {
-            match entry {
-                LibraryEntry::GroupHeader { album_id: aid, .. } => {
-                    found_header = aid == album_id;
-                }
-                LibraryEntry::Track { .. } if found_header => {
-                    self.selected_index = i;
-                    self.center_viewport_on_selection();
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Applies inertia-based drag scrolling. Returns `true` if the view moved.
-    ///
-    /// This continues the drag viewport animation after the user releases the
-    /// mouse button, decelerating smoothly until the velocity drops below the
-    /// stop threshold, at which point it snaps `selected_index` to the viewport
-    /// center.
-    pub fn tick_inertia(&mut self, logic: &bc::Logic) -> bool {
-        if self.flat_library_dirty {
-            self.rebuild_flat_library(logic);
-            self.flat_library_dirty = false;
-        }
-        let total_lines = total_entry_lines(&self.cached_flat_library);
-        match self.viewport.tick_inertia(total_lines) {
-            super::scroll::InertiaTick::Moved => true,
-            super::scroll::InertiaTick::Stopped => {
-                self.snap_cursor_to_viewport_center();
-                false
-            }
-            super::scroll::InertiaTick::Tickless | super::scroll::InertiaTick::Inactive => false,
-        }
-    }
-
-    /// Cancels any active inertia scrolling, snapping the selection to the
-    /// current viewport center.
-    pub fn cancel_inertia(&mut self, logic: &bc::Logic) {
-        if self.viewport.cancel_inertia() {
-            if self.flat_library_dirty {
-                self.rebuild_flat_library(logic);
-                self.flat_library_dirty = false;
-            }
-            self.snap_cursor_to_viewport_center();
-        }
-    }
-
-    /// Rebuilds the flat library after the library itself was replaced (e.g.
-    /// by a refresh from the server), keeping the selected track on the same
-    /// screen row if it still exists. Selection is otherwise by index, which
-    /// would silently land on a different track once entries move.
-    pub fn rebuild_keeping_selection(&mut self, logic: &bc::Logic) {
+    /// Replaces the flat library with `flat`, keeping the selected track on
+    /// the same screen row if it still exists. Selection is otherwise by
+    /// index, which would silently land on a different track once entries
+    /// move. Without a track to keep, the first track is selected.
+    fn rebuild_keeping_selection(&mut self, flat: FlatLibrary) {
         /// How many tracks around the selection to try as anchors if the
         /// selected track itself was removed.
         const MAX_ANCHORS: usize = 64;
@@ -976,12 +568,9 @@ impl LibraryState {
         // selection to the nearest survivor. If the selection isn't on a
         // track, this starts from the tracks around it.
         let anchors: Vec<TrackId> = {
-            let entries = &self.cached_flat_library;
+            let entries = self.flat.entries();
             let selected = self.selected_index.min(entries.len());
             let mut anchors = Vec::with_capacity(MAX_ANCHORS);
-            // The neighbours after the selection start past the selected
-            // track, which is tried first; a selected non-track entry is
-            // skipped over by `filter_map` anyway.
             let after_start = match entries.get(selected).and_then(LibraryEntry::track_id) {
                 Some(track_id) => {
                     anchors.push(track_id.clone());
@@ -1005,55 +594,136 @@ impl LibraryState {
             }
             anchors
         };
-        let row = self.line_of_entry(self.selected_index) as isize - self.viewport.line as isize;
+        let row = self.flat.line_of(self.selected_index) as isize - self.viewport.line() as isize;
 
-        self.rebuild_flat_library(logic);
-        self.flat_library_dirty = false;
+        self.flat = flat;
+        self.drag_selected = None;
 
-        let new_index = anchors.iter().find_map(|anchor| {
-            self.cached_flat_library
-                .iter()
-                .position(|entry| entry.track_id() == Some(anchor))
-        });
-        let Some(index) = new_index else {
-            self.selected_index = self
-                .selected_index
-                .min(self.cached_flat_library.len().saturating_sub(1));
-            return;
-        };
-        self.selected_index = index;
-        let total_lines = total_entry_lines(&self.cached_flat_library);
-        let line = (self.line_of_entry(index) as isize - row).max(0) as usize;
-        self.viewport.line = line.min(self.viewport.max_line(total_lines));
-    }
-
-    /// Returns the line at which the entry at `index` starts.
-    fn line_of_entry(&self, index: usize) -> usize {
-        total_entry_lines(&self.cached_flat_library[..index.min(self.cached_flat_library.len())])
-    }
-
-    /// Ensures the current selection is on a track, not a group header.
-    /// If currently on a header, moves to the first track in the library.
-    pub fn ensure_selection_on_track(&mut self, logic: &bc::Logic) {
-        if self.flat_library_dirty {
-            self.rebuild_flat_library(logic);
-            self.flat_library_dirty = false;
-        }
-
-        // Check if current selection is already a track.
-        if let Some(LibraryEntry::Track { .. }) = self.cached_flat_library.get(self.selected_index)
+        match anchors
+            .iter()
+            .find_map(|anchor| self.flat.find_track(anchor))
         {
-            return;
-        }
-
-        // Find the first track in the library.
-        for (i, entry) in self.cached_flat_library.iter().enumerate() {
-            if let LibraryEntry::Track { .. } = entry {
-                self.selected_index = i;
-                self.center_viewport_on_selection();
-                return;
+            Some(index) => {
+                self.selected_index = index;
+                let line = (self.flat.line_of(index) as isize - row).max(0) as usize;
+                self.viewport.set_line(line, self.flat.total_lines());
+            }
+            None => {
+                self.selected_index = self.flat.track_at_or_after(0).unwrap_or(0);
+                self.center_on_selection();
             }
         }
+    }
+
+    /// Centres the viewport on the selection, or once the viewport has a
+    /// height if it has none yet.
+    fn center_on_selection(&mut self) {
+        if self.viewport.visible_height() == 0 {
+            self.center_pending = true;
+            return;
+        }
+        self.center_pending = false;
+        let half_height = (self.viewport.visible_height() / 2).saturating_sub(1);
+        let line = self.flat.line_of(self.selected_index);
+        self.viewport
+            .set_line(line.saturating_sub(half_height), self.flat.total_lines());
+    }
+
+    /// Centres the viewport on the selection only if the selection is off
+    /// screen, avoiding jarring snaps during keyboard navigation.
+    fn reveal_selection(&mut self) {
+        if !self.is_index_visible(self.selected_index) {
+            self.center_on_selection();
+        }
+    }
+
+    /// Whether any line of entry `index` is on screen.
+    fn is_index_visible(&self, index: usize) -> bool {
+        let start = self.flat.line_of(index);
+        let end = self.flat.line_of(index + 1);
+        let top = self.viewport.line();
+        end > top && start < top + self.viewport.visible_height()
+    }
+
+    /// Selects entry `index`, bringing it on screen.
+    fn select(&mut self, index: usize) {
+        self.selected_index = index;
+        self.reveal_selection();
+    }
+
+    /// Selects `track_id` and brings it on screen. Returns whether the track
+    /// is in the library.
+    pub fn select_track(&mut self, track_id: &TrackId) -> bool {
+        let Some(index) = self.flat.find_track(track_id) else {
+            return false;
+        };
+        self.select(index);
+        true
+    }
+
+    /// Selects and centres the first track of `album_id`.
+    pub fn select_album(&mut self, album_id: &AlbumId) {
+        if let Some(index) = self.flat.first_track_of_album(album_id) {
+            self.selected_index = index;
+            self.center_on_selection();
+        }
+    }
+
+    /// Selects the track at the middle of the screen, as after the viewport
+    /// moved under the mouse.
+    fn snap_cursor_to_viewport_center(&mut self) {
+        let center = self.viewport.line() + self.viewport.visible_height() / 2;
+        if let Some(index) = self
+            .flat
+            .entry_at_line(center)
+            .and_then(|(index, _)| self.flat.track_for(index))
+        {
+            self.selected_index = index;
+        }
+    }
+
+    /// Advances a fling by a tick. Returns `true` if the view moved. When
+    /// the fling stops, the selection snaps to the middle of the screen.
+    pub fn tick_inertia(&mut self) -> bool {
+        match self.viewport.tick_inertia(self.flat.total_lines()) {
+            InertiaTick::Moved => true,
+            InertiaTick::Stopped => {
+                self.snap_cursor_to_viewport_center();
+                false
+            }
+            InertiaTick::Tickless | InertiaTick::Inactive => false,
+        }
+    }
+
+    /// Whether a fling is in progress.
+    pub fn inertia_active(&self) -> bool {
+        self.viewport.inertia_active()
+    }
+
+    /// Stops whatever the viewport is doing by itself, as the user takes
+    /// over: a pending centre is dropped, and a fling stops, snapping the
+    /// selection to the middle of the screen.
+    fn interrupt(&mut self) {
+        self.center_pending = false;
+        if self.viewport.cancel_inertia() {
+            self.snap_cursor_to_viewport_center();
+        }
+    }
+}
+
+#[cfg(test)]
+impl LibraryState {
+    pub(crate) fn flat(&self) -> &FlatLibrary {
+        &self.flat
+    }
+
+    pub(crate) fn line(&self) -> usize {
+        self.viewport.line()
+    }
+
+    pub(crate) fn set_line(&mut self, line: usize) {
+        self.interrupt();
+        self.viewport.set_line(line, self.flat.total_lines());
     }
 }
 
@@ -1120,35 +790,22 @@ pub fn draw_in_frame(frame: &mut Frame, app: &mut App, outer: Rect, border_color
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // Extract style colors upfront to avoid borrow conflicts later.
     let background_color = super::effective_bg(&app.config);
-    let text_color = app.config.shared.style.general.text().to_color();
-    let album_color = app.config.shared.style.library.album().to_color();
-    let album_year_color = app.config.shared.style.library.album_year().to_color();
-    let album_length_color = app.config.shared.style.library.album_length().to_color();
-    let track_number_color = app.config.shared.style.library.track_number().to_color();
-    let track_name_color = app.config.shared.style.library.track_name().to_color();
-    let track_name_playing_color = app
-        .config
-        .shared
-        .style
-        .library
-        .track_name_playing()
-        .to_color();
-    let track_length_color = app.config.shared.style.library.track_length().to_color();
-    let track_duration_color = app.config.shared.style.library.track_duration().to_color();
-    let track_name_hovered_color = app
-        .config
-        .shared
-        .style
-        .library
-        .track_name_hovered()
-        .to_color();
-
-    let has_loaded = app.logic.has_loaded_all_tracks();
+    let style = &app.config.shared.style;
+    let text_color = style.general.text().to_color();
+    let album_color = style.library.album().to_color();
+    let album_year_color = style.library.album_year().to_color();
+    let album_length_color = style.library.album_length().to_color();
+    let track_number_color = style.library.track_number().to_color();
+    let track_name_color = style.library.track_name().to_color();
+    let track_name_playing_color = style.library.track_name_playing().to_color();
+    let track_length_color = style.library.track_length().to_color();
+    let track_duration_color = style.library.track_duration().to_color();
+    let track_name_hovered_color = style.library.track_name_hovered().to_color();
 
     // Use the full area directly (no frame/border)
     let inner = area;
 
-    if !has_loaded {
+    if !app.logic.has_loaded_all_tracks() {
         // Check if the initial fetch failed (server unreachable, auth error, etc.).
         if let Some(error) = app.logic.library_load_error() {
             draw_connection_error(
@@ -1170,46 +827,35 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    // Copy values we need before borrowing entries.
-    let selected_index = app.library.selected_index;
-    let playing_track_id = app.logic.get_playing_track_id();
+    // The flat library is brought up to date before anything reads it, so a
+    // change to the library or the layout shows in this frame.
+    app.library
+        .refresh(&app.logic, &app.config.shared.layout.shared);
     let album_art_style = app.config.shared.layout.shared.album_art_style;
 
-    // Ensure the flat library cache is fresh and perform all library mutations
-    // before taking an immutable borrow on entries.
-    app.library.ensure_flat_library(&app.logic);
-    app.library.set_album_art_style(album_art_style);
-    app.library
-        .set_album_spacing(app.config.shared.layout.shared.album_spacing);
-
-    if app.library.flat_library().is_empty() {
+    if app.library.flat.is_empty() {
         let empty =
             Paragraph::new("No tracks found").style(Style::default().fg(track_duration_color));
         frame.render_widget(empty, inner);
         return;
     }
 
-    // Calculate total content height in lines to determine if scrollbar is needed.
-    let total_lines = total_entry_lines(app.library.flat_library());
-    let sort_order = app.logic.get_sort_order();
-    let indicator_width = scroll_indicator_width(sort_order);
+    let total_lines = app.library.flat.total_lines();
+    let indicator_width = scroll_indicator_width(app.logic.get_sort_order());
     let visible_height = inner.height as usize;
-    app.library.viewport.visible_height = visible_height;
-
     let geo = super::layout::library_geometry(inner, total_lines, indicator_width);
-    let has_scrollbar = geo.has_scrollbar;
     let list_width = geo.list_width;
 
-    // Always use the decoupled viewport position, clamped to valid range.
-    app.library.viewport.clamp(total_lines);
-    let centered_offset = app.library.viewport.line;
-
-    // Convert line offset back to item offset for ListState.
-    let item_offset = compute_item_offset(app.library.flat_library(), centered_offset);
+    app.library.viewport.layout(visible_height, total_lines);
+    if app.library.center_pending {
+        app.library.center_on_selection();
+    }
+    let top_line = app.library.viewport.line();
+    let item_offset = app.library.flat.first_on_screen(top_line);
 
     // Hover hit-testing (below) and clicks map rows through the line drawn
     // on the first row, which can be partway into the first entry.
-    app.layout.rows.library_top_line = centered_offset;
+    app.layout.rows.library_top_line = top_line;
 
     // Determine which entry's heart is being hovered (for hover color effect).
     let hovered_heart_index = compute_hovered_heart_index(app, area);
@@ -1217,44 +863,29 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let hovered_entry_index = compute_hovered_entry_index(app, area);
     // During a content drag, keep the underline on the drag-selected row;
     // otherwise fall back to the normal hover detection.
-    let underline_index = app.library.drag_selected_index.or(hovered_entry_index);
+    let underline_index = app.library.drag_selected.or(hovered_entry_index);
+    let selected_index = app.library.selected_index;
+    let playing_track_id = app.logic.get_playing_track_id();
+    let playing_position = playing_track_id
+        .as_ref()
+        .and_then(|id| app.library.flat.track_position(id));
 
-    // Now take the immutable borrow on entries for the rest of rendering.
-    let entries = app.library.flat_library();
+    let flat = &app.library.flat;
+    let entries = flat.entries();
 
-    // Determine the visible item range: walk forward from item_offset until we
-    // exceed the visible height (plus a small buffer for partially visible items).
-    let buffer_items = 5;
-    let mut visible_item_end = item_offset;
-    let mut accumulated_height = 0usize;
-    let height_limit = visible_height + buffer_items;
-    for entry in entries.iter().skip(item_offset) {
-        if accumulated_height >= height_limit {
-            break;
-        }
-        accumulated_height += entry.height();
-        visible_item_end += 1;
-    }
-    visible_item_end = visible_item_end.min(entries.len());
+    // The entries on screen, plus a few partly visible ones below.
+    let visible_item_end = flat
+        .on_screen(top_line..top_line + visible_height + VISIBLE_BUFFER_LINES)
+        .end
+        .max(item_offset);
 
     // Demand art for one page of entries above and below the viewport at
-    // `Nearby` priority, so scrolling doesn't flash placeholder art. The
-    // margins are walked by entry height to cover a full page of lines each.
-    let mut nearby_start = item_offset;
-    let mut margin_lines = 0usize;
-    while nearby_start > 0 && margin_lines < visible_height {
-        nearby_start -= 1;
-        margin_lines += entries[nearby_start].height();
-    }
-    let mut nearby_end = visible_item_end;
-    let mut margin_lines = 0usize;
-    while nearby_end < entries.len() && margin_lines < visible_height {
-        margin_lines += entries[nearby_end].height();
-        nearby_end += 1;
-    }
-    for entry in entries[nearby_start..item_offset]
+    // `Nearby` priority, so scrolling doesn't flash placeholder art.
+    let nearby =
+        flat.on_screen(top_line.saturating_sub(visible_height)..top_line + 2 * visible_height);
+    for entry in entries[nearby.start.min(item_offset)..item_offset]
         .iter()
-        .chain(&entries[visible_item_end..nearby_end])
+        .chain(&entries[visible_item_end..nearby.end.max(visible_item_end)])
     {
         app.cover_art_cache.demand_nearby(entry.cover_art_id());
     }
@@ -1371,11 +1002,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // then moves with line precision instead of snapping per item, and
     // absolute-line positioning (image overlays, mouse mapping) lines up
     // with the rendered text.
-    let display_origin: usize = entries[..item_offset]
-        .iter()
-        .map(LibraryEntry::height)
-        .sum();
-    let partial_lines = centered_offset.saturating_sub(display_origin);
+    let partial_lines = top_line.saturating_sub(flat.line_of(item_offset));
     let items: Vec<ListItem> = entries[item_offset..visible_item_end]
         .iter()
         .enumerate()
@@ -1406,10 +1033,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // during List rendering.
     if has_image_protocol {
         let window = OverlayWindow {
-            entries,
+            flat,
             item_offset,
             item_end: visible_item_end,
-            origin: centered_offset as i32,
+            origin: top_line as i32,
             inner,
         };
         if album_art_style == AlbumArtStyle::BelowAlbum {
@@ -1420,17 +1047,21 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Render combined scrollbar + library indicator on the right column.
+    let thumb = app.library.viewport.thumb_range(total_lines);
+    let marker = thumb.and(playing_position).map(|position| {
+        ((position * visible_height as f32) as u16).min(inner.height.saturating_sub(1))
+    });
     render_scrollbar_with_library_indicator(
         frame,
-        entries,
         inner,
-        geo.visible_height,
-        geo.total_lines,
-        centered_offset,
-        has_scrollbar,
-        app.logic.get_sort_order(),
-        text_color,
-        background_color,
+        &LibraryIndicator {
+            labels: &app.library.flat.scroll_label_rows(visible_height),
+            thumb,
+            marker,
+            text: text_color,
+            background: background_color,
+            accent: track_name_playing_color,
+        },
     );
 }
 
@@ -1452,10 +1083,16 @@ fn render_below_album_images(
     sliced_protocols: &HashMap<CoverArtId, Option<Arc<SlicedProtocol>>>,
 ) {
     let inner = window.inner;
+    let entries = window.flat.entries();
 
-    // Walk entries, tracking the absolute line offset of each group header.
-    let mut current_line = 0i32;
-    for entry in &window.entries[..window.item_end] {
+    // Only the nearest group header at or above the first visible entry can
+    // have art reaching onto the screen from above: short groups are padded
+    // to the art's height, so earlier groups' art ends above it.
+    let first = (0..=window.item_offset.min(entries.len().saturating_sub(1)))
+        .rev()
+        .find(|&i| matches!(entries[i], LibraryEntry::GroupHeader { .. }))
+        .unwrap_or(window.item_offset);
+    for (i, entry) in entries.iter().enumerate().take(window.item_end).skip(first) {
         if let LibraryEntry::GroupHeader {
             cover_art_id: Some(id),
             ..
@@ -1463,7 +1100,7 @@ fn render_below_album_images(
             && let Some(Some(protocol)) = sliced_protocols.get(id)
         {
             // The art area starts below the 2-line GroupHeader.
-            let art_start_line = current_line + 2;
+            let art_start_line = window.flat.line_of(i) as i32 + 2;
 
             // Screen row of the art's top relative to `inner`; negative when
             // the group is partially scrolled above the viewport.
@@ -1486,8 +1123,6 @@ fn render_below_album_images(
                 }
             }
         }
-
-        current_line += entry.height() as i32;
     }
 }
 
@@ -1500,49 +1135,38 @@ fn render_left_of_album_thumbnails(
 ) {
     let inner = window.inner;
     let thumbnail = super::layout::ArtColumn::thumbnail();
+    let entries = window.flat.entries();
 
-    let mut current_line = 0i32;
-    for (i, entry) in window.entries.iter().enumerate() {
-        if i < window.item_offset {
-            current_line += entry.height() as i32;
-            continue;
-        }
-        if i >= window.item_end {
-            break;
-        }
-
-        if let LibraryEntry::GroupHeader {
+    for (i, entry) in entries
+        .iter()
+        .enumerate()
+        .take(window.item_end)
+        .skip(window.item_offset)
+    {
+        let LibraryEntry::GroupHeader {
             cover_art_id: Some(id),
             ..
         } = entry
-        {
-            let Some(Some(protocol)) = thumbnail_protocols.get(id) else {
-                current_line += entry.height() as i32;
-                continue;
-            };
-
-            // The thumbnail sits on the first row of the 2-line header.
-            // A header whose first line is clipped above the viewport is
-            // skipped: unlike `SlicedImage`, a plain `Image` cannot skip
-            // rows, and drawing it lower would cover the following entry.
-            let screen_offset = current_line - window.origin;
-            if screen_offset < 0 {
-                current_line += entry.height() as i32;
-                continue;
-            }
-            let header_y = inner.y + screen_offset as u16;
-            let art_rect = thumbnail.rect(inner, header_y);
-
-            if art_rect.height == 0 || art_rect.width == 0 {
-                current_line += entry.height() as i32;
-                continue;
-            }
-
-            frame.render_widget(ratatui::widgets::Clear, art_rect);
-            frame.render_widget(ratatui_image::Image::new(protocol), art_rect);
+        else {
+            continue;
+        };
+        let Some(Some(protocol)) = thumbnail_protocols.get(id) else {
+            continue;
+        };
+        // The thumbnail sits on the first row of the 2-line header. A header
+        // whose first line is clipped above the viewport is skipped: unlike
+        // `SlicedImage`, a plain `Image` cannot skip rows, and drawing it
+        // lower would cover the following entry.
+        let screen_offset = window.flat.line_of(i) as i32 - window.origin;
+        if screen_offset < 0 {
+            continue;
         }
-
-        current_line += entry.height() as i32;
+        let art_rect = thumbnail.rect(inner, inner.y + screen_offset as u16);
+        if art_rect.height == 0 || art_rect.width == 0 {
+            continue;
+        }
+        frame.render_widget(ratatui::widgets::Clear, art_rect);
+        frame.render_widget(ratatui_image::Image::new(protocol), art_rect);
     }
 }
 
@@ -1573,35 +1197,39 @@ fn is_over_below_album_art(
     (mx as usize) < art_end_col
 }
 
+/// The entry drawn at row `y` of a library drawn into `area` with
+/// `top_line` on its first row, with the line of the entry that row shows.
+fn entry_at_row(flat: &FlatLibrary, area: Rect, top_line: usize, y: u16) -> Option<(usize, usize)> {
+    if y < area.y || y >= area.bottom() {
+        return None;
+    }
+    flat.entry_at_line(top_line + (y - area.y) as usize)
+}
+
 /// Computes which library entry's heart is being hovered by the mouse, if any.
-/// The caller must ensure the flat library cache is fresh before calling this.
 fn compute_hovered_heart_index(app: &App, area: Rect) -> Option<usize> {
     let (mx, my) = app.panel_mouse_position()?;
-
-    // Must be within library area
-    if my < area.y || my >= area.y + area.height || mx < area.x || mx >= area.x + area.width {
+    if !area.contains(Position::new(mx, my)) {
         return None;
     }
 
-    let top_line = app.layout.rows.library_top_line;
-    let album_art_style = app.config.shared.layout.shared.album_art_style;
-    let entries = app.library.flat_library();
-
-    // Compute list_width and heart column.
-    let total_lines = total_entry_lines(entries);
+    let flat = &app.library.flat;
     let indicator_width = scroll_indicator_width(app.logic.get_sort_order());
-    let geo = super::layout::library_geometry(area, total_lines, indicator_width);
+    let geo = super::layout::library_geometry(area, flat.total_lines(), indicator_width);
     let heart_col = geo.heart_col;
-
-    // Check if mouse is on the heart column
     if (mx as usize) < heart_col || (mx as usize) > heart_col + 1 {
         return None;
     }
 
-    let (i, line_in_entry) = entry_at_row(entries, area, top_line, my)?;
-    let entry = &entries[i];
+    let (i, line_in_entry) = entry_at_row(flat, area, app.layout.rows.library_top_line, my)?;
+    let entry = flat.get(i)?;
     // Suppress hover for entries under the art area in BelowAlbum mode.
-    if is_over_below_album_art(album_art_style, mx, area, entry) {
+    if is_over_below_album_art(
+        app.config.shared.layout.shared.album_art_style,
+        mx,
+        area,
+        entry,
+    ) {
         return None;
     }
     match entry {
@@ -1615,23 +1243,22 @@ fn compute_hovered_heart_index(app: &App, area: Rect) -> Option<usize> {
 /// Computes which library entry is being hovered by the mouse, if any.
 /// Unlike `compute_hovered_heart_index`, this triggers on any X position within the row,
 /// not just the heart column. For group headers, only the second line (album line) counts.
-/// The caller must ensure the flat library cache is fresh before calling this.
 fn compute_hovered_entry_index(app: &App, area: Rect) -> Option<usize> {
     let (mx, my) = app.panel_mouse_position()?;
-
-    // Must be within library area.
-    if my < area.y || my >= area.y + area.height || mx < area.x || mx >= area.x + area.width {
+    if !area.contains(Position::new(mx, my)) {
         return None;
     }
 
-    let top_line = app.layout.rows.library_top_line;
-    let album_art_style = app.config.shared.layout.shared.album_art_style;
-    let entries = app.library.flat_library();
-
-    let (i, line_in_entry) = entry_at_row(entries, area, top_line, my)?;
-    let entry = &entries[i];
+    let flat = &app.library.flat;
+    let (i, line_in_entry) = entry_at_row(flat, area, app.layout.rows.library_top_line, my)?;
+    let entry = flat.get(i)?;
     // Suppress hover for entries under the art area in BelowAlbum mode.
-    if is_over_below_album_art(album_art_style, mx, area, entry) {
+    if is_over_below_album_art(
+        app.config.shared.layout.shared.album_art_style,
+        mx,
+        area,
+        entry,
+    ) {
         return None;
     }
     match entry {
@@ -1641,6 +1268,23 @@ fn compute_hovered_entry_index(app: &App, area: Rect) -> Option<usize> {
         _ => None,
     }
 }
+
+/// What the library's scrollbar column shows.
+struct LibraryIndicator<'a> {
+    /// The scroll indicator labels, each with the row it is on.
+    labels: &'a [(String, usize)],
+    /// The rows of the scrollbar thumb, while the library overflows.
+    thumb: Option<(u16, u16)>,
+    /// The row of the playing track, while the library overflows.
+    marker: Option<u16>,
+    text: Color,
+    background: Color,
+    /// The colour of the playing-track marker.
+    accent: Color,
+}
+
+/// The glyph marking the playing track on the scrollbar.
+const PLAYING_MARKER: char = '\u{25C6}';
 
 /// Renders a combined scrollbar + library scroll indicator on the rightmost column.
 ///
@@ -1652,71 +1296,19 @@ fn compute_hovered_entry_index(app: &App, area: Rect) -> Option<usize> {
 /// Each cell in the column shows one of:
 /// - Label on thumb: inverted (background fg, text bg) — shows both thumb and label
 /// - Label off thumb: normal
+/// - The playing track: a marker, or its row's label in the accent colour
 /// - Thumb without label: "█" block
 /// - Empty track: "│" line (only when scrollbar visible)
-#[allow(clippy::too_many_arguments)]
 fn render_scrollbar_with_library_indicator(
     frame: &mut Frame,
-    entries: &[LibraryEntry],
     area: Rect,
-    visible_height: usize,
-    total_lines: usize,
-    scroll_offset: usize,
-    has_scrollbar: bool,
-    sort_order: SortOrder,
-    text_color: Color,
-    background_color: Color,
+    indicator: &LibraryIndicator,
 ) {
-    use std::borrow::Cow;
-
-    if visible_height == 0 {
+    if area.height == 0 {
         return;
     }
-
-    // Aggregate entries into groups for the shared logic.
-    let mut groups: Vec<(Cow<'_, str>, usize)> = Vec::new();
-    for entry in entries {
-        match entry {
-            LibraryEntry::GroupHeader {
-                artist,
-                year,
-                created,
-                ..
-            } => {
-                let label: Cow<'_, str> = match sort_order {
-                    SortOrder::Alphabetical => {
-                        Cow::Owned(artist.chars().next().unwrap_or('?').to_string())
-                    }
-                    SortOrder::NewestFirst => Cow::Owned(
-                        year.map(|y| y.to_string())
-                            .unwrap_or_else(|| "?".to_string()),
-                    ),
-                    SortOrder::RecentlyAdded => Cow::Owned(
-                        created
-                            .as_ref()
-                            .map(|c| c.chars().take(4).collect::<String>())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "?".to_string()),
-                    ),
-                    SortOrder::MostPlayed => Cow::Borrowed(""),
-                };
-                groups.push((label, entry.height()));
-            }
-            LibraryEntry::Track { .. }
-            | LibraryEntry::GroupSpacer { .. }
-            | LibraryEntry::AlbumGap => {
-                if let Some(last) = groups.last_mut() {
-                    last.1 += entry.height();
-                }
-            }
-        }
-    }
-
-    let positions = library_scroll::compute_positions(groups.into_iter(), visible_height);
-
-    // Build a map of screen row -> label for quick lookup.
     let mut label_at_row: HashMap<u16, &str> = HashMap::new();
-    for (label, row) in &positions {
+    for (label, row) in indicator.labels {
         if let Ok(row) = u16::try_from(*row)
             && row < area.height
         {
@@ -1724,62 +1316,48 @@ fn render_scrollbar_with_library_indicator(
         }
     }
 
-    // Calculate thumb row range.
-    let thumb_range = if has_scrollbar && total_lines > 0 {
-        let vh = visible_height as f32;
-        let thumb_start_frac = scroll_offset as f32 / total_lines as f32;
-        let thumb_size_frac = visible_height as f32 / total_lines as f32;
-        let start = (thumb_start_frac * vh) as u16;
-        let end = ((thumb_start_frac + thumb_size_frac) * vh).ceil() as u16;
-        Some((start, end))
-    } else {
-        None
-    };
-
-    // Rightmost position for right-aligned labels.
-    let right_edge = area.x + area.width;
+    let has_scrollbar = indicator.thumb.is_some();
+    let right_edge = area.right();
     let buf = frame.buffer_mut();
 
     for row in 0..area.height {
-        let is_thumb = thumb_range
-            .map(|(s, e)| row >= s && row < e)
-            .unwrap_or(false);
-        let label = label_at_row.get(&row);
+        let is_thumb = indicator
+            .thumb
+            .is_some_and(|(start, end)| row >= start && row < end);
+        let is_marker = indicator.marker == Some(row);
+        let y = area.y + row;
 
-        // Write label or scrollbar indicator directly to the buffer.
-        if let Some(lbl) = label {
-            let label_width = lbl.len() as u16;
-            let label_x = right_edge.saturating_sub(label_width);
-            let style = if is_thumb {
-                Style::default().fg(background_color).bg(text_color)
+        if let Some(label) = label_at_row.get(&row) {
+            let fg = if is_marker {
+                indicator.accent
             } else {
-                Style::default().fg(text_color)
+                indicator.text
             };
-            for (ci, ch) in lbl.chars().enumerate() {
-                let x = label_x + ci as u16;
-                let y = area.y + row;
-                let pos = Position::new(x, y);
+            let style = if is_thumb {
+                Style::default().fg(indicator.background).bg(fg)
+            } else {
+                Style::default().fg(fg)
+            };
+            let label_x = right_edge.saturating_sub(label.width() as u16);
+            for (ci, ch) in label.chars().enumerate() {
+                let pos = Position::new(label_x + ci as u16, y);
                 if area.contains(pos) {
                     let cell = &mut buf[pos];
                     cell.set_char(ch);
                     cell.set_style(style);
                 }
             }
-        } else {
-            let (ch, should_render) = match (is_thumb, has_scrollbar) {
-                (true, _) => ('█', true),
-                (false, true) => ('│', true),
-                (false, false) => (' ', false),
+        } else if has_scrollbar {
+            let (ch, color) = match (is_marker, is_thumb) {
+                (true, _) => (PLAYING_MARKER, indicator.accent),
+                (false, true) => ('█', indicator.text),
+                (false, false) => ('│', indicator.text),
             };
-            if should_render {
-                let x = right_edge.saturating_sub(1);
-                let y = area.y + row;
-                let pos = Position::new(x, y);
-                if area.contains(pos) {
-                    let cell = &mut buf[pos];
-                    cell.set_char(ch);
-                    cell.set_style(Style::default().fg(text_color));
-                }
+            let pos = Position::new(right_edge.saturating_sub(1), y);
+            if area.contains(pos) {
+                let cell = &mut buf[pos];
+                cell.set_char(ch);
+                cell.set_style(Style::default().fg(color));
             }
         }
     }
@@ -1788,340 +1366,190 @@ fn render_scrollbar_with_library_indicator(
 /// Handles `action` with the library focused: navigation and playing the
 /// selected track. Any action stops a fling first.
 pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
-    app.library.cancel_inertia(&app.logic);
-    let entries_len = app.library.flat_library_len();
-
+    let library = &mut app.library;
+    library.interrupt();
+    let flat = &library.flat;
+    let selected = library.selected_index;
+    let last = flat.len().saturating_sub(1);
+    let page = super::layout::PAGE_SCROLL_SIZE;
     match action {
         Action::MoveUp => {
-            let mut new_index = app.library.selected_index;
-            while new_index > 0 {
-                new_index -= 1;
-                if let Some(LibraryEntry::Track { .. }) =
-                    app.library.get_library_entry(&app.logic, new_index)
-                {
-                    break;
-                }
-            }
-            if let Some(LibraryEntry::Track { .. }) =
-                app.library.get_library_entry(&app.logic, new_index)
+            if let Some(index) = selected
+                .checked_sub(1)
+                .and_then(|i| flat.track_at_or_before(i))
             {
-                app.library.selected_index = new_index;
-                app.library.ensure_viewport_shows_selection();
+                library.select(index);
             }
         }
         Action::MoveDown => {
-            let mut new_index = app.library.selected_index;
-            while new_index < entries_len.saturating_sub(1) {
-                new_index += 1;
-                if let Some(LibraryEntry::Track { .. }) =
-                    app.library.get_library_entry(&app.logic, new_index)
-                {
-                    break;
-                }
-            }
-            if let Some(LibraryEntry::Track { .. }) =
-                app.library.get_library_entry(&app.logic, new_index)
-            {
-                app.library.selected_index = new_index;
-                app.library.ensure_viewport_shows_selection();
+            if let Some(index) = flat.track_at_or_after(selected + 1) {
+                library.select(index);
             }
         }
         Action::PageUp => {
-            let target = app
-                .library
-                .selected_index
-                .saturating_sub(super::layout::PAGE_SCROLL_SIZE);
-            let mut new_index = target;
-            while new_index < entries_len {
-                if let Some(LibraryEntry::Track { .. }) =
-                    app.library.get_library_entry(&app.logic, new_index)
-                {
-                    break;
-                }
-                new_index += 1;
-            }
-            if new_index < entries_len {
-                app.library.selected_index = new_index;
-                app.library.ensure_viewport_shows_selection();
+            if let Some(index) = flat.track_at_or_after(selected.saturating_sub(page)) {
+                library.select(index);
             }
         }
-        Action::PageDown if entries_len > 0 => {
-            let target =
-                (app.library.selected_index + super::layout::PAGE_SCROLL_SIZE).min(entries_len - 1);
-            let mut new_index = target;
-            loop {
-                if let Some(LibraryEntry::Track { .. }) =
-                    app.library.get_library_entry(&app.logic, new_index)
-                {
-                    break;
-                }
-                if new_index == 0 {
-                    break;
-                }
-                new_index -= 1;
-            }
-            if let Some(LibraryEntry::Track { .. }) =
-                app.library.get_library_entry(&app.logic, new_index)
-            {
-                app.library.selected_index = new_index;
-                app.library.ensure_viewport_shows_selection();
+        Action::PageDown => {
+            if let Some(index) = flat.track_at_or_before((selected + page).min(last)) {
+                library.select(index);
             }
         }
-        Action::GotoTop => {
-            for i in 0..entries_len {
-                if let Some(LibraryEntry::Track { .. }) =
-                    app.library.get_library_entry(&app.logic, i)
-                {
-                    app.library.selected_index = i;
-                    app.library.center_viewport_on_selection();
-                    break;
-                }
-            }
-        }
-        Action::GotoBottom if entries_len > 0 => {
-            for i in (0..entries_len).rev() {
-                if let Some(LibraryEntry::Track { .. }) =
-                    app.library.get_library_entry(&app.logic, i)
-                {
-                    app.library.selected_index = i;
-                    app.library.center_viewport_on_selection();
-                    break;
-                }
+        Action::GotoTop | Action::GotoBottom => {
+            let index = if action == Action::GotoTop {
+                flat.track_at_or_after(0)
+            } else {
+                flat.track_at_or_before(last)
+            };
+            if let Some(index) = index {
+                library.selected_index = index;
+                library.center_on_selection();
             }
         }
         Action::Select => {
-            let selected = app.library.selected_index;
-            if let Some(LibraryEntry::Track { id, .. }) =
-                app.library.get_library_entry(&app.logic, selected)
-            {
-                app.logic.request_play_track(&id, bc::PlayPick::Anchor);
+            if let Some(track_id) = library.selected_track_id() {
+                app.logic.request_play_track(track_id, bc::PlayPick::Anchor);
             }
         }
-        // Without entries to move to, navigation does nothing.
-        Action::PageDown | Action::GotoBottom => {}
         _ => return Handled::No,
     }
     Handled::Yes
 }
 
-/// Handle click in the library area.
-pub fn handle_mouse_click(app: &mut App, library_area: Rect, x: u16, y: u16) {
-    app.library.cancel_inertia(&app.logic);
-    app.library.ensure_flat_library(&app.logic);
-    let total_lines = total_entry_lines(app.library.flat_library());
+/// The columns of the library drawn in `area` that act as its scrollbar:
+/// the scroll indicator, labels included.
+fn scrollbar_column(app: &App, area: Rect) -> Rect {
+    let width = (scroll_indicator_width(app.logic.get_sort_order()) as u16).min(area.width);
+    Rect {
+        x: area.right() - width,
+        width,
+        ..area
+    }
+}
 
-    // Determine the scroll indicator area (rightmost columns based on sort order).
-    let indicator_width = scroll_indicator_width(app.logic.get_sort_order()) as u16;
-    let scroll_area_start = library_area.x + library_area.width.saturating_sub(indicator_width);
-
-    // Click on scroll indicator area.
-    if x >= scroll_area_start {
-        scroll_to_y(app, total_lines, library_area, y);
-        app.library.viewport.scrollbar_dragging = true;
+/// Handles a press at `(x, y)` on the library drawn in `area`: the
+/// scrollbar jumps there, a heart toggles its star, art opens the art
+/// overlay, and anything else is pressed, to play on release or drag.
+pub fn handle_mouse_click(app: &mut App, area: Rect, x: u16, y: u16) {
+    app.library.interrupt();
+    let column = scrollbar_column(app, area);
+    let total_lines = app.library.flat.total_lines();
+    if app
+        .library
+        .viewport
+        .press_scrollbar(Some(column), total_lines, x, y)
+    {
+        app.library.snap_cursor_to_viewport_center();
         return;
     }
 
-    let top_line = app.layout.rows.library_top_line;
-    let Some((index, click_line_in_entry)) =
-        entry_at_row(app.library.flat_library(), library_area, top_line, y)
+    let flat = &app.library.flat;
+    let Some((index, line_in_entry)) =
+        entry_at_row(flat, area, app.layout.rows.library_top_line, y)
     else {
         return;
     };
-
-    // Gather click geometry.
+    let Some(entry) = flat.get(index) else {
+        return;
+    };
     let indicator_width = scroll_indicator_width(app.logic.get_sort_order());
-    let geo = super::layout::library_geometry(library_area, total_lines, indicator_width);
-    let heart_col = geo.heart_col;
+    let heart_col = super::layout::library_geometry(area, total_lines, indicator_width).heart_col;
     let is_heart_click = x as usize >= heart_col && x as usize <= heart_col + 1;
     let album_art_style = app.config.shared.layout.shared.album_art_style;
 
-    // Extract the data we need from the entry before dropping the borrow.
-    let entries = app.library.flat_library();
-    let Some(entry) = entries.get(index) else {
-        return;
-    };
-
     // In BelowAlbum mode, clicking the art area on a track or spacer opens the overlay.
-    if is_over_below_album_art(album_art_style, x, library_area, entry) {
-        let cover_art_id = match entry {
-            LibraryEntry::Track { cover_art_id, .. }
-            | LibraryEntry::GroupSpacer { cover_art_id, .. } => cover_art_id.clone(),
-            _ => None,
-        };
-        if let Some(id) = cover_art_id {
-            let title = find_group_title_for_entry(entries, index);
+    if is_over_below_album_art(album_art_style, x, area, entry) {
+        if let Some(id) = entry.cover_art_id().cloned() {
             app.album_art_overlay = Some(AlbumArtOverlay {
                 cover_art_id: id,
-                title,
+                title: flat.group_title(index).unwrap_or_default(),
             });
         }
         return;
     }
 
     match entry {
-        LibraryEntry::Track { id, starred, .. } => {
-            if is_heart_click {
-                let id = id.clone();
-                let starred = *starred;
-                app.logic.set_track_starred(&id, !starred);
-                app.library.mark_dirty();
-            } else {
-                app.library.click_pending = Some((x, y, index));
-                app.library.viewport.dragging = false;
-                app.library.viewport.drag_last_y = Some(y);
-            }
+        LibraryEntry::Track { id, starred, .. } if is_heart_click => {
+            app.logic.set_track_starred(&id.clone(), !*starred);
         }
         LibraryEntry::GroupHeader {
             artist,
             album,
-            album_id,
-            starred,
             cover_art_id,
             ..
-        } => {
-            let art_end_col = library_area.x + super::layout::art_end_col();
-            if album_art_style == AlbumArtStyle::LeftOfAlbum && x < art_end_col {
-                if let Some(id) = cover_art_id {
-                    app.album_art_overlay = Some(AlbumArtOverlay {
-                        cover_art_id: id.clone(),
-                        title: format!("{artist} \u{2013} {album}"),
-                    });
-                }
-            } else if is_heart_click && click_line_in_entry == 1 {
-                let album_id = album_id.clone();
-                let starred = *starred;
-                app.logic.set_album_starred(&album_id, !starred);
-                app.library.mark_dirty();
-            } else {
-                app.library.click_pending = Some((x, y, index));
-                app.library.viewport.dragging = false;
-                app.library.viewport.drag_last_y = Some(y);
+        } if album_art_style == AlbumArtStyle::LeftOfAlbum
+            && x < area.x + super::layout::art_end_col() =>
+        {
+            if let Some(id) = cover_art_id {
+                app.album_art_overlay = Some(AlbumArtOverlay {
+                    cover_art_id: id.clone(),
+                    title: format!("{artist} \u{2013} {album}"),
+                });
             }
         }
-        LibraryEntry::GroupSpacer { .. } | LibraryEntry::AlbumGap => {
-            // Spacers and gaps can't be clicked to play, but should allow drag-scrolling.
-            // Setting click_pending with the index is safe because
-            // handle_mouse_up only plays Track entries.
-            app.library.click_pending = Some((x, y, index));
-            app.library.viewport.dragging = false;
-            app.library.viewport.drag_last_y = Some(y);
+        LibraryEntry::GroupHeader {
+            album_id, starred, ..
+        } if is_heart_click && line_in_entry == 1 => {
+            app.logic.set_album_starred(&album_id.clone(), !*starred);
         }
+        // Only tracks play on release, but any entry can start a drag.
+        LibraryEntry::Track { .. }
+        | LibraryEntry::GroupHeader { .. }
+        | LibraryEntry::GroupSpacer { .. }
+        | LibraryEntry::AlbumGap => app.library.viewport.press_item(index, y),
     }
 }
 
-/// Find the group header title (artist – album) for an entry by searching backward.
-fn find_group_title_for_entry(entries: &[LibraryEntry], index: usize) -> String {
-    for i in (0..=index).rev() {
-        if let LibraryEntry::GroupHeader { artist, album, .. } = &entries[i] {
-            return format!("{artist} \u{2013} {album}");
-        }
-    }
-    String::new()
-}
-
-/// Handle mouse drag in the library area. Returns `true` if the drag was handled.
-pub fn handle_mouse_drag(app: &mut App, library_area: Rect, x: u16, y: u16) -> bool {
-    app.library.ensure_flat_library(&app.logic);
-    let total_lines = total_entry_lines(app.library.flat_library());
-
-    // Scrollbar drag — once started, continues regardless of x position.
-    if app.library.viewport.scrollbar_dragging
-        && y >= library_area.y
-        && y < library_area.y + library_area.height
-    {
-        app.library.viewport.apply_scrollbar_drag(
-            y,
-            total_lines,
-            library_area.y,
-            library_area.height,
-        );
-        app.library.snap_cursor_to_viewport_center();
-        app.library.click_pending = None;
-        return true;
-    }
-
-    // Starting a drag in the scroll indicator column → scrollbar drag.
-    let indicator_width = scroll_indicator_width(app.logic.get_sort_order()) as u16;
-    if super::scroll::is_in_scrollbar_column(library_area, x, indicator_width)
-        && y >= library_area.y
-        && y < library_area.y + library_area.height
-    {
-        app.library.viewport.apply_scrollbar_drag(
-            y,
-            total_lines,
-            library_area.y,
-            library_area.height,
-        );
-        app.library.snap_cursor_to_viewport_center();
-        app.library.click_pending = None;
-        return true;
-    }
-
-    // Content drag → pan library by tracking viewport line offset.
-    if app.library.click_pending.is_some() || app.library.viewport.dragging {
-        app.library.click_pending = None;
-        app.library.viewport.apply_content_drag(y, total_lines);
-
-        // Select the entry under the cursor.
-        let cursor_content_line =
-            app.library.viewport.line + y.saturating_sub(library_area.y) as usize;
-        let flat = app.library.flat_library();
-        if let Some(entry_index) = entry_at_line(flat, cursor_content_line) {
-            // Snap to the entry itself, or the nearest track if it's a header.
-            let target = match flat.get(entry_index) {
-                Some(LibraryEntry::Track { .. }) => Some(entry_index),
-                Some(LibraryEntry::GroupHeader { .. }) => {
-                    // Try the next entry (first track in the group).
-                    let next = entry_index + 1;
-                    match flat.get(next) {
-                        Some(LibraryEntry::Track { .. }) => Some(next),
-                        _ => None,
-                    }
-                }
-                Some(LibraryEntry::GroupSpacer { .. }) | Some(LibraryEntry::AlbumGap) | None => {
-                    None
-                }
-            };
-            if let Some(idx) = target {
-                app.library.selected_index = idx;
-                app.library.drag_selected_index = Some(idx);
+/// Handles the cursor moving to `(x, y)` with the button held after a press
+/// on the library drawn in `area`. A content drag selects the track under
+/// the cursor.
+pub fn handle_mouse_drag(app: &mut App, area: Rect, x: u16, y: u16) {
+    let column = scrollbar_column(app, area);
+    let library = &mut app.library;
+    let total_lines = library.flat.total_lines();
+    match library.viewport.drag(area, Some(column), total_lines, x, y) {
+        DragKind::Scrollbar => library.snap_cursor_to_viewport_center(),
+        DragKind::Content => {
+            let line = library.viewport.line() + y.saturating_sub(area.y) as usize;
+            if let Some(index) = library
+                .flat
+                .entry_at_line(line)
+                .and_then(|(index, _)| library.flat.track_for(index))
+            {
+                library.selected_index = index;
+                library.drag_selected = Some(index);
             }
         }
-        return true;
+        DragKind::None => {}
     }
-
-    false
 }
 
-/// Handle mouse button release in the library — confirm pending click or reset drag state.
+/// Handles the release of a press on the library: a click on a track plays
+/// it, and a drag that settles selects the track at the middle.
 pub fn handle_mouse_up(app: &mut App) {
-    if let Some((_cx, _cy, index)) = app.library.click_pending.take()
-        && !app.library.viewport.dragging
-        && let Some(LibraryEntry::Track { id, .. }) =
-            app.library.get_library_entry(&app.logic, index)
-    {
-        app.library.selected_index = index;
-        app.logic.request_play_track(&id, bc::PlayPick::Anchor);
-    }
-
-    match app.library.viewport.end_drag() {
-        super::scroll::EndDragOutcome::Settled => {
-            app.library.snap_cursor_to_viewport_center();
+    let library = &mut app.library;
+    match library.viewport.release() {
+        Release::Click(index) => {
+            if let Some(track_id) = library.flat.get(index).and_then(LibraryEntry::track_id) {
+                library.selected_index = index;
+                app.logic.request_play_track(track_id, bc::PlayPick::Anchor);
+            }
         }
-        super::scroll::EndDragOutcome::InertiaStarted | super::scroll::EndDragOutcome::Idle => {}
+        Release::Settled => library.snap_cursor_to_viewport_center(),
+        Release::Idle | Release::InertiaStarted => {}
     }
-    app.library.drag_selected_index = None;
+    library.drag_selected = None;
 }
 
 /// Handle scroll wheel in the library. `direction` is -1 for up, 1 for down.
 pub fn handle_scroll(app: &mut App, direction: i32, steps: usize) {
-    app.library.cancel_inertia(&app.logic);
-    let entries = app.library.get_flat_library(&app.logic);
-    let total_lines = total_entry_lines(entries);
-    app.library
+    let library = &mut app.library;
+    library.interrupt();
+    library
         .viewport
-        .apply_wheel(direction, steps, total_lines);
-    app.library.snap_cursor_to_viewport_center();
+        .apply_wheel(direction, steps, library.flat.total_lines());
+    library.snap_cursor_to_viewport_center();
 }
 
 /// A segment in the track line layout, with priority-based allocation.
@@ -2185,14 +1613,6 @@ fn allocate_segments(segments: &[Segment], budget: usize) -> (Vec<usize>, usize)
     (allocations, remaining)
 }
 
-/// Scroll library to a position based on Y coordinate (for scrollbar dragging).
-pub fn scroll_to_y(app: &mut App, total_lines: usize, library_area: Rect, y: u16) {
-    app.library
-        .viewport
-        .apply_scrollbar_drag(y, total_lines, library_area.y, library_area.height);
-    app.library.snap_cursor_to_viewport_center();
-}
-
 #[cfg(test)]
 mod tests {
     use ratatui::{Terminal, backend::TestBackend, layout::Position};
@@ -2202,7 +1622,7 @@ mod tests {
     use super::*;
     use blackbird_core::test_support::raw_library;
 
-    use crate::test_support::test_app;
+    use crate::{test_support::test_app, ui::flat_library::tests::flat};
 
     // -----------------------------------------------------------------------
     // Keeping the selection across library replacements
@@ -2214,18 +1634,24 @@ mod tests {
         app.logic.replace_library(raw_library(albums));
     }
 
+    fn refresh(app: &mut crate::app::App) -> bool {
+        app.library
+            .refresh(&app.logic, &app.config.shared.layout.shared)
+    }
+
     fn select_track(app: &mut crate::app::App, track_id: &str) {
-        app.library.rebuild_keeping_selection(&app.logic);
-        app.library.selected_index = app
-            .library
-            .flat_library()
-            .iter()
-            .position(|entry| entry.track_id() == Some(&TrackId(track_id.into())))
-            .unwrap();
+        refresh(app);
+        assert!(app.library.select_track(&TrackId(track_id.into())));
     }
 
     fn selected(app: &crate::app::App) -> Option<String> {
         app.library.selected_track_id().map(|id| id.0.to_string())
+    }
+
+    /// The screen row of the selection.
+    fn selected_row(app: &crate::app::App) -> isize {
+        app.library.flat.line_of(app.library.selected_index) as isize
+            - app.library.viewport.line() as isize
     }
 
     #[test]
@@ -2233,24 +1659,23 @@ mod tests {
         // Reborrowed, so that the app's fields can be borrowed separately.
         let mut test_app = test_app();
         let app = &mut *test_app;
-        app.library.viewport.visible_height = 10;
         let b_ids: Vec<String> = (1..=40).map(|i| format!("b{i}")).collect();
         let b: Vec<&str> = b_ids.iter().map(String::as_str).collect();
         set_library(app, &[("B", &b)]);
         select_track(app, "b20");
         // Scroll so that the selection is a few rows down the screen.
-        app.library.viewport.line = app.library.line_of_entry(app.library.selected_index) - 3;
-        let row = app.library.line_of_entry(app.library.selected_index) as isize
-            - app.library.viewport.line as isize;
+        let total = app.library.flat.total_lines();
+        app.library.viewport.layout(10, total);
+        let line = app.library.flat.line_of(app.library.selected_index) - 3;
+        app.library.viewport.set_line(line, total);
+        let row = selected_row(app);
 
         // An album is added before the selection.
         set_library(app, &[("A", &["a1", "a2"]), ("B", &b)]);
-        app.library.rebuild_keeping_selection(&app.logic);
+        assert!(refresh(app));
 
         assert_eq!(selected(app).as_deref(), Some("b20"));
-        let new_row = app.library.line_of_entry(app.library.selected_index) as isize
-            - app.library.viewport.line as isize;
-        assert_eq!(new_row, row);
+        assert_eq!(selected_row(app), row);
     }
 
     #[test]
@@ -2262,13 +1687,13 @@ mod tests {
         select_track(app, "a2");
 
         set_library(app, &[("A", &["a1", "a3"]), ("B", &["b1"])]);
-        app.library.rebuild_keeping_selection(&app.logic);
+        refresh(app);
         assert_eq!(selected(app).as_deref(), Some("a3"));
 
         // With nothing after it, the track before it is next nearest.
         select_track(app, "b1");
         set_library(app, &[("A", &["a1", "a3"])]);
-        app.library.rebuild_keeping_selection(&app.logic);
+        refresh(app);
         assert_eq!(selected(app).as_deref(), Some("a3"));
     }
 
@@ -2281,30 +1706,76 @@ mod tests {
         select_track(app, "a2");
 
         set_library(app, &[]);
-        app.library.rebuild_keeping_selection(&app.logic);
+        refresh(app);
         assert_eq!(app.library.selected_index, 0);
         assert_eq!(selected(app), None);
     }
 
     #[test]
-    fn search_refresh_keeps_the_selected_result() {
-        // Reborrowed, so that the app's fields can be borrowed separately.
-        let mut test_app = test_app();
-        let app = &mut *test_app;
-        set_library(app, &[("A", &["a1", "a2", "a3"])]);
-        app.search.query = "track".into();
-        app.search.update(&app.logic);
-        app.search.selected_index = 2;
-        assert_eq!(app.search.results[2], TrackId("a3".into()));
+    fn the_first_build_selects_the_first_track() {
+        let mut app = test_app();
+        set_library(&app, &[("A", &["a1", "a2"])]);
+        refresh(&mut app);
+        assert_eq!(selected(&app).as_deref(), Some("a1"));
+    }
 
-        // A track before the selected result is removed.
-        set_library(app, &[("A", &["a2", "a3"])]);
-        app.search.refresh(&app.logic);
-        assert_eq!(
-            app.search.results,
-            [TrackId("a2".into()), TrackId("a3".into())]
-        );
-        assert_eq!(app.search.selected_index, 1);
+    /// The flat library follows the layout settings in the frame drawn after
+    /// they change, rather than one frame later.
+    #[test]
+    fn a_layout_change_shows_in_the_next_frame() {
+        let mut app = test_app();
+        set_library(&app, &[("A", &["a1"]), ("B", &["b1"])]);
+        app.config.shared.layout.shared.album_art_style = AlbumArtStyle::LeftOfAlbum;
+        app.config.shared.layout.shared.album_spacing = 0;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.library.flat.len(), 4);
+
+        app.config.shared.layout.shared.album_art_style = AlbumArtStyle::BelowAlbum;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let spacers = app
+            .library
+            .flat
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry, LibraryEntry::GroupSpacer { .. }))
+            .count();
+        assert!(spacers > 0, "the spacers of the new style should be drawn");
+    }
+
+    /// The playing track is marked on the scrollbar, at its position in the
+    /// library.
+    #[test]
+    fn the_playing_track_is_marked_on_the_scrollbar() {
+        let labels = [];
+        let mut terminal = Terminal::new(TestBackend::new(10, 10)).unwrap();
+        let area = Rect::new(0, 0, 10, 10);
+        terminal
+            .draw(|frame| {
+                render_scrollbar_with_library_indicator(
+                    frame,
+                    area,
+                    &LibraryIndicator {
+                        labels: &labels,
+                        thumb: Some((0, 2)),
+                        marker: Some(7),
+                        text: Color::White,
+                        background: Color::Black,
+                        accent: Color::Red,
+                    },
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let cell = &buffer[(9, 7)];
+        assert_eq!(cell.symbol(), PLAYING_MARKER.to_string());
+        assert_eq!(cell.fg, Color::Red);
+        assert_eq!(buffer[(9, 6)].symbol(), "│");
+        assert_eq!(buffer[(9, 0)].symbol(), "█");
     }
 
     // -----------------------------------------------------------------------
@@ -2455,10 +1926,10 @@ mod tests {
     }
 
     /// A header followed by enough tracks to hold a 4-row art area.
-    fn test_entries(id: &str) -> Vec<LibraryEntry> {
+    fn test_flat(id: &str) -> FlatLibrary {
         let mut entries = vec![test_header(id)];
         entries.extend((0..6).map(|i| test_track(id, i)));
-        entries
+        flat(entries)
     }
 
     /// A red 80×80 sliced protocol filling the test art column exactly (8×4
@@ -2495,20 +1966,16 @@ mod tests {
 
     /// Returns which rows of the terminal have art (colored cells) in the
     /// art columns after rendering the below-album overlay.
-    fn art_rows_after_render(
-        entries: &[LibraryEntry],
-        item_offset: usize,
-        origin: i32,
-    ) -> Vec<u16> {
+    fn art_rows_after_render(flat: &FlatLibrary, item_offset: usize, origin: i32) -> Vec<u16> {
         let protocols = test_sliced_protocols("a");
         let backend = TestBackend::new(20, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
                 let window = OverlayWindow {
-                    entries,
+                    flat,
                     item_offset,
-                    item_end: entries.len(),
+                    item_end: flat.len(),
                     origin,
                     inner: Rect::new(0, 0, 20, 10),
                 };
@@ -2534,15 +2001,15 @@ mod tests {
     /// covering the album line.
     #[test]
     fn test_below_album_art_aligns_with_partially_scrolled_header() {
-        let entries = test_entries("a");
+        let flat = test_flat("a");
 
         // Scroll offset 1 is inside the header; the header item is still
         // the first rendered item (its first line clipped).
-        let item_offset = compute_item_offset(&entries, 1);
+        let item_offset = flat.first_on_screen(1);
         assert_eq!(item_offset, 0);
 
         assert_eq!(
-            art_rows_after_render(&entries, item_offset, 1),
+            art_rows_after_render(&flat, item_offset, 1),
             vec![1, 2, 3, 4]
         );
     }
@@ -2551,14 +2018,14 @@ mod tests {
     /// the visible lower portion of its art beside its visible tracks.
     #[test]
     fn test_below_album_art_renders_for_scrolled_off_header() {
-        let entries = test_entries("a");
+        let flat = test_flat("a");
 
         // Scroll two art rows past the header: the first rendered item is
         // the third track, and the last two art rows are still visible.
-        let item_offset = compute_item_offset(&entries, 4);
+        let item_offset = flat.first_on_screen(4);
         assert_eq!(item_offset, 3);
 
-        assert_eq!(art_rows_after_render(&entries, item_offset, 4), vec![0, 1]);
+        assert_eq!(art_rows_after_render(&flat, item_offset, 4), vec![0, 1]);
     }
 
     /// Verifies that library track rendering uses two-pass budgeting: duration

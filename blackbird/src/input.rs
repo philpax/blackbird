@@ -16,18 +16,17 @@
 use blackbird_client_shared::{Direction, SEEK_STEP_SECS, VOLUME_STEP};
 use blackbird_core::{self as bc, PlaybackMode};
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::widgets::Block;
 
 use crate::{
     app::{App, Drag, FocusedPanel, ListId},
     keys::{Action, KeyContext, action_for},
     ui::{
         album_art_overlay::AlbumArtOverlay,
-        frame_layout::{FrameLayout, MainContent, Target},
+        frame_layout::{MainContent, Target},
         layout, library, logs,
         now_playing::TransportButton,
         queue, search, settings,
-        sidebar::{self, SidebarComponentId},
+        sidebar::{self, SidebarView},
     },
 };
 
@@ -119,7 +118,7 @@ fn global_action(app: &mut App, action: Action) {
         Action::VolumeMode => app.volume_editing = true,
         Action::GotoPlaying => {
             if let Some(track_id) = app.logic.get_playing_track_id() {
-                app.library.scroll_to_track = Some(track_id);
+                app.logic.set_scroll_target(&track_id);
             }
         }
         Action::Back => app.set_focus(FocusedPanel::Library),
@@ -199,13 +198,13 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
         Target::AlbumHeart => app.toggle_star_playing_album(),
         Target::TrackInfo => {
             if let Some(track_id) = app.logic.get_playing_track_id() {
-                app.library.scroll_to_track = Some(track_id);
+                app.logic.set_scroll_target(&track_id);
                 app.set_focus(FocusedPanel::Library);
             }
         }
         Target::AlbumInfo => {
             if let Some(details) = app.logic.get_track_display_details() {
-                app.library.scroll_to_album(&app.logic, &details.album_id);
+                app.library.select_album(&details.album_id);
                 app.set_focus(FocusedPanel::Library);
             }
         }
@@ -241,14 +240,7 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
         }
         Target::SidebarComponent(i) => {
             app.set_focus(FocusedPanel::Sidebar);
-            sidebar::handle_mouse_click(app, i, x, y);
-            app.drag = match app.layout.sidebar_components.get(i) {
-                Some((SidebarComponentId::SimilarSongs, _)) => {
-                    Some(Drag::List(ListId::SimilarSongs))
-                }
-                Some((SidebarComponentId::Queue, _)) => Some(Drag::List(ListId::QueueSidebar)),
-                Some((SidebarComponentId::Lyrics, _)) | None => None,
-            };
+            app.drag = sidebar::press(app, i, x, y).map(Drag::SidebarComponent);
         }
         Target::Settings => {
             let server_changed = settings::handle_mouse_click(
@@ -266,38 +258,37 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
 
 /// Handles a left button press in the main panel.
 fn main_panel_down(app: &mut App, x: u16, y: u16) {
-    let FrameLayout {
-        content,
-        panel,
-        panel_inner,
-        search_results,
-        ..
-    } = app.layout;
-    match content {
+    let panel_inner = app.layout.panel_inner;
+    let list = app.layout.panel_list;
+    let id = match app.layout.content {
         MainContent::Library { .. } | MainContent::EmptySidebar => {
             app.set_focus(FocusedPanel::Library);
             library::handle_mouse_click(app, panel_inner, x, y);
-            app.drag = Some(Drag::List(ListId::Library));
+            ListId::Library
         }
         MainContent::Search => {
-            app.search.handle_mouse_click(search_results, x, y);
-            app.drag = Some(Drag::List(ListId::Search));
+            let len = app.search.results.len();
+            app.search.list.press(list, len, x, y);
+            ListId::Search
         }
-        MainContent::Queue => queue::handle_mouse_click(
-            &mut app.queue,
-            &app.logic,
-            Block::bordered().inner(panel),
-            app.layout.rows.queue_offset,
-            y,
-        ),
-        // The preview beside settings is display-only, the logs take no
-        // clicks, the loading screen hides the library, and the sidebar
-        // panel's components are targets of their own.
-        MainContent::LibraryPreview { .. }
-        | MainContent::Logs
-        | MainContent::Loading
-        | MainContent::Sidebar => {}
-    }
+        MainContent::Queue => {
+            let (queue, cx) = app.queue_view();
+            queue.press(&cx, list, x, y);
+            ListId::Queue
+        }
+        MainContent::Logs => {
+            let len = app.logs.log_buffer.len();
+            app.logs.list.press(list, len, x, y);
+            ListId::Logs
+        }
+        // The preview beside settings is display-only, the loading screen
+        // hides the library, and the sidebar panel's components are targets
+        // of their own.
+        MainContent::LibraryPreview { .. } | MainContent::Loading | MainContent::Sidebar => {
+            return;
+        }
+    };
+    app.drag = Some(Drag::List(id));
 }
 
 /// Continues `drag` with the cursor at `(x, y)`.
@@ -349,15 +340,19 @@ fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
             library::handle_mouse_drag(app, area, x, y);
         }
         Drag::List(ListId::Search) => {
-            let results = app.layout.search_results;
-            app.search.handle_mouse_drag(results, x, y);
+            let len = app.search.results.len();
+            app.search.list.drag(app.layout.panel_list, len, x, y);
         }
-        Drag::List(ListId::SimilarSongs) => {
-            sidebar::handle_list_drag(app, SidebarComponentId::SimilarSongs, x, y);
+        Drag::List(ListId::Queue) => {
+            let list = app.layout.panel_list;
+            let (queue, cx) = app.queue_view();
+            queue.drag(&cx, list, x, y);
         }
-        Drag::List(ListId::QueueSidebar) => {
-            sidebar::handle_list_drag(app, SidebarComponentId::Queue, x, y);
+        Drag::List(ListId::Logs) => {
+            let len = app.logs.log_buffer.len();
+            app.logs.list.drag(app.layout.panel_list, len, x, y);
         }
+        Drag::SidebarComponent(component) => sidebar::drag(app, component, x, y),
     }
 }
 
@@ -380,19 +375,15 @@ fn end_drag(app: &mut App, drag: Drag) {
             app.save_config();
         }
         Drag::List(ListId::Library) => library::handle_mouse_up(app),
-        Drag::List(ListId::Search) => {
-            if app.search.handle_mouse_up(&app.logic) {
-                app.set_focus(FocusedPanel::Library);
-            }
+        Drag::List(ListId::Search) => search::release(app),
+        Drag::List(ListId::Queue) => {
+            let (queue, cx) = app.queue_view();
+            queue.release(&cx);
         }
-        Drag::List(ListId::SimilarSongs) => {
-            // A fresh pick from outside the queue, so it re-anchors the queue.
-            if let Some(track_id) = app.similar_songs.handle_mouse_up() {
-                app.logic
-                    .request_play_track(&track_id, bc::PlayPick::Anchor);
-            }
+        Drag::List(ListId::Logs) => {
+            app.logs.list.release();
         }
-        Drag::List(ListId::QueueSidebar) => app.queue_sidebar.handle_mouse_up(&app.logic),
+        Drag::SidebarComponent(component) => sidebar::release(app, component),
     }
 }
 
@@ -412,12 +403,9 @@ pub(crate) fn scroll(app: &mut App, x: u16, y: u16, delta: i32) {
                 .layout
                 .sidebar_components
                 .iter()
-                .position(|(_, rect)| rect.contains((x, y).into()))
+                .position(|slot| slot.rect.contains((x, y).into()))
             {
-                Some(i) => {
-                    app.sidebar.focused_component = i;
-                    sidebar::handle_scroll(app, direction, steps);
-                }
+                Some(i) => sidebar::wheel(app, i, direction, steps),
                 None => scroll_focused(app, direction, steps),
             }
         }
@@ -438,14 +426,24 @@ pub(crate) fn scroll(app: &mut App, x: u16, y: u16, delta: i32) {
 
 /// Scrolls the focused panel.
 fn scroll_focused(app: &mut App, direction: i32, steps: usize) {
-    let delta = direction * steps as i32;
     match app.focus() {
         FocusedPanel::Library => library::handle_scroll(app, direction, steps),
-        FocusedPanel::Sidebar => sidebar::handle_scroll(app, direction, steps),
-        FocusedPanel::Queue => queue::scroll_selection(&mut app.queue, &app.logic, delta),
-        FocusedPanel::Logs => logs::scroll_by(&mut app.logs, delta as isize),
-        FocusedPanel::Search => app.search.handle_scroll(direction, steps),
-        FocusedPanel::Settings => settings::scroll_selection(&mut app.settings, delta),
+        FocusedPanel::Sidebar => sidebar::wheel_focused(app, direction, steps),
+        FocusedPanel::Queue => {
+            let (queue, cx) = app.queue_view();
+            queue.wheel(&cx, direction, steps);
+        }
+        FocusedPanel::Logs => {
+            let len = app.logs.log_buffer.len();
+            app.logs.list.wheel(direction, steps, len);
+        }
+        FocusedPanel::Search => {
+            let len = app.search.results.len();
+            app.search.list.wheel(direction, steps, len);
+        }
+        FocusedPanel::Settings => {
+            settings::scroll_selection(&mut app.settings, direction * steps as i32);
+        }
     }
 }
 
@@ -495,7 +493,7 @@ impl Wheel {
 
 #[cfg(test)]
 mod tests {
-    use blackbird_client_shared::config::SidebarPosition;
+    use blackbird_client_shared::config::{SidebarComponent, SidebarPosition};
     use blackbird_core::{blackbird_state::TrackId, test_support::raw_library};
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
@@ -504,7 +502,7 @@ mod tests {
     use crate::{
         config::Config,
         test_support::test_app,
-        ui::{self, library::LibraryEntry},
+        ui::{self, flat_library::LibraryEntry},
     };
 
     // Wide enough for the whole library help bar.
@@ -563,7 +561,39 @@ mod tests {
             .map(|((album, _), tracks)| (album.as_str(), tracks.as_slice()))
             .collect();
         app.logic.replace_library(raw_library(&albums));
-        app.library.rebuild_keeping_selection(&app.logic);
+        app.library
+            .refresh(&app.logic, &app.config.shared.layout.shared);
+    }
+
+    /// Configures the sidebar's components.
+    fn set_components(app: &mut App, components: &[SidebarComponent]) {
+        app.config
+            .shared
+            .layout
+            .shared
+            .sidebar
+            .set_components(components.to_vec());
+    }
+
+    /// Queues `count` tracks, the first of them current.
+    fn queue_tracks(app: &mut App, count: usize) -> Vec<TrackId> {
+        let tracks: Vec<TrackId> = (0..count)
+            .map(|i| TrackId(format!("t{i}").into()))
+            .collect();
+        app.logic.set_queue_order(tracks.clone(), 0);
+        tracks
+    }
+
+    /// The track at `index` of the queue window the queue views show.
+    fn window_track(app: &App, index: usize) -> Option<TrackId> {
+        app.logic
+            .queue_window(queue::QUEUE_RADIUS)
+            .get(index)
+            .cloned()
+    }
+
+    fn current_track(app: &App) -> Option<TrackId> {
+        app.logic.queue_window(0).current().cloned()
     }
 
     /// The centre of the help bar entry for `action`.
@@ -601,14 +631,14 @@ mod tests {
         });
         draw(&mut app);
         let inner = app.layout.panel_inner;
-        let line = app.library.viewport.line;
+        let line = app.library.line();
         scroll(&mut app, inner.x + 2, inner.y + 2, 3);
-        assert_eq!(app.library.viewport.line, line);
+        assert_eq!(app.library.line(), line);
 
         app.album_art_overlay = None;
         draw(&mut app);
         scroll(&mut app, inner.x + 2, inner.y + 2, 3);
-        assert!(app.library.viewport.line > line);
+        assert!(app.library.line() > line);
     }
 
     #[test]
@@ -617,34 +647,30 @@ mod tests {
         fill_library(&mut app, 20, 5);
         // Scroll so that only the last line of an album header is on the
         // first row, with its first track on the second row.
-        let flat = app.library.flat_library().to_vec();
-        let track = (1..flat.len())
+        let flat = app.library.flat();
+        let track = (11..flat.len())
             .find(|&i| {
-                matches!(flat[i], LibraryEntry::Track { .. })
-                    && matches!(flat[i - 1], LibraryEntry::GroupHeader { .. })
-                    && i > 10
+                flat.get(i).is_some_and(LibraryEntry::is_track)
+                    && matches!(flat.get(i - 1), Some(LibraryEntry::GroupHeader { .. }))
             })
             .unwrap();
-        let track_line: usize = flat[..track].iter().map(LibraryEntry::height).sum();
-        app.library.viewport.line = track_line - 1;
+        let track_line = flat.line_of(track);
+        let track_id = flat.get(track).and_then(LibraryEntry::track_id).cloned();
+        app.library.set_line(track_line - 1);
         draw(&mut app);
         assert_eq!(app.layout.rows.library_top_line, track_line - 1);
 
         let inner = app.layout.panel_inner;
-        mouse(
-            &mut app,
-            MouseEventKind::Down(MouseButton::Left),
-            inner.x + 10,
-            inner.y + 1,
-        );
-        assert_eq!(app.library.click_pending.map(|(_, _, i)| i), Some(track));
+        click(&mut app, inner.x + 10, inner.y + 1);
+        assert_eq!(app.library.selected_track_id(), track_id.as_ref());
+        assert_eq!(current_track(&app), track_id);
     }
 
     #[test]
     fn an_empty_sidebar_panel_has_an_interactive_library() {
         let mut app = test_app();
         fill_library(&mut app, 5, 5);
-        app.sidebar.order.clear();
+        set_components(&mut app, &[]);
         app.set_focus(FocusedPanel::Sidebar);
         draw(&mut app);
         let inner = app.layout.panel_inner;
@@ -655,25 +681,111 @@ mod tests {
             inner.y + 3,
         );
         assert_eq!(app.focus(), FocusedPanel::Library);
-        assert!(app.library.click_pending.is_some());
+        assert_eq!(app.drag, Some(Drag::List(ListId::Library)));
     }
 
     #[test]
     fn the_queue_sidebar_drags_without_similar_songs() {
         let mut app = test_app();
         app.config.shared.layout.shared.sidebar.enabled = true;
-        app.sidebar.order = [SidebarComponentId::Queue].into_iter().collect();
-        let tracks: Vec<TrackId> = (0..60).map(|i| TrackId(format!("t{i}").into())).collect();
-        app.logic.set_queue_order(tracks, 0);
+        set_components(&mut app, &[SidebarComponent::Queue]);
+        let tracks = queue_tracks(&mut app, 60);
         draw(&mut app);
-        let rect = app.layout.sidebar_components[0].1;
+        let rect = app.layout.sidebar_components[0].inner;
         let (x, y) = (rect.x + 3, rect.y + 5);
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
-        assert_eq!(app.drag, Some(Drag::List(ListId::QueueSidebar)));
-        assert!(app.queue_sidebar.click_pending.is_some());
+        assert_eq!(
+            app.drag,
+            Some(Drag::SidebarComponent(SidebarComponent::Queue))
+        );
         // Dragging promotes the click to a drag, so the release plays nothing.
         mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x, y - 2);
-        assert!(app.queue_sidebar.click_pending.is_none());
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x, y - 2);
+        assert_eq!(current_track(&app).as_ref(), Some(&tracks[0]));
+
+        // A click without a drag plays the track clicked.
+        draw(&mut app);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            rect.y + 2,
+        );
+        let pressed = window_track(&app, app.sidebar.queue.list.selected());
+        assert_ne!(pressed.as_ref(), Some(&tracks[0]));
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            x,
+            rect.y + 2,
+        );
+        assert_eq!(current_track(&app), pressed);
+    }
+
+    /// The queue panel is the same view as the queue sidebar component, so a
+    /// click on it plays on release too.
+    #[test]
+    fn a_click_on_the_queue_panel_plays_on_release() {
+        let mut app = test_app();
+        let tracks = queue_tracks(&mut app, 60);
+        app.set_focus(FocusedPanel::Queue);
+        draw(&mut app);
+        let list = app.layout.panel_list;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            list.x + 3,
+            list.y + 3,
+        );
+        assert_eq!(current_track(&app).as_ref(), Some(&tracks[0]));
+        let pressed = window_track(&app, app.queue.list.selected());
+        assert_ne!(pressed.as_ref(), Some(&tracks[0]));
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            list.x + 3,
+            list.y + 3,
+        );
+        assert_eq!(current_track(&app), pressed);
+        assert_eq!(app.drag, None);
+    }
+
+    #[test]
+    fn the_queue_panel_opens_while_the_queue_is_in_the_sidebar() {
+        let mut app = test_app();
+        app.config.shared.layout.shared.sidebar.enabled = true;
+        set_components(&mut app, &[SidebarComponent::Queue]);
+        dispatch(&mut app, Action::Queue);
+        assert_eq!(app.focus(), FocusedPanel::Queue);
+        draw(&mut app);
+        assert!(
+            app.layout
+                .help_bar
+                .items
+                .iter()
+                .any(|(_, a)| *a == Action::Back)
+        );
+    }
+
+    /// A search result shown in the library is selected once the library
+    /// view next ticks, through the logic's scroll target.
+    #[test]
+    fn going_to_a_search_result_selects_it_in_the_library() {
+        let mut app = test_app();
+        fill_library(&mut app, 3, 3);
+        press(&mut app, KeyCode::Char('/'));
+        for c in "t2_1".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.search.results.first(), Some(&TrackId("t2_1".into())));
+        dispatch(&mut app, Action::GotoSelected);
+        assert_eq!(app.focus(), FocusedPanel::Library);
+        app.tick();
+        assert_eq!(
+            app.library.selected_track_id(),
+            Some(&TrackId("t2_1".into()))
+        );
+        assert_eq!(app.logic.scroll_target(), None);
     }
 
     #[test]
@@ -758,13 +870,12 @@ mod tests {
             (0..3).map(|i| TrackId(format!("t0_{i}").into())).collect(),
             0,
         );
-        app.sidebar.order.clear();
         app.set_focus(FocusedPanel::Queue);
         draw(&mut app);
         let current = app.logic.queue_window(queue::QUEUE_RADIUS).current_index();
         let (x, y) = help_item(&app, Action::MoveDown);
         click(&mut app, x, y);
-        assert_eq!(app.queue.selected_index, current.map(|i| i + 1));
+        assert_eq!(Some(app.queue.list.selected()), current.map(|i| i + 1));
     }
 
     #[test]
@@ -801,12 +912,13 @@ mod tests {
     fn coalesced_wheel_events_keep_their_place_among_clicks() {
         let mut app = test_app();
         app.config.shared.layout.shared.sidebar.enabled = true;
-        app.sidebar.order = [SidebarComponentId::Lyrics, SidebarComponentId::Queue]
-            .into_iter()
-            .collect();
+        set_components(
+            &mut app,
+            &[SidebarComponent::Lyrics, SidebarComponent::Queue],
+        );
         draw(&mut app);
-        let first = app.layout.sidebar_components[0].1;
-        let second = app.layout.sidebar_components[1].1;
+        let first = app.layout.sidebar_components[0].rect;
+        let second = app.layout.sidebar_components[1].rect;
         let event = |kind, rect: Rect| MouseEvent {
             kind,
             column: rect.x + 3,
@@ -828,14 +940,14 @@ mod tests {
             &event(MouseEventKind::Up(MouseButton::Left), second),
         );
         wheel.flush(&mut app);
-        assert_eq!(app.sidebar.focused_component, 1);
+        assert_eq!(app.sidebar.focused, 1);
 
         // Scrolls at different positions are applied separately, each to the
         // component under it.
         wheel.handle(&mut app, &event(MouseEventKind::ScrollDown, second));
         wheel.handle(&mut app, &event(MouseEventKind::ScrollDown, first));
-        assert_eq!(app.sidebar.focused_component, 1);
+        assert_eq!(app.sidebar.focused, 1);
         wheel.flush(&mut app);
-        assert_eq!(app.sidebar.focused_component, 0);
+        assert_eq!(app.sidebar.focused, 0);
     }
 }

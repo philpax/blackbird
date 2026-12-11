@@ -2,6 +2,8 @@
 //! tests in this crate and, with the `test-support` feature, in dependent
 //! crates.
 
+use std::time::Instant;
+
 pub use blackbird_state::test_support::*;
 use blackbird_state::{RawLibrary, TrackId};
 
@@ -39,6 +41,11 @@ impl Logic {
         let mut st = self.write_state();
         let sort_order = st.sort_order;
         st.library.replace(raw.build(), sort_order, None);
+    }
+
+    /// Marks a track as loading since `since`, or nothing as loading.
+    pub fn set_started_loading_track(&self, since: Option<Instant>) {
+        self.write_state().started_loading_track = since;
     }
 
     /// Replaces the queue's ordering and position.

@@ -1,5 +1,8 @@
 //! The now-playing bar: album art, track and album info, and the transport
-//! controls with the playback mode.
+//! controls with the playback mode. While a requested track takes a while to
+//! load, the bar says so.
+
+use std::time::Duration;
 
 use blackbird_client_shared::{cover_art_cache::Resolution, style::HeartState};
 use blackbird_core::{PlaybackMode, PlaybackState};
@@ -16,6 +19,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::App;
 
 use super::{ToColor, frame_layout::Target, heart_to_tui, string_to_color};
+
+/// The frames of the loading spinner.
+const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// How long each frame of the loading spinner shows.
+const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 
 const TRACK_INFO_MIN_WIDTH: u16 = 20;
 const TRANSPORT_WIDTH: u16 = 24;
@@ -129,8 +137,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
         .to_color();
     let track_duration_color = app.config.shared.style.library.track_duration().to_color();
 
+    let loading = loading_indicator(app);
+    if loading.is_some() {
+        app.request_render_animation(SPINNER_INTERVAL);
+    }
+
     let (Some(tdd), Some(np)) = (app.logic.get_track_display_details(), layout) else {
-        draw_idle(frame, app, area);
+        draw_idle(frame, app, area, loading);
         return;
     };
 
@@ -213,20 +226,41 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
     let info = Paragraph::new(info_lines);
     frame.render_widget(info, np.track_info);
 
-    draw_transport(frame, app, np);
+    draw_transport(frame, app, np, loading);
 }
 
-fn draw_idle(frame: &mut Frame, app: &App, area: Rect) {
+/// The loading indicator, a spinner and "loading" in the dim colour, while a
+/// requested track has been loading long enough to say so.
+fn loading_indicator(app: &App) -> Option<Span<'static>> {
+    if !app.logic.should_show_loading_indicator() {
+        return None;
+    }
+    let frame = (app.elapsed().as_millis() / SPINNER_INTERVAL.as_millis()) as usize;
+    let spinner = SPINNER_FRAMES[frame % SPINNER_FRAMES.len()];
+    Some(Span::styled(
+        format!("{spinner} loading"),
+        Style::default().fg(app.config.shared.style.library.track_duration().to_color()),
+    ))
+}
+
+/// Draws the bar while nothing is loaded: the name, the library's status,
+/// and the loading indicator while the first track loads.
+fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'static>>) {
     let style = &app.config.shared.style;
     let track_count = app.logic.library().track_count();
     let has_loaded = app.logic.has_loaded_all_tracks();
 
-    let mut lines = vec![Line::from(Span::styled(
+    let mut title = vec![Span::styled(
         " blackbird",
         Style::default()
             .fg(style.library.track_name_playing().to_color())
             .add_modifier(Modifier::BOLD),
-    ))];
+    )];
+    if let Some(loading) = loading {
+        title.push(Span::raw("  "));
+        title.push(loading);
+    }
+    let mut lines = vec![Line::from(title)];
 
     // Only show the status line once we have track information.
     if has_loaded {
@@ -281,7 +315,14 @@ fn draw_album_art(
     }
 }
 
-fn draw_transport(frame: &mut Frame, app: &App, np: &NowPlayingLayout) {
+/// Draws the transport buttons, with the playback mode below them, and the
+/// loading indicator beside it if it shows.
+fn draw_transport(
+    frame: &mut Frame,
+    app: &App,
+    np: &NowPlayingLayout,
+    loading: Option<Span<'static>>,
+) {
     let style = &app.config.shared.style;
     let is_playing = app.logic.get_playback_state() == PlaybackState::Playing;
     let mode = app.logic.get_playback_mode();
@@ -306,10 +347,16 @@ fn draw_transport(frame: &mut Frame, app: &App, np: &NowPlayingLayout) {
         };
         spans.push(Span::styled(button.glyph(is_playing), style));
     }
-    let mode_line = Line::from(Span::styled(
+    let mut mode_spans = Vec::with_capacity(3);
+    if let Some(loading) = loading {
+        mode_spans.push(loading);
+        mode_spans.push(Span::raw(" "));
+    }
+    mode_spans.push(Span::styled(
         format!("[{mode}]"),
         Style::default().fg(style.library.track_duration().to_color()),
     ));
+    let mode_line = Line::from(mode_spans);
 
     let widget = Paragraph::new(vec![Line::from(spans), mode_line]).alignment(Alignment::Right);
     frame.render_widget(widget, np.transport);
@@ -394,9 +441,41 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{buffer::Buffer, widgets::Widget};
+    use std::time::Instant;
+
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, widgets::Widget};
 
     use super::*;
+    use crate::test_support::test_app;
+
+    /// The text of the now-playing bar's rows after drawing `app`.
+    fn bar_text(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        app.begin_render();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let area = app.layout.main.now_playing;
+        let buffer = terminal.backend().buffer();
+        (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    /// A track that has been loading for a while is reported in the bar,
+    /// which keeps animating while it shows.
+    #[test]
+    fn a_slow_load_shows_the_loading_indicator() {
+        let mut app = test_app();
+        assert!(!bar_text(&mut app).contains("loading"));
+
+        app.logic
+            .set_started_loading_track(Some(Instant::now() - Duration::from_secs(1)));
+        assert!(bar_text(&mut app).contains("loading"));
+        assert!(app.needs_redraw);
+
+        app.logic.set_started_loading_track(None);
+        assert!(!bar_text(&mut app).contains("loading"));
+    }
 
     /// The button rects are where the drawn line puts each glyph.
     #[test]

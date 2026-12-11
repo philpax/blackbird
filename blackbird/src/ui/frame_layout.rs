@@ -12,9 +12,12 @@
 //! what gives the modal layers (the quit dialog, the album art overlay, and
 //! the playback mode dropdown) precedence over everything beneath them.
 
-use blackbird_client_shared::config::SidebarPosition;
+use blackbird_client_shared::config::{SidebarComponent, SidebarPosition};
 use blackbird_core::{PlaybackMode, PlaybackState};
-use ratatui::layout::{Position, Rect};
+use ratatui::{
+    layout::{Position, Rect},
+    widgets::Block,
+};
 use smallvec::SmallVec;
 
 use crate::{
@@ -29,7 +32,7 @@ use super::{
     now_playing::{self, NowPlayingLayout, TransportButton},
     scrub_bar::ScrubLayout,
     search,
-    sidebar::{self, SidebarComponentId},
+    sidebar::{self, SidebarSlot},
 };
 
 /// What the main panel shows.
@@ -129,8 +132,6 @@ pub(crate) struct RowMaps {
     pub library_top_line: usize,
     /// The settings list.
     pub settings: ListRows,
-    /// The queue item drawn on the queue panel's first row.
-    pub queue_offset: usize,
 }
 
 /// A clickable part of the screen.
@@ -205,12 +206,13 @@ pub(crate) struct FrameLayout {
     /// The main panel's interactive area: inside the frame of a framed
     /// library, else the whole panel.
     pub panel_inner: Rect,
-    /// The search results list, when search is the main content.
-    pub search_results: Rect,
+    /// The list of the main panel, when it shows one other than the
+    /// library: the search results, the queue, or the logs.
+    pub panel_list: Rect,
     pub sidebar: Option<SidebarColumn>,
-    /// The sidebar components and their rects, wherever they are shown (in
-    /// the sidebar column, or as the main panel).
-    pub sidebar_components: SmallVec<[(SidebarComponentId, Rect); 4]>,
+    /// The sidebar components where they are shown (in the sidebar column,
+    /// or as the main panel).
+    pub sidebar_components: SmallVec<[SidebarSlot; 4]>,
     pub settings: Option<SettingsColumn>,
     pub inline_lyrics: Option<Rect>,
     /// The now-playing bar, while a track is playing and the library has
@@ -285,7 +287,9 @@ impl FrameLayout {
             FocusedPanel::Library => MainContent::Library { framed },
             FocusedPanel::Settings => MainContent::LibraryPreview { framed },
             FocusedPanel::Sidebar if framed => MainContent::Library { framed },
-            FocusedPanel::Sidebar if app.sidebar.is_empty() => MainContent::EmptySidebar,
+            FocusedPanel::Sidebar if sidebar_settings.components().is_empty() => {
+                MainContent::EmptySidebar
+            }
             FocusedPanel::Sidebar => MainContent::Sidebar,
             FocusedPanel::Search => MainContent::Search,
             FocusedPanel::Queue => MainContent::Queue,
@@ -303,7 +307,7 @@ impl FrameLayout {
         if !is_loading
             && content.shows_library()
             && app.config.shared.layout.show_inline_lyrics
-            && app.lyrics.shared.has_synced_lyrics()
+            && app.lyrics.has_synced_lyrics()
         {
             let (rest, lyrics) = layout::split_inline_lyrics(panel);
             panel = rest;
@@ -320,10 +324,10 @@ impl FrameLayout {
             ),
             _ => panel,
         };
-        let search_results = if content == MainContent::Search {
-            search::results_rect(panel)
-        } else {
-            Rect::default()
+        let panel_list = match content {
+            MainContent::Search => search::results_rect(panel),
+            MainContent::Queue | MainContent::Logs => Block::bordered().inner(panel),
+            _ => Rect::default(),
         };
 
         let components_area = match (sidebar, content) {
@@ -333,11 +337,15 @@ impl FrameLayout {
         };
         let sidebar_components = components_area
             .map(|area| {
-                app.sidebar
-                    .order
+                sidebar_settings
+                    .components()
                     .iter()
-                    .copied()
-                    .zip(sidebar::sidebar_layout(area, app))
+                    .zip(sidebar::sidebar_layout(area, sidebar_settings.heights()))
+                    .map(|(&component, rect)| SidebarSlot {
+                        component,
+                        rect,
+                        inner: Block::bordered().inner(rect),
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -365,7 +373,7 @@ impl FrameLayout {
             content,
             panel,
             panel_inner,
-            search_results,
+            panel_list,
             sidebar,
             sidebar_components,
             settings,
@@ -395,17 +403,17 @@ impl FrameLayout {
         if let Some(column) = self.sidebar {
             regions.push((column.area, Target::SidebarColumn));
         }
-        for (i, (_, rect)) in self.sidebar_components.iter().enumerate() {
-            regions.push((*rect, Target::SidebarComponent(i)));
+        for (i, slot) in self.sidebar_components.iter().enumerate() {
+            regions.push((slot.rect, Target::SidebarComponent(i)));
         }
         if let Some(column) = self.sidebar {
             // The boundary below component `i` is the top row of component
             // `i + 1`, with a row of tolerance above it to make it easier to
             // grab.
-            for (i, (_, rect)) in self.sidebar_components.iter().enumerate().skip(1) {
+            for (i, slot) in self.sidebar_components.iter().enumerate().skip(1) {
                 let band = Rect::new(
                     column.area.x,
-                    rect.y.saturating_sub(1),
+                    slot.rect.y.saturating_sub(1),
                     column.area.width,
                     2,
                 );
@@ -513,12 +521,12 @@ impl FrameLayout {
             .map(|(_, target)| *target)
     }
 
-    /// The rect of sidebar component `id`, wherever it is shown.
-    pub fn sidebar_component_rect(&self, id: SidebarComponentId) -> Option<Rect> {
+    /// Where sidebar component `component` is shown, if it is.
+    pub fn sidebar_slot(&self, component: SidebarComponent) -> Option<SidebarSlot> {
         self.sidebar_components
             .iter()
-            .find(|(component, _)| *component == id)
-            .map(|(_, rect)| *rect)
+            .find(|slot| slot.component == component)
+            .copied()
     }
 }
 
@@ -537,8 +545,8 @@ mod tests {
     /// Loads synced lyrics for `track_id`, so inline lyrics can show.
     fn inject_synced_lyrics(app: &mut App, track_id: &str) {
         let track_id = bc::blackbird_state::TrackId(track_id.into());
-        let _ = app.lyrics.shared.on_track_started(&track_id, true);
-        app.lyrics.shared.on_lyrics_loaded(&bc::LyricsData {
+        let _ = app.lyrics.on_track_started(&track_id, true);
+        app.lyrics.on_lyrics_loaded(&bc::LyricsData {
             track_id,
             lyrics: Some(bc::Lyrics {
                 synced: true,
@@ -690,7 +698,12 @@ mod tests {
     #[test]
     fn an_empty_sidebar_panel_shows_an_interactive_library() {
         let mut app = test_app();
-        app.sidebar.order.clear();
+        app.config
+            .shared
+            .layout
+            .shared
+            .sidebar
+            .set_components(Vec::new());
         app.set_focus(FocusedPanel::Sidebar);
         let layout = FrameLayout::compute(&app, SIZE);
         assert_eq!(layout.content, MainContent::EmptySidebar);
@@ -703,12 +716,15 @@ mod tests {
         let mut app = test_app();
         app.config.shared.layout.shared.sidebar.enabled = true;
         app.config.shared.layout.shared.sidebar.position = SidebarPosition::Right;
-        app.sidebar.order = [SidebarComponentId::Lyrics, SidebarComponentId::Queue]
-            .into_iter()
-            .collect();
+        app.config
+            .shared
+            .layout
+            .shared
+            .sidebar
+            .set_components(vec![SidebarComponent::Lyrics, SidebarComponent::Queue]);
         let layout = FrameLayout::compute(&app, SIZE);
         let column = layout.sidebar.expect("sidebar should be shown");
-        let second = layout.sidebar_components[1].1;
+        let second = layout.sidebar_components[1].rect;
         let x = column.area.x + column.area.width / 2;
         assert_eq!(layout.hit(x, second.y), Some(Target::SidebarBoundary(0)));
         assert_eq!(

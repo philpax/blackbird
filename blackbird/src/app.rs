@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blackbird_client_shared::{Direction, config::SidebarComponent};
+use blackbird_client_shared::{Direction, config::SidebarComponent, lyrics::LyricsState};
 use blackbird_core::{self as bc, PlaybackToLogicMessage, blackbird_state::TrackId, util};
 
 use crate::{
@@ -13,15 +13,15 @@ use crate::{
     keys::KeyContext,
     log_buffer::LogBuffer,
     ui::{
+        ViewContext,
         album_art_overlay::AlbumArtOverlay,
         frame_layout::{FrameLayout, Target},
         library::LibraryState,
         logs::LogsState,
-        lyrics::LyricsViewState,
-        queue::{QUEUE_RADIUS, QueueState},
+        queue::QueueView,
         search::SearchState,
         settings::SettingsState,
-        sidebar::{QueueSidebarState, SidebarState, SimilarSongsState},
+        sidebar::{self, Sidebar, SidebarView},
     },
 };
 
@@ -93,17 +93,19 @@ pub enum Drag {
     SettingsBorder,
     /// Moving the boundary between sidebar components `i` and `i + 1`.
     SidebarBoundary(usize),
-    /// Clicking, scrolling, or scrollbar-dragging a list.
+    /// Clicking, scrolling, or scrollbar-dragging a list in the main panel.
     List(ListId),
+    /// A drag that started on a sidebar component, which follows it.
+    SidebarComponent(SidebarComponent),
 }
 
-/// The lists that take mouse drags.
+/// The main panel's lists, which take mouse drags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListId {
     Library,
     Search,
-    SimilarSongs,
-    QueueSidebar,
+    Queue,
+    Logs,
 }
 
 /// The channels the app receives the logic's deliveries on.
@@ -154,14 +156,14 @@ pub struct App {
 
     pub library: LibraryState,
     pub search: SearchState,
-    pub lyrics: LyricsViewState,
-    pub similar_songs: SimilarSongsState,
-    /// The sidebar component order/focus wrapper.
-    pub sidebar: SidebarState,
+    /// The playing track's lyrics, shown by the lyrics view and inline.
+    pub lyrics: LyricsState,
+    /// The sidebar components' views.
+    pub sidebar: Sidebar,
     pub logs: LogsState,
-    pub queue: QueueState,
-    /// State for the queue sidebar component.
-    pub queue_sidebar: QueueSidebarState,
+    /// The queue panel. The queue sidebar component is the same view, drawn
+    /// in the sidebar.
+    pub queue: QueueView,
     pub settings: SettingsState,
 }
 
@@ -192,7 +194,6 @@ impl App {
             track_updated_rx,
             error_rx,
         };
-        let sidebar = SidebarState::from_config(&config);
         Self {
             logic,
             config,
@@ -219,12 +220,10 @@ impl App {
 
             library: LibraryState::new(),
             search: SearchState::new(),
-            lyrics: LyricsViewState::new(),
-            similar_songs: SimilarSongsState::new(),
-            sidebar,
+            lyrics: LyricsState::new(),
+            sidebar: Sidebar::new(),
             logs: LogsState::new(log_buffer),
-            queue: QueueState::new(),
-            queue_sidebar: QueueSidebarState::new(),
+            queue: QueueView::new(),
             settings: SettingsState::new(),
         }
     }
@@ -305,33 +304,22 @@ impl App {
         // responses can't interleave.
         while let Ok(lyrics_data) = self.channels.lyrics_loaded_rx.try_recv() {
             changed = true;
-            self.lyrics.shared.on_lyrics_loaded(&lyrics_data);
+            self.lyrics.on_lyrics_loaded(&lyrics_data);
         }
 
         // Only results for the current track are accepted, so a stale
         // response from a previous track is ignored.
         while let Ok(similar_data) = self.channels.similar_songs_loaded_rx.try_recv() {
             changed = true;
-            if self
-                .similar_songs
-                .track_id
-                .as_ref()
-                .is_some_and(|id| id == &similar_data.track_id)
-            {
-                self.similar_songs.on_loaded(&similar_data);
+            let similar_songs = &mut self.sidebar.similar_songs;
+            if similar_songs.track_id.as_ref() == Some(&similar_data.track_id) {
+                similar_songs.on_loaded(&similar_data);
             }
         }
 
         while let Ok(()) = self.channels.library_populated_rx.try_recv() {
             changed = true;
-            self.library.rebuild_keeping_selection(&self.logic);
             self.search.refresh(&self.logic);
-            if self.library.needs_scroll_to_playing
-                && let Some(track_id) = self.logic.get_playing_track_id()
-            {
-                self.library.scroll_to_track = Some(track_id);
-            }
-            self.library.ensure_selection_on_track(&self.logic);
 
             // Queue every album's cover art for background prefetching.
             let ids: Vec<_> = self
@@ -344,10 +332,11 @@ impl App {
             self.cover_art_cache.populate_prefetch_queue(ids);
         }
 
-        // Track details changed (e.g. a play count after a scrobble).
+        // Track details changed (e.g. a play count after a scrobble). The
+        // library's generation changed with them, so the flat library is
+        // rebuilt below.
         while let Ok(()) = self.channels.track_updated_rx.try_recv() {
             changed = true;
-            self.library.mark_dirty();
         }
 
         // Errors are shown in the log panel.
@@ -356,15 +345,13 @@ impl App {
             log_error(&error, &self.logic.library());
         }
 
-        if let Some(track_id) = self.library.scroll_to_track.take() {
-            if let Some(index) = self.library.find_flat_index_for_track(&track_id) {
-                self.library.selected_index = index;
-                self.library.center_viewport_on_selection();
-                changed = true;
-            } else {
-                // The track isn't in the library yet; try again next tick.
-                self.library.scroll_to_track = Some(track_id);
-            }
+        // The library isn't shown until it has loaded, and it changes with
+        // every batch of tracks while it loads.
+        if self.logic.has_loaded_all_tracks() {
+            changed |= self
+                .library
+                .refresh(&self.logic, &self.config.shared.layout.shared);
+            changed |= self.resolve_scroll_target();
         }
 
         // Reload the config from disk once a second if it changed. Not while
@@ -382,25 +369,31 @@ impl App {
         // ticks it, so a viewport left mid-inertia by a focus change can't
         // hold the event loop at the fast frame rate.
         let mut inertia_active = false;
-        if self.focused_panel == FocusedPanel::Library {
-            changed |= self.library.tick_inertia(&self.logic);
-            inertia_active |= self.library.viewport.inertia_active();
+        match self.focused_panel {
+            FocusedPanel::Library => {
+                changed |= self.library.tick_inertia();
+                inertia_active |= self.library.inertia_active();
+            }
+            FocusedPanel::Search => {
+                changed |= self.search.list.tick(self.search.results.len());
+                inertia_active |= self.search.list.inertia_active();
+            }
+            FocusedPanel::Logs => {
+                changed |= self.logs.list.tick(self.logs.log_buffer.len());
+                inertia_active |= self.logs.list.inertia_active();
+            }
+            FocusedPanel::Queue => {
+                let (queue, cx) = self.queue_view();
+                changed |= queue.tick(&cx);
+                inertia_active |= queue.inertia_active();
+            }
+            FocusedPanel::Sidebar | FocusedPanel::Settings => {}
         }
-        if self.focused_panel == FocusedPanel::Search {
-            changed |= self.search.tick_inertia();
-            inertia_active |= self.search.viewport.inertia_active();
-        }
-        // The sidebar lists fling whenever they are shown, not just when
-        // focused.
-        if self.sidebar.similar_songs_enabled() || self.focused_panel == FocusedPanel::Sidebar {
-            changed |= self.similar_songs.tick_inertia();
-            inertia_active |= self.similar_songs.viewport.inertia_active();
-        }
-        if self.sidebar.queue_enabled() {
-            let total_items = self.logic.queue_window(QUEUE_RADIUS).len();
-            changed |= self.queue_sidebar.tick_inertia(total_items);
-            inertia_active |= self.queue_sidebar.viewport.inertia_active();
-        }
+        // The sidebar components fling whenever they are shown, not just
+        // when focused.
+        let (sidebar_changed, sidebar_animating) = sidebar::tick(self);
+        changed |= sidebar_changed;
+        inertia_active |= sidebar_animating;
         if inertia_active {
             self.request_tick_animation(SMOOTH_FRAME_INTERVAL);
         }
@@ -419,42 +412,86 @@ impl App {
         }
     }
 
-    /// Resets the per-track views for a newly started track, and fetches its
-    /// lyrics and similar songs if they will be shown.
-    fn on_track_started(&mut self, track_id: &TrackId) {
-        // Scroll to the new track unless it is already visible.
-        let visible = self
-            .library
-            .find_flat_index_for_track(track_id)
-            .is_some_and(|idx| self.library.is_index_visible(idx));
-        if !visible {
-            self.library.scroll_to_track = Some(track_id.clone());
+    /// Selects the logic's scroll target in the library, once the library
+    /// has it. A target the fully loaded library doesn't have is dropped.
+    /// Returns whether the selection moved.
+    fn resolve_scroll_target(&mut self) -> bool {
+        let Some(track_id) = self.logic.scroll_target() else {
+            return false;
+        };
+        let found = self.library.select_track(&track_id);
+        if found || self.logic.has_loaded_all_tracks() {
+            self.logic.clear_scroll_target(&track_id);
         }
-        self.library.needs_scroll_to_playing = false;
+        found
+    }
 
-        self.lyrics.reset_view();
-        self.similar_songs.reset();
-        // The queue sidebar re-centres on the new track when next drawn.
-        self.queue_sidebar.reset();
+    /// Resets the per-track views for a newly started track, shows it in
+    /// the library, and fetches its lyrics and similar songs if they will be
+    /// shown.
+    fn on_track_started(&mut self, track_id: &TrackId) {
+        self.logic.set_scroll_target(track_id);
+        sidebar::on_track_started(self);
+        if self.focused_panel == FocusedPanel::Queue {
+            self.queue.reset(&self.logic);
+        }
 
-        let sidebar = &self.config.shared.layout.shared.sidebar;
-        let shows = |component| sidebar.enabled && sidebar.components().contains(&component);
-        let panel_open = self.focused_panel == FocusedPanel::Sidebar;
+        let shown = self.shown_sidebar_components();
         // Inline lyrics show independently of the sidebar.
-        let request_lyrics = panel_open
-            || shows(SidebarComponent::Lyrics)
+        let request_lyrics = shown.contains(&SidebarComponent::Lyrics)
             || self.config.shared.layout.show_inline_lyrics;
-        let request_similar = panel_open || shows(SidebarComponent::SimilarSongs);
-        if self
-            .lyrics
-            .shared
-            .on_track_started(track_id, request_lyrics)
-        {
+        let request_similar = shown.contains(&SidebarComponent::SimilarSongs);
+        if self.lyrics.on_track_started(track_id, request_lyrics) {
             self.logic.request_lyrics(track_id);
         }
         if request_similar {
             self.request_similar_songs(track_id);
         }
+    }
+
+    /// The sidebar components on screen, in the sidebar column or as the
+    /// main panel: all of the configured components while the sidebar is
+    /// enabled or focused, else none.
+    pub fn shown_sidebar_components(&self) -> &[SidebarComponent] {
+        let sidebar = &self.config.shared.layout.shared.sidebar;
+        if sidebar.enabled || self.focused_panel == FocusedPanel::Sidebar {
+            sidebar.components()
+        } else {
+            &[]
+        }
+    }
+
+    /// The focused sidebar component, if the sidebar has any.
+    pub fn focused_sidebar_component(&self) -> Option<SidebarComponent> {
+        let components = self.config.shared.layout.shared.sidebar.components();
+        components.get(self.sidebar.focused).copied()
+    }
+
+    /// The view of sidebar component `component`, with what it acts on.
+    pub(crate) fn sidebar_view(
+        &mut self,
+        component: SidebarComponent,
+    ) -> (&mut dyn SidebarView, ViewContext<'_>) {
+        let mouse = self.panel_mouse_position();
+        let cx = ViewContext {
+            logic: &self.logic,
+            style: &self.config.shared.style,
+            lyrics: &self.lyrics,
+            mouse,
+        };
+        (self.sidebar.view_mut(component), cx)
+    }
+
+    /// The queue panel's view, with what it acts on.
+    pub(crate) fn queue_view(&mut self) -> (&mut QueueView, ViewContext<'_>) {
+        let mouse = self.panel_mouse_position();
+        let cx = ViewContext {
+            logic: &self.logic,
+            style: &self.config.shared.style,
+            lyrics: &self.lyrics,
+            mouse,
+        };
+        (&mut self.queue, cx)
     }
 
     /// Reloads the config from disk, applying it if it changed. Returns
@@ -492,7 +529,8 @@ impl App {
             self.save_config();
             self.logic.reload_library(self.config.server_settings());
         }
-        self.sidebar.update_from_config(&self.config);
+        self.sidebar
+            .clamp_focus(self.config.shared.layout.shared.sidebar.components().len());
         let playback = &self.config.shared.playback;
         self.logic.set_apply_replaygain(playback.apply_replaygain);
         self.logic
@@ -538,19 +576,18 @@ impl App {
         match panel {
             FocusedPanel::Search => self.search.reset(),
             FocusedPanel::Sidebar => self.on_sidebar_focused(),
-            FocusedPanel::Queue => self.queue.reset(),
+            FocusedPanel::Queue => self.queue.reset(&self.logic),
             FocusedPanel::Logs => self.logs.scroll_to_end(),
             FocusedPanel::Settings => self.settings.reset(),
             FocusedPanel::Library => {}
         }
     }
 
-    /// Focuses `panel`, or the library if `panel` already has focus. The
-    /// queue panel can't be opened while the queue is a sidebar component.
+    /// Focuses `panel`, or the library if `panel` already has focus.
     pub fn toggle_focus(&mut self, panel: FocusedPanel) {
         if self.focused_panel == panel {
             self.set_focus(FocusedPanel::Library);
-        } else if !(panel == FocusedPanel::Queue && self.sidebar.queue_enabled()) {
+        } else {
             self.set_focus(panel);
         }
     }
@@ -561,21 +598,21 @@ impl App {
         // The sidebar column keeps its scroll position, as the user may be
         // reading at a scrolled position; the full panel starts afresh.
         if !self.config.shared.layout.shared.sidebar.enabled {
-            self.lyrics.reset_view();
+            self.sidebar.lyrics.reset();
         }
         let Some(track_id) = self.logic.get_playing_track_id() else {
             return;
         };
-        if self.lyrics.shared.on_panel_opened(Some(&track_id)) {
+        if self.lyrics.on_panel_opened(Some(&track_id)) {
             self.logic.request_lyrics(&track_id);
         }
-        if self.similar_songs.track_id.as_ref() != Some(&track_id) {
+        if self.sidebar.similar_songs.track_id.as_ref() != Some(&track_id) {
             self.request_similar_songs(&track_id);
         }
     }
 
     fn request_similar_songs(&mut self, track_id: &TrackId) {
-        self.similar_songs.on_fetch_started(track_id);
+        self.sidebar.similar_songs.on_fetch_started(track_id);
         self.logic.request_similar_songs(
             track_id,
             self.config.shared.layout.shared.sidebar.similar_songs_count,
@@ -612,18 +649,15 @@ impl App {
         self.logic.set_playback_mode(next);
     }
 
-    /// Cycles the library's sort order, keeping the selected track selected.
+    /// Cycles the library's sort order. The library view keeps the selected
+    /// track selected, on the same row.
     pub fn cycle_sort_order(&mut self, direction: Direction) {
-        let scroll_target = self.library.selected_track_id().cloned();
         let next = blackbird_client_shared::cycle(
             &bc::SortOrder::ALL,
             self.logic.get_sort_order(),
             direction,
         );
         self.logic.set_sort_order(next);
-        self.library.mark_dirty();
-        // The viewport is re-centred when `scroll_to_track` resolves in `tick`.
-        self.library.scroll_to_track = scroll_target;
     }
 
     /// Stars the playing track, or unstars it if it is starred.
@@ -635,7 +669,6 @@ impl App {
                 .track(&track_id)
                 .is_some_and(|t| t.starred);
             self.logic.set_track_starred(&track_id, !starred);
-            self.library.mark_dirty();
         }
     }
 
@@ -648,7 +681,6 @@ impl App {
                 .album(&details.album_id)
                 .is_some_and(|a| a.starred);
             self.logic.set_album_starred(&details.album_id, !starred);
-            self.library.mark_dirty();
         }
     }
 

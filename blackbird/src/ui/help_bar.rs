@@ -79,11 +79,6 @@ pub(crate) fn build(app: &App, area: Rect) -> HelpBar {
     b.push(" ".to_string(), Style::default(), None);
 
     for entry in keys::help_entries(app.focus_key_context()) {
-        // The queue panel can't be opened while the queue is a sidebar
-        // component, so its binding is hidden.
-        if app.sidebar.queue_enabled() && matches!(entry, HelpEntry::Single(Action::Queue)) {
-            continue;
-        }
         match *entry {
             HelpEntry::Single(action) => {
                 if let Some((key, desc)) = action.help_label(&app.logic) {

@@ -1,8 +1,10 @@
 pub mod album_art_overlay;
+pub(crate) mod flat_library;
 pub(crate) mod frame_layout;
 pub(crate) mod help_bar;
 pub(crate) mod layout;
 pub(crate) mod library;
+pub(crate) mod list_view;
 pub(crate) mod loading;
 pub(crate) mod logs;
 pub(crate) mod lyrics;
@@ -15,7 +17,10 @@ pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
 
-use blackbird_client_shared::style::{self as shared_style, HeartState};
+use blackbird_client_shared::{
+    lyrics::LyricsState,
+    style::{self as shared_style, HeartState},
+};
 use blackbird_core::{self as bc, TrackDisplayDetails, blackbird_state::TrackId};
 use ratatui::{
     Frame,
@@ -35,6 +40,17 @@ use crate::{
 };
 
 use frame_layout::{FrameLayout, MainContent};
+
+/// What a view that can be drawn in more than one place (a sidebar
+/// component, or the queue panel) draws and acts on.
+pub(crate) struct ViewContext<'a> {
+    pub logic: &'a bc::Logic,
+    pub style: &'a shared_style::Style,
+    /// The playing track's lyrics.
+    pub lyrics: &'a LyricsState,
+    /// The cursor, for hover underlines; `None` while a modal layer owns it.
+    pub mouse: Option<(u16, u16)>,
+}
 
 /// The indicator prefix for a track line in a list view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,39 +377,47 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             );
         }
         MainContent::Search => {
-            let results = app.layout.search_results;
-            let hovered = search::hovered_result_index(
-                app.panel_mouse_position(),
-                results,
-                app.search.viewport.line,
-            );
+            let mouse = app.panel_mouse_position();
+            let results = app.layout.panel_list;
             search::draw(
                 frame,
                 &mut app.search,
                 &app.config.shared.style,
                 &app.logic,
-                hovered,
+                mouse,
                 panel,
+                results,
             );
         }
         MainContent::Sidebar => sidebar::draw_components(frame, app, true),
-        MainContent::Logs => logs::draw(frame, &mut app.logs, &app.config.shared.style, panel),
-        MainContent::Queue => {
-            app.layout.rows.queue_offset = queue::draw(
+        MainContent::Logs => {
+            let mouse = app.panel_mouse_position();
+            let list = app.layout.panel_list;
+            logs::draw(
                 frame,
-                &app.queue,
+                &mut app.logs,
                 &app.config.shared.style,
-                &app.logic,
+                mouse,
                 panel,
+                list,
             );
         }
+        MainContent::Queue => queue::draw_panel(frame, app),
     }
 
     if let Some(settings) = app.layout.settings {
         app.layout.rows.settings = settings::draw(frame, &app.settings, &app.config, settings.rect);
     }
     if let Some(column) = app.layout.sidebar {
-        if app.sidebar.is_empty() {
+        if app
+            .config
+            .shared
+            .layout
+            .shared
+            .sidebar
+            .components()
+            .is_empty()
+        {
             sidebar::draw_empty(frame, app, column.area);
         } else {
             let focused = app.focus() == FocusedPanel::Sidebar;
@@ -452,16 +476,14 @@ pub fn string_to_color(s: &str) -> Color {
 fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
     let style = &app.config.shared.style;
     let position = app.logic.get_playing_position();
-    let lyrics_line = app.lyrics.shared.current_inline_line(position);
+    let lyrics_line = app.lyrics.current_inline_line(position);
 
     let line = if let Some(lyrics_line) = lyrics_line {
         let mut spans = Vec::new();
         // Timestamp prefix, matching the full lyrics panel style.
         if let Some(start) = lyrics_line.start {
-            let timestamp_secs = start.as_secs() as u32;
-            let timestamp_str = blackbird_core::util::seconds_to_hms_string(timestamp_secs, false);
             spans.push(Span::styled(
-                format!(" {timestamp_str:>6} "),
+                format!(" {} ", lyrics::lyric_timestamp(start)),
                 Style::default().fg(style.library.track_name_playing().to_color()),
             ));
         } else {

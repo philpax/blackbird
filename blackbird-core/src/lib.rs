@@ -16,9 +16,6 @@ use std::{
     time::Duration,
 };
 
-mod render;
-pub use render::VisibleGroupSet;
-
 mod audio;
 pub use audio::{AudioSettings, ReplayGainSettings};
 
@@ -50,7 +47,7 @@ mod lyrics;
 pub use lyrics::{LyricLine, Lyrics};
 
 mod library;
-pub use library::Library;
+pub use library::{Library, LibraryGeneration};
 
 mod initial_fetch;
 use initial_fetch::{Generation, InitialFetch};
@@ -377,7 +374,7 @@ impl Logic {
         let mut state = AppState::new(audio, sort_order, playback_mode);
         // Scroll the UI to the last played track.
         if let Some((track_id, _)) = &last_playback {
-            state.last_requested_track_for_ui_scroll = Some(track_id.clone());
+            state.scroll_target = Some(track_id.clone());
         }
         let state = Arc::new(RwLock::new(state));
         let session = Session::new(server, library_cache_dir.as_deref());
@@ -914,14 +911,20 @@ impl Logic {
             .map(|tp| tp.position)
     }
 
+    /// Whether a track is loaded for playback (playing, paused, or
+    /// stopped at a position).
     pub fn is_track_loaded(&self) -> bool {
         self.read_state().current_track_and_position.is_some()
     }
+
+    /// Whether a requested track has been loading long enough that the
+    /// frontend should say so. Loads that finish quickly never show it.
     pub fn should_show_loading_indicator(&self) -> bool {
         self.read_state()
             .started_loading_track
             .is_some_and(|t| t.elapsed() > Duration::from_millis(100))
     }
+
     pub fn has_loaded_all_tracks(&self) -> bool {
         self.read_state().library.has_loaded_all_tracks()
     }
@@ -1055,8 +1058,29 @@ impl Logic {
             .collect()
     }
 
+    /// Asks the frontend's library view to scroll to `track_id`; see
+    /// [`Self::scroll_target`].
     pub fn set_scroll_target(&self, track_id: &TrackId) {
-        self.write_state().last_requested_track_for_ui_scroll = Some(track_id.clone());
+        self.write_state().scroll_target = Some(track_id.clone());
+    }
+
+    /// The track the frontend's library view should scroll to, if one was
+    /// requested: by [`Self::set_scroll_target`], by a request to play a
+    /// track, or by the playback restored at startup. It stays until the
+    /// frontend clears it with [`Self::clear_scroll_target`], so a frontend
+    /// can wait for the track to appear in the library before scrolling.
+    pub fn scroll_target(&self) -> Option<TrackId> {
+        self.read_state().scroll_target.clone()
+    }
+
+    /// Clears the scroll target once the frontend has scrolled to
+    /// `track_id` (or given up on it). A newer target requested in the
+    /// meantime is kept.
+    pub fn clear_scroll_target(&self, track_id: &TrackId) {
+        let mut st = self.write_state();
+        if st.scroll_target.as_ref() == Some(track_id) {
+            st.scroll_target = None;
+        }
     }
 
     pub fn should_shutdown(&self) -> bool {
@@ -1364,6 +1388,29 @@ mod tests {
         ));
         assert!(st.started_loading_track.is_none());
         assert!(st.queue.current_target().is_none());
+    }
+
+    /// A frontend clears the target it resolved, but not one requested
+    /// since, which it hasn't resolved yet.
+    #[test]
+    fn clearing_the_scroll_target_keeps_a_newer_one() {
+        let (logic, _quiet) = quiet_logic();
+        let (first, second) = (TrackId("first".into()), TrackId("second".into()));
+        logic.set_scroll_target(&first);
+        logic.set_scroll_target(&second);
+        logic.clear_scroll_target(&first);
+        assert_eq!(logic.scroll_target(), Some(second.clone()));
+        logic.clear_scroll_target(&second);
+        assert_eq!(logic.scroll_target(), None);
+    }
+
+    /// A request to play a track asks frontends to show it.
+    #[test]
+    fn playing_a_track_sets_the_scroll_target() {
+        let (logic, _quiet) = quiet_logic();
+        let track_id = TrackId("t".into());
+        logic.schedule_play_track(&track_id);
+        assert_eq!(logic.scroll_target(), Some(track_id));
     }
 
     /// Deposits a stand-in playback thread, as the initial fetch would once

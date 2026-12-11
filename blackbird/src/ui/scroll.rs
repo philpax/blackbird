@@ -1,10 +1,12 @@
 //! Shared mouse-driven scrolling: wheel, content drag (with inertia), and
-//! scrollbar drag. Owners pair this with their own selection model and call
-//! into it from their draw/handle functions.
+//! scrollbar drag, plus the press/drag/release bookkeeping that tells a click
+//! from a drag. Owners pair this with their own selection model and call
+//! into it from their draw and input handlers.
 //!
 //! Geometry is in *lines*. Owners with single-line items can treat lines and
-//! item indices interchangeably; owners with variable-height entries (the
-//! library) translate `Scroller::line` into an item offset themselves.
+//! item indices interchangeably (see [`ListView`](super::list_view::ListView));
+//! owners with variable-height entries (the library) translate
+//! [`Scroller::line`] into an item offset themselves.
 
 use ratatui::{
     Frame,
@@ -24,26 +26,53 @@ const DRAG_VELOCITY_SMOOTHING: f64 = 0.3;
 #[derive(Debug, Default)]
 pub struct Scroller {
     /// First visible line.
-    pub line: usize,
-    /// Rows available to the list in the most recent draw. Reading this in
-    /// handlers avoids threading the area through every call site.
-    pub visible_height: usize,
+    line: usize,
+    /// Rows available in the most recent layout. Handlers that move the
+    /// viewport off-screen (keyboard navigation, scrolling to a track) need
+    /// the size of the viewport they move.
+    visible_height: usize,
 
-    pub dragging: bool,
-    pub drag_last_y: Option<u16>,
-    pub scrollbar_dragging: bool,
+    /// The item pressed by a mouse-down that has neither been released nor
+    /// turned into a drag yet.
+    pending: Option<usize>,
+    dragging: bool,
+    drag_last_y: Option<u16>,
+    scrollbar_dragging: bool,
 
     /// Smoothed velocity tracked during a content drag, used to seed inertia
     /// on release. Positive = viewport moves down.
-    pub drag_velocity: f64,
+    drag_velocity: f64,
     /// Active inertia velocity in lines per tick.
-    pub inertia_velocity: f64,
+    inertia_velocity: f64,
 }
 
-/// Outcome of [`Scroller::end_drag`] — owners use this to decide whether to
-/// snap their selection cursor to the new viewport position.
+/// What a mouse drag did, from [`Scroller::drag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndDragOutcome {
+pub enum DragKind {
+    /// The drag moved the scrollbar thumb.
+    Scrollbar,
+    /// The drag panned the content.
+    Content,
+    /// Nothing: the drag didn't start on the content or the scrollbar.
+    None,
+}
+
+/// How a mouse press ended, from [`Scroller::release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    /// The press on item `.0` was released without a drag: a click.
+    Click(usize),
+    /// Nothing was pressed or dragged.
+    Idle,
+    /// A drag ended without inertia (a slow release or a scrollbar drag).
+    Settled,
+    /// A drag ended fast enough to start inertia.
+    InertiaStarted,
+}
+
+/// Outcome of [`Scroller::end_drag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndDragOutcome {
     /// No drag was in progress (e.g. only a click happened).
     Idle,
     /// Drag ended with enough velocity to start inertia.
@@ -71,13 +100,105 @@ impl Scroller {
         Self::default()
     }
 
+    /// The first visible line.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    /// Moves the viewport to `line`, clamped to `total_lines`.
+    pub fn set_line(&mut self, line: usize, total_lines: usize) {
+        self.line = line;
+        self.clamp(total_lines);
+    }
+
+    /// The rows available in the most recent layout.
+    pub fn visible_height(&self) -> usize {
+        self.visible_height
+    }
+
+    /// Lays the viewport out `height` rows tall over `total_lines` of
+    /// content, keeping `line` valid.
+    pub fn layout(&mut self, height: usize, total_lines: usize) {
+        self.visible_height = height;
+        self.clamp(total_lines);
+    }
+
+    /// Handles a press at `(x, y)` on the scrollbar `column`: a press inside
+    /// it jumps the viewport there and starts a scrollbar drag. Returns
+    /// whether the press was on the scrollbar. `column` spans the rows of the
+    /// content, and is `None` while the owner shows no scrollbar.
+    pub fn press_scrollbar(
+        &mut self,
+        column: Option<Rect>,
+        total_lines: usize,
+        x: u16,
+        y: u16,
+    ) -> bool {
+        let Some(column) = column.filter(|c| c.contains(Position::new(x, y))) else {
+            return false;
+        };
+        self.pending = None;
+        self.apply_scrollbar_drag(y, total_lines, column.y, column.height);
+        true
+    }
+
+    /// Records a press at row `y` on item `index`, which [`Self::release`]
+    /// reports as a click unless a drag intervenes.
+    pub fn press_item(&mut self, index: usize, y: u16) {
+        self.pending = Some(index);
+        self.dragging = false;
+        self.drag_last_y = Some(y);
+    }
+
+    /// Handles the cursor moving to `(x, y)` with the button held, over
+    /// content drawn in `area` with the scrollbar `column` (see
+    /// [`Self::press_scrollbar`]). A scrollbar drag continues wherever the
+    /// cursor is across; a drag into the scrollbar column becomes one; a
+    /// press on the content becomes a content drag, so the release won't
+    /// click.
+    pub fn drag(
+        &mut self,
+        area: Rect,
+        column: Option<Rect>,
+        total_lines: usize,
+        x: u16,
+        y: u16,
+    ) -> DragKind {
+        let in_rows = y >= area.y && y < area.bottom();
+        if (self.scrollbar_dragging && in_rows)
+            || column.is_some_and(|c| c.contains(Position::new(x, y)))
+        {
+            self.pending = None;
+            self.apply_scrollbar_drag(y, total_lines, area.y, area.height);
+            return DragKind::Scrollbar;
+        }
+        // A scrollbar drag above or below the content holds its place rather
+        // than turning into a content drag.
+        if self.scrollbar_dragging || (self.pending.is_none() && !self.dragging) {
+            return DragKind::None;
+        }
+        self.pending = None;
+        self.apply_content_drag(y, total_lines);
+        DragKind::Content
+    }
+
+    /// Handles the button's release, ending any drag.
+    pub fn release(&mut self) -> Release {
+        let pending = self.pending.take();
+        match self.end_drag() {
+            EndDragOutcome::Idle => pending.map_or(Release::Idle, Release::Click),
+            EndDragOutcome::Settled => Release::Settled,
+            EndDragOutcome::InertiaStarted => Release::InertiaStarted,
+        }
+    }
+
     /// Greatest valid `line` for the given total content length.
     pub fn max_line(&self, total_lines: usize) -> usize {
         total_lines.saturating_sub(self.visible_height)
     }
 
     /// Clamp `line` into `[0, max_line(total_lines)]`.
-    pub fn clamp(&mut self, total_lines: usize) {
+    fn clamp(&mut self, total_lines: usize) {
         self.line = self.line.min(self.max_line(total_lines));
     }
 
@@ -91,7 +212,7 @@ impl Scroller {
 
     /// Apply a content drag at row `y`. Updates `line` based on the delta
     /// from the previous Y and accumulates a smoothed drag velocity.
-    pub fn apply_content_drag(&mut self, y: u16, total_lines: usize) {
+    fn apply_content_drag(&mut self, y: u16, total_lines: usize) {
         if !self.dragging {
             self.drag_velocity = 0.0;
         }
@@ -116,13 +237,7 @@ impl Scroller {
     /// Jump to the position pointed at by `y` within `[area_y, area_y + area_height)`,
     /// as a fraction of `total_lines`. Marks the drag as a scrollbar drag so
     /// `end_drag` won't trigger inertia.
-    pub fn apply_scrollbar_drag(
-        &mut self,
-        y: u16,
-        total_lines: usize,
-        area_y: u16,
-        area_height: u16,
-    ) {
+    fn apply_scrollbar_drag(&mut self, y: u16, total_lines: usize, area_y: u16, area_height: u16) {
         if area_height == 0 {
             return;
         }
@@ -136,7 +251,7 @@ impl Scroller {
 
     /// Finalize a drag. Either seeds inertia from the recent drag velocity or
     /// reports that the viewport has settled.
-    pub fn end_drag(&mut self) -> EndDragOutcome {
+    fn end_drag(&mut self) -> EndDragOutcome {
         let was_dragging = self.dragging;
         let was_scrollbar = self.scrollbar_dragging;
         self.dragging = false;
@@ -254,12 +369,4 @@ impl Scroller {
             InertiaTick::Tickless
         }
     }
-}
-
-/// Returns true if `x` falls within the rightmost `scrollbar_width` columns
-/// of `area`. Owners use this to dispatch clicks on the scrollbar column to
-/// `apply_scrollbar_drag` instead of content handling.
-pub fn is_in_scrollbar_column(area: Rect, x: u16, scrollbar_width: u16) -> bool {
-    let start = area.x + area.width.saturating_sub(scrollbar_width);
-    x >= start
 }
