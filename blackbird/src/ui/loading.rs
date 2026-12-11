@@ -14,7 +14,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use super::ToColor;
+use super::{dim_message, palette::Palette};
 
 /// Bird glyph: modifier letter voiceless (U+02EC), a soft bird-like silhouette.
 const BIRD: char = '\u{02EC}';
@@ -59,7 +59,7 @@ fn frame_index(elapsed: Duration) -> u64 {
 pub fn draw(
     frame: &mut Frame,
     elapsed: Duration,
-    style: &blackbird_client_shared::style::Style,
+    palette: &Palette,
     track_count: usize,
     area: Rect,
 ) {
@@ -67,12 +67,12 @@ pub fn draw(
 
     if area.width < 4 || area.height < TOTAL_HEIGHT {
         // Area too small for the animation; fall back to simple text.
-        draw_minimal(frame, style, track_count, index, area);
+        draw_minimal(frame, palette, track_count, index, area);
         return;
     }
 
-    let accent = style.library.track_name_playing().to_color();
-    let dim = style.library.track_duration().to_color();
+    let accent = palette.colors.library.track_name_playing;
+    let dim = palette.colors.general.dim;
 
     // Vertical centering: place the block in the middle of the area.
     let top_y = area.y + (area.height.saturating_sub(TOTAL_HEIGHT)) / 2;
@@ -151,15 +151,7 @@ fn loading_status_text(track_count: usize, index: u64) -> String {
 }
 
 /// Minimal fallback when the area is too small for the full animation.
-fn draw_minimal(
-    frame: &mut Frame,
-    style: &blackbird_client_shared::style::Style,
-    track_count: usize,
-    index: u64,
-    area: Rect,
-) {
-    let dim = style.library.track_duration().to_color();
+fn draw_minimal(frame: &mut Frame, palette: &Palette, track_count: usize, index: u64, area: Rect) {
     let text = loading_status_text(track_count, index);
-    let paragraph = Paragraph::new(text).style(Style::default().fg(dim));
-    frame.render_widget(paragraph, area);
+    frame.render_widget(dim_message(text, palette), area);
 }

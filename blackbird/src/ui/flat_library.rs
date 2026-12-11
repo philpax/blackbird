@@ -338,14 +338,14 @@ impl FlatLibrary {
         self.track_for(header)
     }
 
-    /// The overlay title ("artist – album") of the group entry `index` is in.
-    pub fn group_title(&self, index: usize) -> Option<String> {
+    /// The artist and album of the group entry `index` is in.
+    pub fn group_names(&self, index: usize) -> Option<(&str, &str)> {
         self.entries[..=index.min(self.len().checked_sub(1)?)]
             .iter()
             .rev()
             .find_map(|entry| match entry {
                 LibraryEntry::GroupHeader { artist, album, .. } => {
-                    Some(format!("{artist} \u{2013} {album}"))
+                    Some((artist.as_str(), album.as_str()))
                 }
                 _ => None,
             })
@@ -478,7 +478,7 @@ pub(crate) mod tests {
         assert_eq!(flat.track_for(3), None);
         assert_eq!(flat.find_track(&TrackId("b1".into())), Some(5));
         assert_eq!(flat.first_track_of_album(&AlbumId("b".into())), Some(5));
-        assert_eq!(flat.group_title(2).as_deref(), Some("artist \u{2013} a"));
+        assert_eq!(flat.group_names(2), Some(("artist", "a")));
     }
 
     #[test]
@@ -493,7 +493,7 @@ pub(crate) mod tests {
         let app = test_app();
         app.logic
             .replace_library(raw_library(&[("A", &["a1", "a2"])]));
-        let mut layout = app.config.shared.layout.shared.clone();
+        let mut layout = app.config.shared_layout().clone();
         let key = BuildKey::of(&app.logic, &layout);
         let flat = FlatLibrary::build(&app.logic, key);
         assert!(flat.is_current(BuildKey::of(&app.logic, &layout)));
@@ -504,7 +504,7 @@ pub(crate) mod tests {
         };
         assert!(!flat.is_current(BuildKey::of(&app.logic, &layout)));
 
-        let layout = app.config.shared.layout.shared.clone();
+        let layout = app.config.shared_layout().clone();
         app.logic
             .replace_library(raw_library(&[("A", &["a1", "a2"])]));
         assert!(!flat.is_current(BuildKey::of(&app.logic, &layout)));

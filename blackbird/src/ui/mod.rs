@@ -1,4 +1,5 @@
 pub mod album_art_overlay;
+pub(crate) mod art;
 pub(crate) mod flat_library;
 pub(crate) mod frame_layout;
 pub(crate) mod help_bar;
@@ -9,6 +10,7 @@ pub(crate) mod loading;
 pub(crate) mod logs;
 pub(crate) mod lyrics;
 pub(crate) mod now_playing;
+pub(crate) mod palette;
 pub(crate) mod panel;
 pub(crate) mod queue;
 pub(crate) mod scroll;
@@ -16,12 +18,10 @@ pub(crate) mod scrub_bar;
 pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
+pub(crate) mod track_line;
 
-use blackbird_client_shared::{
-    lyrics::LyricsState,
-    style::{self as shared_style, HeartState},
-};
-use blackbird_core::{self as bc, TrackDisplayDetails, blackbird_state::TrackId};
+use blackbird_client_shared::{lyrics::LyricsState, style::HeartState};
+use blackbird_core as bc;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -35,193 +35,27 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     app::{App, FocusedPanel},
-    cover_art::ArtColorGrid,
     keys,
 };
 
 use frame_layout::{FrameLayout, MainContent};
+use palette::Palette;
 
 /// What a view that can be drawn in more than one place (a sidebar
 /// component, or the queue panel) draws and acts on.
 pub(crate) struct ViewContext<'a> {
     pub logic: &'a bc::Logic,
-    pub style: &'a shared_style::Style,
+    pub palette: &'a Palette,
     /// The playing track's lyrics.
     pub lyrics: &'a LyricsState,
     /// The cursor, for hover underlines; `None` while a modal layer owns it.
     pub mouse: Option<(u16, u16)>,
 }
 
-/// The indicator prefix for a track line in a list view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackIndicator {
-    /// Currently playing track (▶).
-    Playing,
-    /// Keyboard-selected track (>).
-    Selected,
-    /// No indicator (two spaces).
-    None,
-}
-
-/// Renders a single track line with colored spans matching the library rendering.
-/// Produces: `[indicator][artist color] artist [title color] title[pc color] play_count
-/// [padding][length color] dur`. Duration is right-aligned without brackets, play count
-/// is appended after the title when available, and padding fills the space between
-/// the left content and the right-aligned duration. Disabled tracks keep their usual
-/// colours but with reduced brightness. The caller is responsible for
-/// applying hover underline if needed.
-pub fn render_track_line(
-    track_id: &TrackId,
-    library: &bc::Library,
-    style: &shared_style::Style,
-    is_selected: bool,
-    indicator: TrackIndicator,
-    dimmed: bool,
-    width: u16,
-) -> Line<'static> {
-    let details = TrackDisplayDetails::from_track_id(track_id, library);
-    let Some(details) = details else {
-        return Line::from(Span::styled(
-            format!("[{track_id}]"),
-            Style::default().fg(style.library.track_duration().to_color()),
-        ));
-    };
-
-    let indicator_hsv: Option<shared_style::Hsv> = match indicator {
-        TrackIndicator::Playing => Some(style.library.track_name_playing),
-        TrackIndicator::Selected => Some(style.library.track_name_hovered),
-        TrackIndicator::None => None,
-    };
-    let span_color = match indicator_hsv {
-        Some(hsv) if !dimmed => style_color(hsv),
-        Some(hsv) => dimmed_style_color(hsv),
-        None => Color::Reset,
-    };
-
-    let artist = details.artist();
-    let dur_str = bc::util::seconds_to_hms_string(details.track_duration.as_secs() as u32, false);
-
-    let mut spans = Vec::new();
-
-    // Indicator prefix.
-    spans.push(match indicator {
-        TrackIndicator::Playing => Span::styled("▶ ", Style::default().fg(span_color)),
-        TrackIndicator::Selected => Span::styled("> ", Style::default().fg(span_color)),
-        TrackIndicator::None => Span::raw("  "),
-    });
-
-    // Artist span with hash-derived color.
-    spans.push(Span::styled(
-        artist.to_string(),
-        Style::default().fg(if dimmed {
-            dimmed_style_color(shared_style::string_to_hsv(artist))
-        } else {
-            string_to_color(artist)
-        }),
-    ));
-
-    // Space between artist and title; the colours distinguish the two.
-    spans.push(Span::raw(" "));
-
-    // Title span.
-    let title_hsv = if is_selected {
-        style.library.track_name_hovered
-    } else {
-        style.library.track_name
-    };
-    let title_color = if dimmed {
-        dimmed_style_color(title_hsv)
-    } else {
-        style_color(title_hsv)
-    };
-    spans.push(Span::styled(
-        details.track_title.to_string(),
-        Style::default().fg(title_color),
-    ));
-
-    // Play count after title, matching the library.
-    // Build left content first, then truncate if needed to make room for the
-    // right-aligned duration.
-    let mut left_width = 0;
-    for span in &spans {
-        left_width += span.content.width();
-    }
-
-    if let Some(pc) = details.play_count {
-        let pc_color = if dimmed {
-            dimmed_style_color(style.library.track_number)
-        } else {
-            style_color(style.library.track_number)
-        };
-        let pc_str = format!(" {pc}");
-        spans.push(Span::styled(pc_str.clone(), Style::default().fg(pc_color)));
-        left_width += pc_str.width();
-    }
-
-    // Duration without brackets, right-aligned with padding, matching the library.
-    let duration_hsv = if is_selected {
-        style.library.track_name_hovered
-    } else {
-        style.library.track_length
-    };
-    let duration_color = if dimmed {
-        dimmed_style_color(duration_hsv)
-    } else {
-        style_color(duration_hsv)
-    };
-
-    // Reserve space for the duration (left pad + duration + right pad).
-    let right_width = dur_str.width() + 2;
-    let available_left = (width as usize).saturating_sub(right_width);
-
-    // Truncate the left content (title/play count) if it exceeds available space.
-    // Truncate from the end at character granularity to preserve the artist name.
-    if left_width > available_left {
-        let excess = left_width - available_left;
-        let mut to_remove = excess;
-        // Walk backwards through spans (skip first 3: indicator, artist, separator).
-        let mut i = spans.len();
-        while to_remove > 0 && i > 3 {
-            i -= 1;
-            let span = &mut spans[i];
-            let span_w = span.content.width();
-            if to_remove >= span_w {
-                // Remove this span entirely.
-                spans.remove(i);
-                to_remove -= span_w;
-            } else {
-                // Truncate this span's content so it fits.
-                let new_content = truncate_to_width(&span.content, span_w - to_remove);
-                span.content = new_content.into();
-                to_remove = 0;
-            }
-        }
-        // If the width is extremely narrow and even the first three spans exceed
-        // available space, truncate the artist span as a last resort.
-        if to_remove > 0 && spans.len() > 2 {
-            let artist = &mut spans[1];
-            let artist_w = artist.content.width();
-            let keep = artist_w.saturating_sub(to_remove);
-            artist.content = truncate_to_width(&artist.content, keep).into();
-        }
-        left_width = available_left;
-    }
-
-    // Compute padding between left content and duration.
-    let padding_needed = available_left.saturating_sub(left_width);
-    spans.push(Span::raw(" ".repeat(padding_needed)));
-
-    spans.push(Span::raw(" ")); // left padding
-    spans.push(Span::styled(dur_str, Style::default().fg(duration_color)));
-    spans.push(Span::raw(" ")); // right padding
-
-    Line::from(spans)
-}
-
 /// Builds a bordered block with a title and border colour, the common framing
-/// used by the library (when a sidebar is present) and every sidebar
-/// component. Callers render the block over `area` and draw content into
-/// `block.inner(area)`.
+/// used by the library (when a sidebar is present), the panels, and every
+/// sidebar component. Callers render the block over `area` and draw content
+/// into `block.inner(area)`.
 pub(crate) fn framed_block(title: &str, border_color: Color) -> Block<'static> {
     Block::default()
         .title(title.to_string())
@@ -229,14 +63,10 @@ pub(crate) fn framed_block(title: &str, border_color: Color) -> Block<'static> {
         .border_style(Style::default().fg(border_color))
 }
 
-/// Returns the effective background color: either the configured background
-/// or `Color::Reset` (terminal native) when `use_terminal_background` is set.
-pub(crate) fn effective_bg(config: &crate::config::Config) -> Color {
-    if config.shared.layout.use_terminal_background {
-        Color::Reset
-    } else {
-        config.shared.style.general.background().to_color()
-    }
+/// A message shown in place of a view's content, such as an empty list or a
+/// pending fetch, in the dim text colour.
+pub(crate) fn dim_message<'a>(text: impl Into<Line<'a>>, palette: &Palette) -> Paragraph<'a> {
+    Paragraph::new(text.into()).style(Style::default().fg(palette.colors.general.dim))
 }
 
 /// Truncates `s` from the right so its display width is at most `max_width`.
@@ -255,32 +85,6 @@ pub(crate) fn truncate_to_width(s: &str, max_width: usize) -> String {
         result.push(ch);
     }
     result
-}
-
-/// Extension trait for using shared style colors with ratatui.
-/// Converts a shared `Rgb` to a ratatui `Color`.
-pub trait ToColor {
-    fn to_color(self) -> Color;
-}
-impl ToColor for shared_style::Rgb {
-    fn to_color(self) -> Color {
-        Color::Rgb(self.r, self.g, self.b)
-    }
-}
-
-/// Converts a shared HSV colour to a ratatui `Color` (gamma-corrected).
-pub fn style_color(hsv: shared_style::Hsv) -> Color {
-    shared_style::hsv_to_rgb(hsv).to_color()
-}
-
-/// Brightness (value) multiplier applied to disabled-track colours.
-const DIM_BRIGHTNESS: f32 = 0.4;
-
-/// Produces the dimmed variant of an HSV colour: same hue and saturation with
-/// reduced brightness, used for disabled (e.g. already-played) tracks.
-fn dimmed_style_color(hsv: shared_style::Hsv) -> Color {
-    let [h, s, v] = hsv;
-    style_color([h, s, v * DIM_BRIGHTNESS])
 }
 
 /// Maps a [`HeartState`] to the heart glyph and style: filled when starred,
@@ -303,31 +107,10 @@ pub(crate) fn heart_to_tui(state: HeartState, hidden_color: Color) -> (&'static 
     (glyph, Style::default().fg(color))
 }
 
-/// Builds half-block art spans for one terminal row from a thumbnail color
-/// grid, stretching to [`layout::art_cols()`] display columns via
-/// nearest-neighbor mapping.
-pub(crate) fn art_row_spans(
-    grid: &ArtColorGrid,
-    top_row: usize,
-    bot_row: usize,
-) -> Vec<Span<'static>> {
-    let cols = layout::art_cols();
-    let mut spans = Vec::with_capacity(cols as usize);
-    for col in 0..cols {
-        let data_col = col as usize * grid.cols() / cols as usize;
-        spans.push(Span::styled(
-            "\u{2580}",
-            Style::default()
-                .fg(grid.colors[top_row][data_col])
-                .bg(grid.colors[bot_row][data_col]),
-        ));
-    }
-    spans
-}
-
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let size = frame.area();
     layout::refresh_cell_metrics();
+    app.palette = Palette::new(&app.config);
     app.layout = FrameLayout::compute(app, size);
 
     // Fill entire terminal with background color.
@@ -338,8 +121,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // ratatui's diff includes them. Combined with `swap_buffers()` in the main
     // loop, this forces a full redraw every frame, preventing artifacts during
     // rapid scrolling.
-    let bg_color = effective_bg(&app.config);
-    let fill_style = if app.config.shared.layout.use_terminal_background {
+    let bg_color = app.palette.colors.general.background;
+    let fill_style = if app.config.layout().use_terminal_background {
         Style::default().bg(bg_color).fg(Color::DarkGray)
     } else {
         Style::default().bg(bg_color)
@@ -359,8 +142,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.layout.content {
         MainContent::Library { framed } | MainContent::LibraryPreview { framed } => {
             if framed {
-                let border_color = app.config.shared.style.library.border().to_color();
-                library::draw_in_frame(frame, app, panel, border_color);
+                library::draw_in_frame(frame, app, panel);
             } else {
                 library::draw(frame, app, panel);
             }
@@ -368,11 +150,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         MainContent::Loading => library::draw(frame, app, panel),
         MainContent::EmptySidebar => {
             library::draw(frame, app, panel);
-            let hint = Paragraph::new(sidebar::EMPTY_SIDEBAR_MESSAGE).style(
-                Style::default().fg(app.config.shared.style.library.track_duration().to_color()),
-            );
             frame.render_widget(
-                hint,
+                dim_message(sidebar::EMPTY_SIDEBAR_MESSAGE, &app.palette),
                 Rect::new(panel.x + 1, panel.y + 1, panel.width.saturating_sub(2), 1),
             );
         }
@@ -382,7 +161,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             search::draw(
                 frame,
                 &mut app.search,
-                &app.config.shared.style,
+                &app.palette,
                 &app.logic,
                 mouse,
                 panel,
@@ -393,31 +172,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         MainContent::Logs => {
             let mouse = app.panel_mouse_position();
             let list = app.layout.panel_list;
-            logs::draw(
-                frame,
-                &mut app.logs,
-                &app.config.shared.style,
-                mouse,
-                panel,
-                list,
-            );
+            logs::draw(frame, &mut app.logs, &app.palette, mouse, panel, list);
         }
         MainContent::Queue => queue::draw_panel(frame, app),
     }
 
     if let Some(settings) = app.layout.settings {
-        app.layout.rows.settings = settings::draw(frame, &app.settings, &app.config, settings.rect);
+        app.layout.rows.settings = settings::draw(
+            frame,
+            &app.settings,
+            &app.config,
+            &app.palette,
+            settings.rect,
+        );
     }
     if let Some(column) = app.layout.sidebar {
-        if app
-            .config
-            .shared
-            .layout
-            .shared
-            .sidebar
-            .components()
-            .is_empty()
-        {
+        if app.config.sidebar().components().is_empty() {
             sidebar::draw_empty(frame, app, column.area);
         } else {
             let focused = app.focus() == FocusedPanel::Sidebar;
@@ -440,7 +210,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         album_art_overlay::draw(frame, app, rect);
     }
     if let Some(rect) = app.layout.quit_dialog {
-        let text_style = Style::default().fg(app.config.shared.style.general.text().to_color());
+        let text_style = Style::default().fg(app.palette.colors.general.text);
         frame.render_widget(Block::default().style(Style::default().bg(bg_color)), rect);
         frame.render_widget(
             Paragraph::new(format!(" {}", quit_prompt()))
@@ -468,13 +238,8 @@ pub(crate) fn quit_dialog_rect(size: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// Hashes a string to produce a pleasing, gamma-corrected colour.
-pub fn string_to_color(s: &str) -> Color {
-    style_color(shared_style::string_to_hsv(s))
-}
-
 fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
-    let style = &app.config.shared.style;
+    let colors = &app.palette.colors;
     let position = app.logic.get_playing_position();
     let lyrics_line = app.lyrics.current_inline_line(position);
 
@@ -484,33 +249,33 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
         if let Some(start) = lyrics_line.start {
             spans.push(Span::styled(
                 format!(" {} ", lyrics::lyric_timestamp(start)),
-                Style::default().fg(style.library.track_name_playing().to_color()),
+                Style::default().fg(colors.library.track_name_playing),
             ));
         } else {
             spans.push(Span::raw(" "));
         }
         spans.push(Span::styled(
             &lyrics_line.text,
-            Style::default().fg(style.general.text().to_color()),
+            Style::default().fg(colors.sidebar.lyrics_text),
         ));
         Line::from(spans)
     } else {
         Line::from(Span::styled(
             " [no lyrics]",
-            Style::default().fg(style.library.track_duration().to_color()),
+            Style::default().fg(colors.general.dim),
         ))
     };
 
     let paragraph = Paragraph::new(line).style(
         Style::default()
-            .bg(effective_bg(&app.config))
-            .fg(style.library.track_duration().to_color()),
+            .bg(colors.general.background)
+            .fg(colors.general.dim),
     );
     // Use top and bottom borders to visually separate inline lyrics from
     // the content area above and the help bar below.
     let block = Block::default()
         .borders(ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::BOTTOM)
-        .border_style(Style::default().fg(style.sidebar.lyrics_border().to_color()));
+        .border_style(Style::default().fg(colors.sidebar.lyrics_border));
     // Clear the area first so library content underneath doesn't bleed through.
     frame.render_widget(Clear, area);
     frame.render_widget(paragraph.block(block), area);
@@ -518,7 +283,6 @@ fn draw_inline_lyrics(frame: &mut Frame, app: &App, area: Rect) {
 
 #[cfg(test)]
 mod render_tests {
-    use super::{TrackIndicator, render_track_line};
     use image::{ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
     use ratatui::{
         Terminal,
@@ -722,59 +486,6 @@ mod render_tests {
         assert_eq!(AlbumArtProtocol::default(), AlbumArtProtocol::Auto);
         assert_ne!(AlbumArtProtocol::Halfblock, AlbumArtProtocol::Auto);
         assert_ne!(AlbumArtProtocol::Halfblock, AlbumArtProtocol::Image);
-    }
-
-    /// Verifies that `render_track_line` produces a fallback line when track
-    /// details are unavailable, and that the indicator prefix is correct.
-    #[test]
-    fn test_render_track_line_fallback() {
-        use blackbird_core::Library;
-        use blackbird_core::blackbird_state::TrackId;
-
-        // Empty library: no tracks, so from_track_id returns None.
-        let state = Library::default();
-
-        let style = blackbird_client_shared::style::Style::default();
-        let track_id = TrackId("nonexistent".into());
-
-        // Fallback line when details unavailable.
-        let line = render_track_line(
-            &track_id,
-            &state,
-            &style,
-            false,
-            TrackIndicator::None,
-            false,
-            80,
-        );
-        assert_eq!(line.spans.len(), 1);
-        assert_eq!(line.spans[0].content.to_string(), "[nonexistent]");
-
-        // Verify Playing indicator still produces fallback.
-        let line_playing = render_track_line(
-            &track_id,
-            &state,
-            &style,
-            false,
-            TrackIndicator::Playing,
-            false,
-            80,
-        );
-        assert_eq!(line_playing.spans.len(), 1);
-        assert_eq!(line_playing.spans[0].content.to_string(), "[nonexistent]");
-
-        // Verify Selected indicator still produces fallback.
-        let line_selected = render_track_line(
-            &track_id,
-            &state,
-            &style,
-            true,
-            TrackIndicator::Selected,
-            false,
-            80,
-        );
-        assert_eq!(line_selected.spans.len(), 1);
-        assert_eq!(line_selected.spans[0].content.to_string(), "[nonexistent]");
     }
 
     /// Verifies that `truncate_to_width` respects display-width limits,

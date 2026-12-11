@@ -5,7 +5,11 @@ use std::{
 };
 
 use blackbird_client_shared::{Direction, config::SidebarComponent, lyrics::LyricsState};
-use blackbird_core::{self as bc, PlaybackToLogicMessage, blackbird_state::TrackId, util};
+use blackbird_core::{
+    self as bc, PlaybackToLogicMessage,
+    blackbird_state::{AlbumId, TrackId},
+    util,
+};
 
 use crate::{
     config::Config,
@@ -18,6 +22,7 @@ use crate::{
         frame_layout::{FrameLayout, Target},
         library::LibraryState,
         logs::LogsState,
+        palette::Palette,
         queue::QueueView,
         search::SearchState,
         settings::SettingsState,
@@ -118,6 +123,13 @@ struct Channels {
     error_rx: Receiver<bc::AppStateError>,
 }
 
+/// What a heart stars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StarTarget {
+    Track(TrackId),
+    Album(AlbumId),
+}
+
 pub struct App {
     pub logic: bc::Logic,
     pub config: Config,
@@ -143,6 +155,9 @@ pub struct App {
     /// The geometry of the most recently drawn frame. Input is hit-tested
     /// against it, so a click acts on what the user saw.
     pub layout: FrameLayout,
+    /// The colours of the most recently drawn frame, resolved from the
+    /// config at the start of each frame.
+    pub palette: Palette,
 
     /// The frame intervals requested by whatever is currently animating.
     animations: AnimationRequests,
@@ -169,13 +184,14 @@ pub struct App {
 
 impl App {
     /// Builds the app around `logic`, receiving its deliveries on
-    /// `receivers` and caching cover art in `cover_art_cache_dir`.
+    /// `receivers` and caching cover art in `cover_art_cache_dir` (in memory
+    /// only without one).
     pub fn new(
         config: Config,
         config_path: PathBuf,
         logic: bc::Logic,
         receivers: bc::LogicReceivers,
-        cover_art_cache_dir: PathBuf,
+        cover_art_cache_dir: Option<PathBuf>,
         log_buffer: LogBuffer,
     ) -> Self {
         let bc::LogicReceivers {
@@ -195,6 +211,7 @@ impl App {
             error_rx,
         };
         Self {
+            palette: Palette::new(&config),
             logic,
             config,
             config_path,
@@ -350,7 +367,7 @@ impl App {
         if self.logic.has_loaded_all_tracks() {
             changed |= self
                 .library
-                .refresh(&self.logic, &self.config.shared.layout.shared);
+                .refresh(&self.logic, self.config.shared_layout());
             changed |= self.resolve_scroll_target();
         }
 
@@ -438,8 +455,8 @@ impl App {
 
         let shown = self.shown_sidebar_components();
         // Inline lyrics show independently of the sidebar.
-        let request_lyrics = shown.contains(&SidebarComponent::Lyrics)
-            || self.config.shared.layout.show_inline_lyrics;
+        let request_lyrics =
+            shown.contains(&SidebarComponent::Lyrics) || self.config.layout().show_inline_lyrics;
         let request_similar = shown.contains(&SidebarComponent::SimilarSongs);
         if self.lyrics.on_track_started(track_id, request_lyrics) {
             self.logic.request_lyrics(track_id);
@@ -453,7 +470,7 @@ impl App {
     /// main panel: all of the configured components while the sidebar is
     /// enabled or focused, else none.
     pub fn shown_sidebar_components(&self) -> &[SidebarComponent] {
-        let sidebar = &self.config.shared.layout.shared.sidebar;
+        let sidebar = self.config.sidebar();
         if sidebar.enabled || self.focused_panel == FocusedPanel::Sidebar {
             sidebar.components()
         } else {
@@ -463,8 +480,21 @@ impl App {
 
     /// The focused sidebar component, if the sidebar has any.
     pub fn focused_sidebar_component(&self) -> Option<SidebarComponent> {
-        let components = self.config.shared.layout.shared.sidebar.components();
+        let components = self.config.sidebar().components();
         components.get(self.sidebar.focused).copied()
+    }
+
+    /// The sidebar's views and the queue panel's view, with the context
+    /// they act on.
+    pub(crate) fn views(&mut self) -> (&mut Sidebar, &mut QueueView, ViewContext<'_>) {
+        let mouse = self.panel_mouse_position();
+        let cx = ViewContext {
+            logic: &self.logic,
+            palette: &self.palette,
+            lyrics: &self.lyrics,
+            mouse,
+        };
+        (&mut self.sidebar, &mut self.queue, cx)
     }
 
     /// The view of sidebar component `component`, with what it acts on.
@@ -472,26 +502,14 @@ impl App {
         &mut self,
         component: SidebarComponent,
     ) -> (&mut dyn SidebarView, ViewContext<'_>) {
-        let mouse = self.panel_mouse_position();
-        let cx = ViewContext {
-            logic: &self.logic,
-            style: &self.config.shared.style,
-            lyrics: &self.lyrics,
-            mouse,
-        };
-        (self.sidebar.view_mut(component), cx)
+        let (sidebar, _, cx) = self.views();
+        (sidebar.view_mut(component), cx)
     }
 
     /// The queue panel's view, with what it acts on.
     pub(crate) fn queue_view(&mut self) -> (&mut QueueView, ViewContext<'_>) {
-        let mouse = self.panel_mouse_position();
-        let cx = ViewContext {
-            logic: &self.logic,
-            style: &self.config.shared.style,
-            lyrics: &self.lyrics,
-            mouse,
-        };
-        (&mut self.queue, cx)
+        let (_, queue, cx) = self.views();
+        (queue, cx)
     }
 
     /// Reloads the config from disk, applying it if it changed. Returns
@@ -530,7 +548,7 @@ impl App {
             self.logic.reload_library(self.config.server_settings());
         }
         self.sidebar
-            .clamp_focus(self.config.shared.layout.shared.sidebar.components().len());
+            .clamp_focus(self.config.sidebar().components().len());
         let playback = &self.config.shared.playback;
         self.logic.set_apply_replaygain(playback.apply_replaygain);
         self.logic
@@ -597,7 +615,7 @@ impl App {
     fn on_sidebar_focused(&mut self) {
         // The sidebar column keeps its scroll position, as the user may be
         // reading at a scrolled position; the full panel starts afresh.
-        if !self.config.shared.layout.shared.sidebar.enabled {
+        if !self.config.sidebar().enabled {
             self.sidebar.lyrics.reset();
         }
         let Some(track_id) = self.logic.get_playing_track_id() else {
@@ -613,16 +631,14 @@ impl App {
 
     fn request_similar_songs(&mut self, track_id: &TrackId) {
         self.sidebar.similar_songs.on_fetch_started(track_id);
-        self.logic.request_similar_songs(
-            track_id,
-            self.config.shared.layout.shared.sidebar.similar_songs_count,
-        );
+        self.logic
+            .request_similar_songs(track_id, self.config.sidebar().similar_songs_count);
     }
 
     /// Toggle the sidebar's visibility (`sidebar.enabled`), saving the
     /// config. Hiding it while it has focus returns focus to the library.
     pub fn toggle_sidebar(&mut self) {
-        let sidebar = &mut self.config.shared.layout.shared.sidebar;
+        let sidebar = self.config.sidebar_mut();
         sidebar.enabled = !sidebar.enabled;
         if !sidebar.enabled && self.focused_panel == FocusedPanel::Sidebar {
             self.set_focus(FocusedPanel::Library);
@@ -660,27 +676,39 @@ impl App {
         self.logic.set_sort_order(next);
     }
 
+    /// Stars `target`, or unstars it if it is starred.
+    pub fn toggle_star(&self, target: StarTarget) {
+        match target {
+            StarTarget::Track(track_id) => {
+                let starred = self
+                    .logic
+                    .library()
+                    .track(&track_id)
+                    .is_some_and(|t| t.starred);
+                self.logic.set_track_starred(&track_id, !starred);
+            }
+            StarTarget::Album(album_id) => {
+                let starred = self
+                    .logic
+                    .library()
+                    .album(&album_id)
+                    .is_some_and(|a| a.starred);
+                self.logic.set_album_starred(&album_id, !starred);
+            }
+        }
+    }
+
     /// Stars the playing track, or unstars it if it is starred.
-    pub fn toggle_star_playing(&mut self) {
+    pub fn toggle_star_playing(&self) {
         if let Some(track_id) = self.logic.get_playing_track_id() {
-            let starred = self
-                .logic
-                .library()
-                .track(&track_id)
-                .is_some_and(|t| t.starred);
-            self.logic.set_track_starred(&track_id, !starred);
+            self.toggle_star(StarTarget::Track(track_id));
         }
     }
 
     /// Stars the playing track's album, or unstars it if it is starred.
-    pub fn toggle_star_playing_album(&mut self) {
+    pub fn toggle_star_playing_album(&self) {
         if let Some(details) = self.logic.get_track_display_details() {
-            let starred = self
-                .logic
-                .library()
-                .album(&details.album_id)
-                .is_some_and(|a| a.starred);
-            self.logic.set_album_starred(&details.album_id, !starred);
+            self.toggle_star(StarTarget::Album(details.album_id));
         }
     }
 

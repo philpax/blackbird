@@ -7,23 +7,20 @@
 //! through the trait, so adding a component means adding its config variant
 //! and its view, and nothing else.
 
-use blackbird_client_shared::{config::SidebarComponent, style::Style as SharedStyle};
+use blackbird_client_shared::config::SidebarComponent;
 use blackbird_core::{self as bc, blackbird_state::TrackId};
-use ratatui::{
-    Frame,
-    layout::Rect,
-    style::{Color, Style},
-    widgets::{Block, Paragraph},
-};
+use ratatui::{Frame, layout::Rect, style::Color, widgets::Block};
 use smallvec::SmallVec;
 
 use crate::{app::App, input::Handled, keys::Action};
 
 use super::{
-    ToColor, ViewContext,
-    list_view::{ListView, TrackRows},
+    ViewContext, dim_message,
+    list_view::{ListLook, ListView},
     lyrics::LyricsView,
+    palette::Colors,
     queue::QueueView,
+    track_line::TrackRows,
 };
 
 /// A view that can be a sidebar component.
@@ -33,7 +30,7 @@ use super::{
 /// [`border_color`](Self::border_color).
 pub(crate) trait SidebarView {
     fn title(&self) -> &'static str;
-    fn border_color(&self, style: &SharedStyle) -> Color;
+    fn border_color(&self, colors: &Colors) -> Color;
     /// Draws the view into `area`; `focused` shows its selection.
     fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool);
     /// Handles `action` while the view has focus.
@@ -154,8 +151,8 @@ impl SidebarView for SimilarSongsView {
         " Similar songs "
     }
 
-    fn border_color(&self, style: &SharedStyle) -> Color {
-        style.sidebar.similar_border().to_color()
+    fn border_color(&self, colors: &Colors) -> Color {
+        colors.sidebar.similar_border
     }
 
     fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
@@ -169,23 +166,23 @@ impl SidebarView for SimilarSongsView {
             None
         };
         if let Some(message) = message {
-            let message = Paragraph::new(message)
-                .style(Style::default().fg(cx.style.library.track_duration().to_color()));
-            frame.render_widget(message, area);
+            frame.render_widget(dim_message(message, cx.palette), area);
             return;
         }
         let library = cx.logic.library();
-        self.list.draw_tracks(
+        let rows = TrackRows {
+            tracks: &self.results,
+            current: None,
+            library: &library,
+            palette: cx.palette,
+            title: |colors| colors.sidebar.similar_text,
+        };
+        self.list.draw(
             frame,
             area,
-            TrackRows {
-                tracks: &self.results,
-                current: None,
-                library: &library,
-                style: cx.style,
-            },
-            cx.mouse,
-            focused,
+            self.results.len(),
+            ListLook::new(cx.palette, cx.mouse, focused),
+            |row| rows.line(row),
         );
     }
 
@@ -276,9 +273,10 @@ pub(crate) const EMPTY_SIDEBAR_MESSAGE: &str = "No sidebar components enabled.";
 
 /// Draws the sidebar column at `area` when it has no components.
 pub fn draw_empty(frame: &mut Frame, app: &App, area: Rect) {
-    let msg = Paragraph::new(EMPTY_SIDEBAR_MESSAGE)
-        .style(Style::default().fg(app.config.shared.style.library.track_duration().to_color()));
-    frame.render_widget(msg, Block::bordered().inner(area));
+    frame.render_widget(
+        dim_message(EMPTY_SIDEBAR_MESSAGE, &app.palette),
+        Block::bordered().inner(area),
+    );
 }
 
 /// Draws each sidebar component into its slot from the frame layout, in the
@@ -289,7 +287,7 @@ pub fn draw_components(frame: &mut Frame, app: &mut App, focused: bool) {
     for (index, slot) in slots.into_iter().enumerate() {
         let is_focused = focused && index == app.sidebar.focused;
         let (view, cx) = app.sidebar_view(slot.component);
-        let block = super::framed_block(view.title(), view.border_color(cx.style));
+        let block = super::framed_block(view.title(), view.border_color(&cx.palette.colors));
         frame.render_widget(block, slot.rect);
         if slot.inner.width > 0 && slot.inner.height > 0 {
             view.draw(frame, &cx, slot.inner, is_focused);
@@ -363,14 +361,8 @@ pub(crate) fn tick(app: &mut App) -> (bool, bool) {
 
 /// Resets every component's view for a newly started track.
 pub(crate) fn on_track_started(app: &mut App) {
-    let mouse = app.panel_mouse_position();
-    let cx = ViewContext {
-        logic: &app.logic,
-        style: &app.config.shared.style,
-        lyrics: &app.lyrics,
-        mouse,
-    };
-    for view in app.sidebar.views_mut() {
+    let (sidebar, _, cx) = app.views();
+    for view in sidebar.views_mut() {
         view.on_track_started(&cx);
     }
 }
@@ -425,7 +417,7 @@ mod tests {
         let app = test_app();
         let cx = ViewContext {
             logic: &app.logic,
-            style: &app.config.shared.style,
+            palette: &app.palette,
             lyrics: &app.lyrics,
             mouse: None,
         };

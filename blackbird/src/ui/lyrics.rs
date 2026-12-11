@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use blackbird_client_shared::{lyrics::find_current_lyrics_line, style::Style as SharedStyle};
+use blackbird_client_shared::lyrics::find_current_lyrics_line;
 use blackbird_core::{self as bc, Lyrics, util::seconds_to_hms_string};
 use ratatui::{
     Frame,
@@ -23,7 +23,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{input::Handled, keys::Action};
 
-use super::{ToColor, ViewContext, layout, panel, scroll::Scroller, sidebar::SidebarView};
+use super::{
+    ViewContext, dim_message, layout,
+    list_view::ScrollbarColors,
+    palette::{Colors, Palette},
+    panel,
+    scroll::Scroller,
+    sidebar::SidebarView,
+};
 
 /// The width of a formatted lyric timestamp (see [`lyric_timestamp`]).
 const TIMESTAMP_WIDTH: usize = 6;
@@ -145,21 +152,22 @@ impl SidebarView for LyricsView {
         " Lyrics "
     }
 
-    fn border_color(&self, style: &SharedStyle) -> Color {
-        style.sidebar.lyrics_border().to_color()
+    fn border_color(&self, colors: &Colors) -> Color {
+        colors.sidebar.lyrics_border
     }
 
     /// Draws the lyrics into `area`, following playback for synced lyrics
     /// unless the user scrolled, centring the selection if there is one.
     fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
-        let dim = cx.style.library.track_duration().to_color();
-        let message = |text| Paragraph::new(text).style(Style::default().fg(dim));
         if cx.lyrics.loading {
-            frame.render_widget(message("Loading lyrics..."), area);
+            frame.render_widget(dim_message("Loading lyrics...", cx.palette), area);
             return;
         }
         let Some(lyrics) = loaded(cx) else {
-            frame.render_widget(message("No lyrics available for this track."), area);
+            frame.render_widget(
+                dim_message("No lyrics available for this track.", cx.palette),
+                area,
+            );
             return;
         };
 
@@ -188,7 +196,7 @@ impl SidebarView for LyricsView {
             show_selection: focused,
             hovered: self.line_at(area, cx.mouse),
         };
-        let colors = LyricColors::from_style(cx.style);
+        let colors = LyricColors::new(cx.palette);
         let top = self.scroller.line();
         let lines: Vec<Line> = self
             .rows()
@@ -198,8 +206,9 @@ impl SidebarView for LyricsView {
             .map(|row| row_line(lyrics, row, &state, &colors))
             .collect();
         frame.render_widget(Paragraph::new(lines), area);
+        let scrollbar = ScrollbarColors::new(cx.palette);
         self.scroller
-            .render_scrollbar(frame, area, total_rows, colors.dim, colors.accent);
+            .render_scrollbar(frame, area, total_rows, scrollbar.track, scrollbar.thumb);
     }
 
     fn handle_action(&mut self, cx: &ViewContext, action: Action) -> Handled {
@@ -355,19 +364,27 @@ struct LineState {
 
 /// The colours of the lyrics.
 struct LyricColors {
-    text: Color,
-    dim: Color,
+    /// The line being sung.
+    current: Color,
+    upcoming: Color,
+    past: Color,
+    /// The timestamps of the lines not being sung.
+    timestamp: Color,
+    /// The timestamp of the line being sung.
     accent: Color,
     selected: Color,
 }
 
 impl LyricColors {
-    fn from_style(style: &SharedStyle) -> Self {
+    fn new(palette: &Palette) -> Self {
+        let colors = &palette.colors;
         Self {
-            text: style.general.text().to_color(),
-            dim: style.library.track_duration().to_color(),
-            accent: style.library.track_name_playing().to_color(),
-            selected: style.library.track_name_hovered().to_color(),
+            current: colors.sidebar.lyrics_text,
+            upcoming: palette.lyrics_upcoming,
+            past: palette.lyrics_past,
+            timestamp: colors.sidebar.lyrics_timestamp,
+            accent: colors.library.track_name_playing,
+            selected: colors.library.track_name_hovered,
         }
     }
 }
@@ -387,11 +404,11 @@ fn row_line(
     let text_color = if is_selected {
         colors.selected
     } else if is_current {
-        colors.text
+        colors.current
     } else if is_past {
-        Color::Rgb(128, 128, 128)
+        colors.past
     } else {
-        Color::Rgb(180, 180, 180)
+        colors.upcoming
     };
     let mut text_style = Style::default().fg(text_color);
     if is_selected || is_current {
@@ -418,7 +435,7 @@ fn row_line(
                     } else if is_current {
                         colors.accent
                     } else {
-                        colors.dim
+                        colors.timestamp
                     };
                     Span::styled(
                         format!("{} ", lyric_timestamp(start)),
@@ -476,7 +493,7 @@ mod tests {
     }
 
     fn colors() -> LyricColors {
-        LyricColors::from_style(&SharedStyle::default())
+        LyricColors::new(&Palette::default())
     }
 
     fn line_to_string(line: &Line) -> String {
@@ -614,7 +631,7 @@ mod tests {
         ));
         let cx = ViewContext {
             logic: &app.logic,
-            style: &app.config.shared.style,
+            palette: &app.palette,
             lyrics: &lyrics,
             mouse: None,
         };

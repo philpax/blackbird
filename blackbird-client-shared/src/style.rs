@@ -179,6 +179,44 @@ macro_rules! style {
             )*
         }
 
+        /// The style's colours converted to a frontend's colour type, so
+        /// that a frontend converts each colour once (per frame, say) rather
+        /// than wherever it is drawn. The structs mirror the style groups.
+        pub mod palette {
+            $(
+                $(#[$group_doc])*
+                #[derive(Debug, Clone, Copy, PartialEq)]
+                pub struct $Group<C> {
+                    $(
+                        $(#[$field_doc])*
+                        pub $field: C,
+                    )*
+                }
+            )*
+
+            /// Every style colour, converted. See [`Style::colors`](super::Style::colors).
+            #[derive(Debug, Clone, Copy, PartialEq)]
+            pub struct Colors<C> {
+                $(
+                    $(#[$group_doc])*
+                    pub $group: $Group<C>,
+                )*
+            }
+        }
+
+        impl Style {
+            /// Every colour of the style, converted with `convert`.
+            pub fn colors<C>(&self, mut convert: impl FnMut(Hsv) -> C) -> palette::Colors<C> {
+                palette::Colors {
+                    $(
+                        $group: palette::$Group {
+                            $($field: convert(self.$group.$field),)*
+                        },
+                    )*
+                }
+            }
+        }
+
         /// All style groups, in display order.
         pub const GROUPS: &[GroupInfo] = &[
             $(
@@ -217,6 +255,9 @@ style! {
         background = "Background", [0.65, 0.40, 0.01];
         /// Default text colour.
         text = "Text", [0.0, 0.0, 1.0];
+        /// Secondary text: hints, empty-state messages, and labels that sit
+        /// behind the content.
+        dim = "Dim text", [0.0, 0.0, 0.5];
     }
 
     /// Library list colours.
@@ -237,7 +278,8 @@ style! {
         track_name_hovered = "Track name (hovered)", [0.6, 0.6, 1.0];
         /// Track name colour when playing.
         track_name_playing = "Track name (playing)", [0.55, 0.70, 1.0];
-        /// Track duration colour.
+        /// Track duration colour. Unused: track durations are drawn in
+        /// `track_length`, and dim text in `general.dim`.
         track_duration = "Track duration", [0.0, 0.0, 0.5];
         /// Library frame border colour.
         border = "Border", [0.12, 0.85, 0.75];
@@ -245,11 +287,12 @@ style! {
 
     /// Current-track sidebar component colours.
     sidebar: Sidebar = "Sidebar" {
-        /// Lyrics text colour.
+        /// Lyrics text colour: the line being sung. The other lines are
+        /// drawn in darker shades of it.
         lyrics_text = "Lyrics text", [0.0, 0.0, 1.0];
-        /// Lyrics timestamp colour.
+        /// Lyrics timestamp colour, for the lines not being sung.
         lyrics_timestamp = "Lyrics timestamp", [0.0, 0.0, 0.5];
-        /// Similar-songs text colour.
+        /// Similar-songs text colour: the titles of the similar songs.
         similar_text = "Similar songs text", [0.0, 0.0, 1.0];
         /// Lyrics panel frame border colour.
         lyrics_border = "Lyrics border", [0.55, 0.85, 0.75];
@@ -261,15 +304,16 @@ style! {
 
     /// Now-playing bar and scrub bar colours.
     now_playing: NowPlaying = "Now playing" {
-        /// Now-playing text colour.
+        /// Now-playing text colour: the transport buttons.
         text = "Text", [0.0, 0.0, 1.0];
-        /// Track name colour.
+        /// Track name colour. Unused: the bar always shows the playing
+        /// track, in `track_name_playing`.
         track_name = "Track name", [0.0, 0.0, 1.0];
-        /// Playing-track highlight colour.
+        /// The playing track's title.
         track_name_playing = "Track name (playing)", [0.55, 0.70, 1.0];
-        /// Duration colour.
-        duration = "Duration", [0.0, 0.0, 0.5];
-        /// Now-playing frame border colour.
+        /// The position and duration beside the scrub bar.
+        duration = "Duration", [0.0, 0.0, 1.0];
+        /// Now-playing frame border colour. Unused: the bar has no frame.
         border = "Border", [0.75, 0.80, 0.70];
     }
 
@@ -277,8 +321,8 @@ style! {
     panels: Panels = "Panels" {
         /// Panel frame border colour.
         border = "Border", [0.30, 0.75, 0.80];
-        /// Search input highlight colour.
-        search_highlight = "Search highlight", [0.55, 0.70, 1.0];
+        /// The search input's prompt and cursor.
+        search_highlight = "Search highlight", [0.30, 0.75, 0.80];
     }
 }
 

@@ -47,11 +47,11 @@ pub(crate) fn test_app() -> TestApp {
         dir.join("config.toml"),
         logic,
         receivers,
-        dir.join("album-art-cache"),
+        Some(dir.join("album-art-cache")),
         LogBuffer::new(),
     );
     app.logic.set_has_loaded_all_tracks(true);
-    app.config.shared.layout.shared.sidebar.enabled = false;
+    app.config.sidebar_mut().enabled = false;
 
     TestApp {
         app,

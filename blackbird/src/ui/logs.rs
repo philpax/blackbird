@@ -1,18 +1,17 @@
-use blackbird_client_shared::style as shared_style;
 use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{app::App, input::Handled, keys::Action, log_buffer::LogBuffer};
 
 use super::{
-    ToColor,
-    list_view::{ListLook, ListView, ScrollbarColors},
+    dim_message, framed_block,
+    list_view::{ListLook, ListView},
+    palette::Palette,
 };
 
 /// The display width of the log target column.
@@ -43,36 +42,28 @@ impl LogsState {
 pub fn draw(
     frame: &mut Frame,
     logs: &mut LogsState,
-    style: &shared_style::Style,
+    palette: &Palette,
     mouse: Option<(u16, u16)>,
     area: Rect,
     list: Rect,
 ) {
     let entries = logs.log_buffer.entries();
 
-    let block = Block::default()
-        .title(format!(" Logs ({}) ", entries.len()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(style.panels.border().to_color()));
+    let colors = &palette.colors;
+    let block = framed_block(&format!(" Logs ({}) ", entries.len()), colors.panels.border);
     frame.render_widget(block, area);
 
     if entries.is_empty() {
-        let empty = ratatui::widgets::Paragraph::new("No log entries")
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(empty, list);
+        frame.render_widget(dim_message("No log entries", palette), list);
         return;
     }
 
-    let text_color = style.general.text().to_color();
-    let track_duration_color = style.library.track_duration().to_color();
+    let text_color = colors.general.text;
+    let dim = colors.general.dim;
     let selected_style = Style::default()
-        .bg(style.library.track_name_hovered().to_color())
+        .bg(colors.library.track_name_hovered)
         .add_modifier(Modifier::BOLD);
-    let look = ListLook {
-        mouse,
-        focused: true,
-        scrollbar: ScrollbarColors::from_style(style),
-    };
+    let look = ListLook::new(palette, mouse, true);
 
     logs.list.draw(frame, list, entries.len(), look, |row| {
         let entry = &entries[row.index];
@@ -82,7 +73,7 @@ pub fn draw(
             tracing::Level::WARN => ("WRN", Color::Yellow),
             tracing::Level::INFO => ("INF", Color::Cyan),
             tracing::Level::DEBUG => ("DBG", Color::Green),
-            tracing::Level::TRACE => ("TRC", track_duration_color),
+            tracing::Level::TRACE => ("TRC", dim),
         };
         let line = Line::from(vec![
             Span::styled(
@@ -92,10 +83,7 @@ pub fn draw(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(
-                shorten_target(&entry.target),
-                Style::default().fg(track_duration_color),
-            ),
+            Span::styled(shorten_target(&entry.target), Style::default().fg(dim)),
             Span::raw(" "),
             Span::styled(entry.message.clone(), Style::default().fg(text_color)),
         ]);

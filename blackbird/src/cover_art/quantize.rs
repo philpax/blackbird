@@ -21,11 +21,6 @@ impl ArtColorGrid {
         }
     }
 
-    /// The number of rows in the grid.
-    pub fn rows(&self) -> usize {
-        self.colors.len()
-    }
-
     /// The number of columns in the grid.
     pub fn cols(&self) -> usize {
         self.colors.first().map_or(0, Vec::len)

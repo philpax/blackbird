@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
-use blackbird_client_shared::{cover_art_cache::Resolution, style::HeartState};
-use blackbird_core::{PlaybackMode, PlaybackState};
+use blackbird_client_shared::style::HeartState;
+use blackbird_core::{PlaybackMode, PlaybackState, blackbird_state::CoverArtId};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -13,12 +13,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
-use ratatui_image::Image;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 
-use super::{ToColor, frame_layout::Target, heart_to_tui, string_to_color};
+use super::{art::Thumbnail, frame_layout::Target, heart_to_tui, palette::Palette};
 
 /// The frames of the loading spinner.
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -125,18 +124,6 @@ impl NowPlayingLayout {
 /// Draws the now-playing bar. `layout` is `None` when nothing is playing,
 /// which shows the idle bar instead.
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPlayingLayout>) {
-    // Extract style colors upfront to avoid borrow conflicts.
-    let text_color = app.config.shared.style.general.text().to_color();
-    let album_color = app.config.shared.style.library.album().to_color();
-    let track_name_playing_color = app
-        .config
-        .shared
-        .style
-        .library
-        .track_name_playing()
-        .to_color();
-    let track_duration_color = app.config.shared.style.library.track_duration().to_color();
-
     let loading = loading_indicator(app);
     if loading.is_some() {
         app.request_render_animation(SPINNER_INTERVAL);
@@ -147,10 +134,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
         return;
     };
 
-    // -- Album art as 4 coloured quadrants --
     draw_album_art(frame, app, np.album_art, tdd.cover_art_id.as_ref());
 
-    // -- Track info --
+    let colors = &app.palette.colors;
     let album_starred = app
         .logic
         .library()
@@ -163,49 +149,36 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
 
     let (track_heart, track_heart_style) = heart_to_tui(
         HeartState::from_interaction(tdd.starred, track_heart_hovered),
-        track_duration_color,
+        colors.general.dim,
     );
     let (album_heart, album_heart_style) = heart_to_tui(
         HeartState::from_interaction(album_starred, album_heart_hovered),
-        track_duration_color,
+        colors.general.dim,
     );
 
-    let artist_display = if let Some(ref track_artist) = tdd.track_artist {
-        if track_artist.as_str() != tdd.album_artist.as_str() {
-            format!("{} ", track_artist)
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
-    let artist_color = tdd
+    // Line 1: heart, the track artist if it isn't the album's, and the title.
+    let mut track_spans = vec![Span::styled(track_heart, track_heart_style), Span::raw(" ")];
+    if let Some(track_artist) = tdd
         .track_artist
         .as_ref()
-        .filter(|a| a.as_str() != tdd.album_artist.as_str())
-        .map(|a| string_to_color(a))
-        .unwrap_or(text_color);
-
-    // Line 1: heart [track artist -] track title
-    let mut track_spans = vec![Span::styled(track_heart, track_heart_style), Span::raw(" ")];
-    if !artist_display.is_empty() {
+        .filter(|artist| artist.as_str() != tdd.album_artist.as_str())
+    {
         track_spans.push(Span::styled(
-            artist_display,
-            Style::default().fg(artist_color),
+            format!("{track_artist} "),
+            Style::default().fg(Palette::artist(track_artist, false)),
         ));
     }
     track_spans.push(Span::styled(
         tdd.track_title.to_string(),
         Style::default()
-            .fg(track_name_playing_color)
+            .fg(colors.now_playing.track_name_playing)
             .add_modifier(Modifier::BOLD),
     ));
 
     if let Some(play_count) = tdd.play_count {
         track_spans.push(Span::styled(
             format!(" {play_count}"),
-            Style::default().fg(app.config.shared.style.library.track_number().to_color()),
+            Style::default().fg(colors.library.track_number),
         ));
     }
 
@@ -213,11 +186,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, layout: Option<&NowPla
     let album_spans = vec![
         Span::styled(album_heart, album_heart_style),
         Span::raw(" "),
-        Span::styled(tdd.album_name.to_string(), Style::default().fg(album_color)),
-        Span::styled(" by ", Style::default().fg(track_duration_color)),
+        Span::styled(
+            tdd.album_name.to_string(),
+            Style::default().fg(colors.library.album),
+        ),
+        Span::styled(" by ", Style::default().fg(colors.general.dim)),
         Span::styled(
             tdd.album_artist.to_string(),
-            Style::default().fg(string_to_color(&tdd.album_artist)),
+            Style::default().fg(Palette::artist(&tdd.album_artist, false)),
         ),
     ];
 
@@ -239,21 +215,21 @@ fn loading_indicator(app: &App) -> Option<Span<'static>> {
     let spinner = SPINNER_FRAMES[frame % SPINNER_FRAMES.len()];
     Some(Span::styled(
         format!("{spinner} loading"),
-        Style::default().fg(app.config.shared.style.library.track_duration().to_color()),
+        Style::default().fg(app.palette.colors.general.dim),
     ))
 }
 
 /// Draws the bar while nothing is loaded: the name, the library's status,
 /// and the loading indicator while the first track loads.
 fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'static>>) {
-    let style = &app.config.shared.style;
+    let colors = &app.palette.colors;
     let track_count = app.logic.library().track_count();
     let has_loaded = app.logic.has_loaded_all_tracks();
 
     let mut title = vec![Span::styled(
         " blackbird",
         Style::default()
-            .fg(style.library.track_name_playing().to_color())
+            .fg(colors.library.track_name_playing)
             .add_modifier(Modifier::BOLD),
     )];
     if let Some(loading) = loading {
@@ -266,53 +242,30 @@ fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'sta
     if has_loaded {
         lines.push(Line::from(Span::styled(
             format!(" {track_count} tracks loaded"),
-            Style::default().fg(style.library.track_duration().to_color()),
+            Style::default().fg(colors.general.dim),
         )));
     } else if track_count > 0 {
         lines.push(Line::from(Span::styled(
             format!(" {track_count} tracks loaded, scanning..."),
-            Style::default().fg(style.library.track_duration().to_color()),
+            Style::default().fg(colors.general.dim),
         )));
     }
     let paragraph = Paragraph::new(lines);
     frame.render_widget(paragraph, area);
 }
 
-fn draw_album_art(
-    frame: &mut Frame,
-    app: &mut App,
-    area: Rect,
-    cover_art_id: Option<&blackbird_core::blackbird_state::CoverArtId>,
-) {
+fn draw_album_art(frame: &mut Frame, app: &mut App, area: Rect, cover_art_id: Option<&CoverArtId>) {
     let thumbnail = super::layout::ArtColumn::thumbnail();
-    // Center vertically.
-    let top_y = area.y + (area.height.saturating_sub(thumbnail.rows)) / 2;
-
     if area.height < 1 || area.width < 6 {
         return;
     }
-
-    let protocol =
-        app.cover_art_cache
-            .protocol(cover_art_id, Resolution::Library, thumbnail.size());
-
-    if let Some(ref protocol) = protocol {
-        // Graphics protocol available — render the actual image.
-        let art_rect = thumbnail.rect(area, top_y);
-        frame.render_widget(Clear, art_rect);
-        frame.render_widget(Image::new(protocol), art_rect);
-        return;
-    }
-
-    // Fall back to the existing 4×4 half-block rendering.
-    let left_x = area.x + thumbnail.left_margin;
-    let art = app.cover_art_cache.thumbnail_colors(cover_art_id);
-    for term_row in 0..thumbnail.rows.min(area.height) {
-        let top = (term_row * 2) as usize;
-        let spans = super::art_row_spans(&art, top, top + 1);
-        let row_rect = Rect::new(left_x, top_y + term_row, thumbnail.cols, 1);
-        frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
-    }
+    let top_y = area.y + (area.height.saturating_sub(thumbnail.rows)) / 2;
+    Thumbnail::new(&mut app.cover_art_cache, cover_art_id).draw(
+        frame,
+        thumbnail.rect(area, top_y),
+        0,
+        app.palette.colors.general.background,
+    );
 }
 
 /// Draws the transport buttons, with the playback mode below them, and the
@@ -323,15 +276,15 @@ fn draw_transport(
     np: &NowPlayingLayout,
     loading: Option<Span<'static>>,
 ) {
-    let style = &app.config.shared.style;
+    let colors = &app.palette.colors;
     let is_playing = app.logic.get_playback_state() == PlaybackState::Playing;
     let mode = app.logic.get_playback_mode();
-    let text = Style::default().fg(style.general.text().to_color());
+    let text = Style::default().fg(colors.now_playing.text);
     let play = Style::default()
         .fg(if is_playing {
-            style.library.track_name_playing().to_color()
+            colors.library.track_name_playing
         } else {
-            style.library.track_name_hovered().to_color()
+            colors.library.track_name_hovered
         })
         .add_modifier(Modifier::BOLD);
 
@@ -354,7 +307,7 @@ fn draw_transport(
     }
     mode_spans.push(Span::styled(
         format!("[{mode}]"),
-        Style::default().fg(style.library.track_duration().to_color()),
+        Style::default().fg(colors.general.dim),
     ));
     let mode_line = Line::from(mode_spans);
 
@@ -392,17 +345,14 @@ pub fn playback_mode_dropdown_rect(transport: Rect, now_playing: Rect) -> Rect {
 
 /// Draws the playback mode dropdown overlay.
 pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
-    let style = &app.config.shared.style;
+    let colors = &app.palette.colors;
+    let background = colors.general.background;
     let hovered_target = app.hovered_target();
     let current_mode = app.logic.get_playback_mode();
 
     frame.render_widget(Clear, rect);
 
-    let block = Block::bordered().style(
-        Style::default()
-            .fg(style.general.text().to_color())
-            .bg(super::effective_bg(&app.config)),
-    );
+    let block = Block::bordered().style(Style::default().fg(colors.general.text).bg(background));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -424,16 +374,15 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, rect: Rect) {
         let hovered = hovered_target == Some(Target::DropdownItem(i));
 
         let fg = if is_current {
-            style.library.track_name_playing().to_color()
+            colors.library.track_name_playing
         } else if hovered {
-            style.general.text().to_color()
+            colors.general.text
         } else {
-            style.library.track_duration().to_color()
+            colors.general.dim
         };
 
         frame.render_widget(
-            Paragraph::new(label)
-                .style(Style::default().fg(fg).bg(super::effective_bg(&app.config))),
+            Paragraph::new(label).style(Style::default().fg(fg).bg(background)),
             row_rect,
         );
     }

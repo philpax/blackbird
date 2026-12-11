@@ -22,13 +22,69 @@ use blackbird_core::{CoverArt, Logic, blackbird_state::CoverArtId};
 
 use crate::thread_pool::ThreadPool;
 
-/// How long an id must have been demanded before a library-res fetch is
-/// issued, debouncing fetch storms while scrolling quickly.
-const TIME_BEFORE_LOAD_ATTEMPT: Duration = Duration::from_millis(100);
 const LOW_RES_CACHE_SIZE: u32 = 16;
 
-/// How long a higher-resolution slot can go undemanded before being dropped.
-const RESOLUTION_STALE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How the cache trades memory and server requests for responsiveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tunables {
+    /// The most entries kept in memory.
+    pub max_cache_size: usize,
+    /// How long an entry can go undemanded before it may be evicted.
+    pub cache_entry_timeout: Duration,
+    /// How long a library or full-resolution slot can go undemanded before
+    /// being dropped.
+    pub resolution_stale_timeout: Duration,
+    /// How long an id must have been demanded before a library-res fetch is
+    /// issued, debouncing fetch storms while scrolling quickly.
+    pub load_debounce: Duration,
+}
+
+impl Tunables {
+    /// Keeps up to `max_cache_size` entries, each for `cache_entry_timeout`
+    /// after it was last demanded, with the default slot timeout and fetch
+    /// debounce.
+    pub const fn new(max_cache_size: usize, cache_entry_timeout: Duration) -> Self {
+        Self {
+            max_cache_size,
+            cache_entry_timeout,
+            resolution_stale_timeout: Duration::from_secs(30),
+            load_debounce: Duration::from_millis(100),
+        }
+    }
+}
+
+/// The disk-cache directory couldn't be created.
+#[derive(Debug)]
+pub struct CacheDirError {
+    pub path: PathBuf,
+    pub source: std::io::Error,
+}
+
+impl std::fmt::Display for CacheDirError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "create the cover art cache directory {}: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for CacheDirError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Creates `path` (normally [`blackbird_shared::paths::album_art_cache_dir`])
+/// for the cache's on-disk thumbnails, returning it.
+pub fn create_disk_cache_dir(path: PathBuf) -> Result<PathBuf, CacheDirError> {
+    match std::fs::create_dir_all(&path) {
+        Ok(()) => Ok(path),
+        Err(source) => Err(CacheDirError { path, source }),
+    }
+}
 
 /// Resolution requested from the server for library-size art (thumbnails, BelowAlbum grids).
 pub const LIBRARY_ART_SIZE: usize = 128;
@@ -240,13 +296,10 @@ impl<T> CacheEntry<T> {
 pub struct CoverArtCache<T: ClientData> {
     cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
     cache: HashMap<CoverArtId, CacheEntry<T>>,
-    cache_dir: PathBuf,
-    max_cache_size: usize,
-    cache_entry_timeout: Duration,
-    /// How long a library/full slot can go undemanded before being dropped.
-    resolution_stale_timeout: Duration,
-    /// How long an id must be demanded before a library-res fetch is issued.
-    load_debounce: Duration,
+    /// The directory of the on-disk thumbnails, or `None` when it couldn't
+    /// be created, which leaves the art cached in memory only.
+    cache_dir: Option<PathBuf>,
+    tunables: Tunables,
     /// The art demanded by the frontend's most recent frame, rebuilt by `get`
     /// calls after each `begin_frame`. Persists between frames, so a lazily
     /// redrawing frontend's visible art stays demanded while it isn't drawing.
@@ -264,28 +317,20 @@ pub struct CoverArtCache<T: ClientData> {
 }
 
 impl<T: ClientData> CoverArtCache<T> {
-    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`
-    /// (normally [`blackbird_shared::paths::album_art_cache_dir`]), creating
-    /// the directory if needed, and writes them from `pool`.
+    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`, a
+    /// directory from [`create_disk_cache_dir`], and writes them from
+    /// `pool`. Without a directory, art is cached in memory only.
     pub fn new(
         cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
-        cache_dir: PathBuf,
-        max_cache_size: usize,
-        cache_entry_timeout: Duration,
+        cache_dir: Option<PathBuf>,
+        tunables: Tunables,
         pool: ThreadPool,
     ) -> Self {
-        if let Err(e) = std::fs::create_dir_all(&cache_dir) {
-            panic!("Failed to create cache directory: {e}");
-        }
-
         Self {
             cover_art_loaded_rx,
             cache: HashMap::new(),
             cache_dir,
-            max_cache_size,
-            cache_entry_timeout,
-            resolution_stale_timeout: RESOLUTION_STALE_TIMEOUT,
-            load_debounce: TIME_BEFORE_LOAD_ATTEMPT,
+            tunables,
             frame_demand: HashMap::new(),
             prefetcher: BackgroundPrefetcher::new(),
             pool,
@@ -404,7 +449,10 @@ impl<T: ClientData> CoverArtCache<T> {
             upgraded.push((incoming.cover_art_id.clone(), resolution));
 
             // Save a low-res version to disk cache for future use.
-            let cache_path = disk_cache_path(&self.cache_dir, &incoming.cover_art_id);
+            let Some(cache_dir) = &self.cache_dir else {
+                continue;
+            };
+            let cache_path = disk_cache_path(cache_dir, &incoming.cover_art_id);
             if !cache_path.exists()
                 && self
                     .disk_writes_issued
@@ -454,7 +502,8 @@ impl<T: ClientData> CoverArtCache<T> {
 
             // Load the disk-cached low-res thumbnail if the slot is empty.
             if entry.low_res.is_none()
-                && let Some(low_res_data) = load_from_disk_cache(&self.cache_dir, id)
+                && let Some(cache_dir) = &self.cache_dir
+                && let Some(low_res_data) = load_from_disk_cache(cache_dir, id)
             {
                 let client_data = T::from_image_data(&low_res_data, id, Resolution::Low);
                 entry.low_res = Some(ImageData {
@@ -486,7 +535,7 @@ impl<T: ClientData> CoverArtCache<T> {
             if demand.resolutions.contains(Resolution::Library)
                 && entry.library_res.is_none()
                 && !entry.loading.contains(&Resolution::Library)
-                && entry.first_demanded.elapsed() > self.load_debounce
+                && entry.first_demanded.elapsed() > self.tunables.load_debounce
             {
                 source.request_cover_art(id, Some(LIBRARY_ART_SIZE));
                 entry.loading.insert(Resolution::Library);
@@ -505,12 +554,12 @@ impl<T: ClientData> CoverArtCache<T> {
         // Degrade higher-resolution slots whose demand has lapsed.
         for entry in self.cache.values_mut() {
             if let Some(ref slot) = entry.full_res
-                && slot.last_demanded.elapsed() > self.resolution_stale_timeout
+                && slot.last_demanded.elapsed() > self.tunables.resolution_stale_timeout
             {
                 entry.full_res = None;
             }
             if let Some(ref slot) = entry.library_res
-                && slot.last_demanded.elapsed() > self.resolution_stale_timeout
+                && slot.last_demanded.elapsed() > self.tunables.resolution_stale_timeout
             {
                 entry.library_res = None;
             }
@@ -544,7 +593,7 @@ impl<T: ClientData> CoverArtCache<T> {
         // warm for scrolling back.
         let mut removal_candidates = HashSet::new();
         for (cover_art_id, cache_entry) in self.cache.iter() {
-            if cache_entry.last_demanded.elapsed() > self.cache_entry_timeout {
+            if cache_entry.last_demanded.elapsed() > self.tunables.cache_entry_timeout {
                 tracing::debug!(
                     "Forgetting cover art for {cover_art_id} from cache due to timeout"
                 );
@@ -559,7 +608,7 @@ impl<T: ClientData> CoverArtCache<T> {
         let overage = self
             .cache
             .len()
-            .saturating_sub(self.max_cache_size)
+            .saturating_sub(self.tunables.max_cache_size)
             .saturating_sub(removal_candidates.len());
         if overage > 0 {
             tracing::debug!("Cache overage: {overage} entries need to be evicted");
@@ -615,7 +664,11 @@ impl<T: ClientData> CoverArtCache<T> {
 
     /// Populate the background prefetch queue with cover art IDs, filtering
     /// out any that already exist in the on-disk cache or in-memory cache.
+    /// The prefetch fills the disk cache, so without one there is none.
     pub fn populate_prefetch_queue(&mut self, cover_art_ids: Vec<CoverArtId>) {
+        let Some(cache_dir) = &self.cache_dir else {
+            return;
+        };
         let ids: Vec<CoverArtId> = cover_art_ids
             .into_iter()
             .filter(|id| {
@@ -624,7 +677,7 @@ impl<T: ClientData> CoverArtCache<T> {
                     return false;
                 }
                 // Skip IDs already in the on-disk cache.
-                !disk_cache_path(&self.cache_dir, id).exists()
+                !disk_cache_path(cache_dir, id).exists()
             })
             .collect();
         self.prefetcher.populate(ids);
@@ -819,16 +872,20 @@ mod tests {
         max_cache_size: usize,
         cache_entry_timeout: Duration,
     ) -> (CoverArtCache<TestData>, mpsc::Sender<CoverArt>, TestDir) {
+        test_cache_with(Tunables {
+            load_debounce: Duration::ZERO,
+            ..Tunables::new(max_cache_size, cache_entry_timeout)
+        })
+    }
+
+    /// Creates a cache with `tunables` and its own disk-cache directory.
+    fn test_cache_with(
+        tunables: Tunables,
+    ) -> (CoverArtCache<TestData>, mpsc::Sender<CoverArt>, TestDir) {
         let (tx, rx) = mpsc::channel();
         let dir = TestDir::new();
-        let mut cache = CoverArtCache::new(
-            rx,
-            dir.to_path_buf(),
-            max_cache_size,
-            cache_entry_timeout,
-            ThreadPool::new(1),
-        );
-        cache.load_debounce = Duration::ZERO;
+        let cache_dir = create_disk_cache_dir(dir.to_path_buf()).unwrap();
+        let cache = CoverArtCache::new(rx, Some(cache_dir), tunables, ThreadPool::new(1));
         (cache, tx, dir)
     }
 
@@ -893,8 +950,10 @@ mod tests {
     /// for longer than the debounce before the request is issued.
     #[test]
     fn test_library_fetch_debounced() {
-        let (mut cache, _tx, _dir) = test_cache(10, LONG);
-        cache.load_debounce = Duration::from_millis(30);
+        let (mut cache, _tx, _dir) = test_cache_with(Tunables {
+            load_debounce: Duration::from_millis(30),
+            ..Tunables::new(10, LONG)
+        });
         let source = MockSource::default();
         let a = id("a");
 
@@ -915,8 +974,10 @@ mod tests {
     /// imply a library-res fetch.
     #[test]
     fn test_full_res_fetch_immediate_and_independent() {
-        let (mut cache, _tx, _dir) = test_cache(10, LONG);
-        cache.load_debounce = Duration::from_secs(3600);
+        let (mut cache, _tx, _dir) = test_cache_with(Tunables {
+            load_debounce: Duration::from_secs(3600),
+            ..Tunables::new(10, LONG)
+        });
         let source = MockSource::default();
         let a = id("a");
 
@@ -1092,8 +1153,11 @@ mod tests {
     /// demanded, while the still-demanded entry survives.
     #[test]
     fn test_resolution_degrades_when_undemanded() {
-        let (mut cache, tx, _dir) = test_cache(10, LONG);
-        cache.resolution_stale_timeout = Duration::from_millis(30);
+        let (mut cache, tx, _dir) = test_cache_with(Tunables {
+            resolution_stale_timeout: Duration::from_millis(30),
+            load_debounce: Duration::ZERO,
+            ..Tunables::new(10, LONG)
+        });
         let source = MockSource::default();
         let a = id("a");
 
@@ -1118,8 +1182,11 @@ mod tests {
     /// its fallback.
     #[test]
     fn test_higher_demand_covers_lower_slots() {
-        let (mut cache, tx, _dir) = test_cache(10, LONG);
-        cache.resolution_stale_timeout = Duration::from_millis(30);
+        let (mut cache, tx, _dir) = test_cache_with(Tunables {
+            resolution_stale_timeout: Duration::from_millis(30),
+            load_debounce: Duration::ZERO,
+            ..Tunables::new(10, LONG)
+        });
         let source = MockSource::default();
         let a = id("a");
 
@@ -1171,7 +1238,11 @@ mod tests {
         let (mut cache, _tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
-        std::fs::write(disk_cache_path(&cache.cache_dir, &a), [9, 9, 9]).unwrap();
+        std::fs::write(
+            disk_cache_path(cache.cache_dir.as_ref().unwrap(), &a),
+            [9, 9, 9],
+        )
+        .unwrap();
 
         cache.begin_frame();
         assert!(

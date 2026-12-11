@@ -1,22 +1,40 @@
+//! The settings panel: every editable setting, grouped in sections.
+//!
+//! Each row is a [`Field`]: a label, how its value is edited (its
+//! [`Kind`]), the config value it reads and writes, and whether a change
+//! needs the library reloaded from the server. A field's default is the
+//! value in `Config::default()`, so it is stated once, by the config's
+//! `Default` impls. A [`Section`] is a list of fields, and resetting a
+//! section resets exactly those fields.
+
+use std::{str::FromStr, sync::LazyLock};
+
 use blackbird_client_shared::{
-    config::{AlbumArtStyle, EnumerableEnum, Layout, Playback, SidebarComponent, SidebarPosition},
-    style as shared_style,
+    Direction,
+    config::{AlbumArtStyle, EnumerableEnum, SidebarComponent, SidebarPosition, SidebarSettings},
+    cycle,
+    style::{self as shared_style, FieldInfo},
 };
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, List, ListItem, ListState},
+    widgets::{List, ListItem, ListState},
 };
 
 use crate::{
     app::{App, FocusedPanel},
+    config::Config,
     input::Handled,
-    keys::Action,
+    keys::{Action, SettingsEditMode},
 };
 
-use super::{ToColor, frame_layout::ListRows};
+use super::{
+    frame_layout::ListRows,
+    framed_block,
+    palette::{Palette, hsv_color},
+};
 
 /// What handling an action did, for the caller to apply its side effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,11 +42,428 @@ pub(crate) enum SettingsOutcome {
     /// The panel asked to close.
     Close,
     /// The config may have been edited (in memory); `server_changed` is set
-    /// when a server setting was committed, which needs a library reload.
+    /// when a server setting changed, which needs a library reload.
     Edited { server_changed: bool },
 }
 
-/// Which HSV component is being edited in the color picker.
+impl SettingsOutcome {
+    const UNCHANGED: Self = Self::Edited {
+        server_changed: false,
+    };
+}
+
+/// The default config, which every field's default comes from.
+static DEFAULTS: LazyLock<Config> = LazyLock::new(Config::default);
+
+/// A config value that a field reads and writes.
+struct Access<T: 'static> {
+    get: fn(&Config) -> &T,
+    get_mut: fn(&mut Config) -> &mut T,
+}
+
+impl<T: Clone + PartialEq> Access<T> {
+    fn get<'a>(&self, config: &'a Config) -> &'a T {
+        (self.get)(config)
+    }
+
+    fn set(&self, config: &mut Config, value: T) {
+        *(self.get_mut)(config) = value;
+    }
+
+    fn default(&self) -> &'static T {
+        (self.get)(&DEFAULTS)
+    }
+
+    fn is_default(&self, config: &Config) -> bool {
+        self.get(config) == self.default()
+    }
+
+    fn reset(&self, config: &mut Config) {
+        self.set(config, self.default().clone());
+    }
+}
+
+/// The [`Access`] of the config value at a field path, such as
+/// `access!(shared.server.username)`.
+macro_rules! access {
+    ($($path:ident).+) => {
+        Access {
+            get: |config| &config.$($path).+,
+            get_mut: |config| &mut config.$($path).+,
+        }
+    };
+}
+
+/// A number type a number field can hold.
+trait Number: Copy + PartialOrd + FromStr + 'static {
+    /// The value as the row shows it, and as editing starts from.
+    fn format(self) -> String;
+}
+
+impl Number for usize {
+    fn format(self) -> String {
+        self.to_string()
+    }
+}
+
+impl Number for u64 {
+    fn format(self) -> String {
+        self.to_string()
+    }
+}
+
+impl Number for f32 {
+    fn format(self) -> String {
+        format!("{self:.1}")
+    }
+}
+
+/// A number field, whose value is clamped to `min..=max`.
+struct NumberField<T: 'static> {
+    access: Access<T>,
+    min: T,
+    max: T,
+}
+
+/// Typed text that isn't a number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InvalidNumber {
+    min: String,
+    max: String,
+}
+
+impl std::fmt::Display for InvalidNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "enter a number from {} to {}", self.min, self.max)
+    }
+}
+
+impl std::error::Error for InvalidNumber {}
+
+/// A number field of any [`Number`] type.
+trait NumberSetting {
+    fn text(&self, config: &Config) -> String;
+    /// Sets the value from typed text, clamped to the field's range.
+    fn commit(&self, config: &mut Config, text: &str) -> Result<(), InvalidNumber>;
+    fn is_default(&self, config: &Config) -> bool;
+    fn reset(&self, config: &mut Config);
+}
+
+impl<T: Number> NumberSetting for NumberField<T> {
+    fn text(&self, config: &Config) -> String {
+        self.access.get(config).format()
+    }
+
+    fn commit(&self, config: &mut Config, text: &str) -> Result<(), InvalidNumber> {
+        let value = text.trim().parse::<T>().map_err(|_| InvalidNumber {
+            min: self.min.format(),
+            max: self.max.format(),
+        })?;
+        let clamped = if value < self.min {
+            self.min
+        } else if value > self.max {
+            self.max
+        } else {
+            value
+        };
+        self.access.set(config, clamped);
+        Ok(())
+    }
+
+    fn is_default(&self, config: &Config) -> bool {
+        self.access.is_default(config)
+    }
+
+    fn reset(&self, config: &mut Config) {
+        self.access.reset(config);
+    }
+}
+
+/// A field that cycles through the variants of an [`EnumerableEnum`].
+struct ChoiceField<T: 'static> {
+    access: Access<T>,
+}
+
+/// A choice field of any [`EnumerableEnum`] type.
+trait ChoiceSetting {
+    fn text(&self, config: &Config) -> &'static str;
+    fn cycle(&self, config: &mut Config);
+    fn is_default(&self, config: &Config) -> bool;
+    fn reset(&self, config: &mut Config);
+}
+
+impl<T: EnumerableEnum> ChoiceSetting for ChoiceField<T> {
+    fn text(&self, config: &Config) -> &'static str {
+        self.access.get(config).as_str()
+    }
+
+    fn cycle(&self, config: &mut Config) {
+        let next = cycle(T::ALL, *self.access.get(config), Direction::Forward);
+        self.access.set(config, next);
+    }
+
+    fn is_default(&self, config: &Config) -> bool {
+        self.access.is_default(config)
+    }
+
+    fn reset(&self, config: &mut Config) {
+        self.access.reset(config);
+    }
+}
+
+/// How a field's value is shown and edited.
+enum Kind {
+    /// Toggled by activating the row.
+    Toggle(Access<bool>),
+    /// Typed; a password is shown masked.
+    Text {
+        access: Access<String>,
+        password: bool,
+    },
+    /// Typed, and clamped to a range.
+    Number(Box<dyn NumberSetting + Send + Sync>),
+    /// Cycled by activating the row.
+    Choice(Box<dyn ChoiceSetting + Send + Sync>),
+    /// A style colour, adjusted one HSV component at a time.
+    Color(&'static FieldInfo),
+    /// The sidebar's components, reordered, added, and removed in place.
+    Components,
+}
+
+/// One setting. See the module documentation.
+struct Field {
+    label: &'static str,
+    kind: Kind,
+    /// Whether a change needs the library reloaded from the server.
+    reloads: bool,
+}
+
+impl Field {
+    fn new(label: &'static str, kind: Kind) -> Self {
+        Self {
+            label,
+            kind,
+            reloads: false,
+        }
+    }
+
+    /// The field, marked as needing a library reload when it changes.
+    fn reloading(self) -> Self {
+        Self {
+            reloads: true,
+            ..self
+        }
+    }
+
+    fn toggle(label: &'static str, access: Access<bool>) -> Self {
+        Self::new(label, Kind::Toggle(access))
+    }
+
+    fn text(label: &'static str, access: Access<String>) -> Self {
+        Self::new(
+            label,
+            Kind::Text {
+                access,
+                password: false,
+            },
+        )
+    }
+
+    fn number<T: Number + Send + Sync>(
+        label: &'static str,
+        access: Access<T>,
+        min: T,
+        max: T,
+    ) -> Self {
+        Self::new(
+            label,
+            Kind::Number(Box::new(NumberField { access, min, max })),
+        )
+    }
+
+    fn choice<T: EnumerableEnum + Send + Sync>(label: &'static str, access: Access<T>) -> Self {
+        Self::new(label, Kind::Choice(Box::new(ChoiceField { access })))
+    }
+
+    fn is_default(&self, config: &Config) -> bool {
+        match &self.kind {
+            Kind::Toggle(access) => access.is_default(config),
+            Kind::Text { access, .. } => access.is_default(config),
+            Kind::Number(number) => number.is_default(config),
+            Kind::Choice(choice) => choice.is_default(config),
+            Kind::Color(field) => field.is_default(config.style()),
+            Kind::Components => config.sidebar().components() == DEFAULTS.sidebar().components(),
+        }
+    }
+
+    fn reset(&self, config: &mut Config) {
+        match &self.kind {
+            Kind::Toggle(access) => access.reset(config),
+            Kind::Text { access, .. } => access.reset(config),
+            Kind::Number(number) => number.reset(config),
+            Kind::Choice(choice) => choice.reset(config),
+            Kind::Color(field) => field.reset(config.style_mut()),
+            Kind::Components => config
+                .sidebar_mut()
+                .set_components(DEFAULTS.sidebar().components().to_vec()),
+        }
+    }
+
+    /// The value as typed text, for the fields that are typed.
+    fn typed_text(&self, config: &Config) -> Option<String> {
+        match &self.kind {
+            Kind::Text { access, .. } => Some(access.get(config).clone()),
+            Kind::Number(number) => Some(number.text(config)),
+            Kind::Toggle(_) | Kind::Choice(_) | Kind::Color(_) | Kind::Components => None,
+        }
+    }
+}
+
+/// A titled group of fields.
+struct Section {
+    title: &'static str,
+    fields: Vec<Field>,
+}
+
+impl Section {
+    /// Resets every field of the section, returning whether a field that
+    /// needs a library reload changed.
+    fn reset(&self, config: &mut Config) -> bool {
+        let mut reload = false;
+        for field in &self.fields {
+            reload |= field.reloads && !field.is_default(config);
+            field.reset(config);
+        }
+        reload
+    }
+}
+
+/// Every section of the settings panel, in display order.
+fn sections() -> Vec<Section> {
+    let mut sections = vec![
+        Section {
+            title: "Server (changes reload library)",
+            fields: vec![
+                Field::text("Base URL", access!(shared.server.base_url)).reloading(),
+                Field::text("Username", access!(shared.server.username)).reloading(),
+                Field::new(
+                    "Password",
+                    Kind::Text {
+                        access: access!(shared.server.password),
+                        password: true,
+                    },
+                )
+                .reloading(),
+                Field::toggle("Transcode", access!(shared.server.transcode)).reloading(),
+            ],
+        },
+        Section {
+            title: "Layout",
+            fields: vec![
+                Field::choice::<AlbumArtStyle>(
+                    "Album art style",
+                    access!(shared.layout.shared.album_art_style),
+                ),
+                Field::number(
+                    "Album spacing",
+                    access!(shared.layout.shared.album_spacing),
+                    0,
+                    10,
+                ),
+                Field::toggle(
+                    "Use terminal background",
+                    access!(shared.layout.use_terminal_background),
+                ),
+                Field::toggle(
+                    "Inline lyrics overlay",
+                    access!(shared.layout.show_inline_lyrics),
+                ),
+                Field::number(
+                    "Scroll multiplier",
+                    access!(shared.layout.shared.scroll_multiplier),
+                    1.0,
+                    200.0,
+                ),
+            ],
+        },
+        Section {
+            title: "Sidebar",
+            fields: vec![
+                Field::toggle(
+                    "Sidebar enabled",
+                    access!(shared.layout.shared.sidebar.enabled),
+                ),
+                Field::choice::<SidebarPosition>(
+                    "Sidebar position",
+                    access!(shared.layout.shared.sidebar.position),
+                ),
+                Field::new("Sidebar components", Kind::Components),
+                Field::number(
+                    "Similar songs count",
+                    access!(shared.layout.shared.sidebar.similar_songs_count),
+                    1,
+                    100,
+                ),
+            ],
+        },
+        Section {
+            title: "Playback",
+            fields: vec![
+                Field::toggle(
+                    "Apply ReplayGain",
+                    access!(shared.playback.apply_replaygain),
+                ),
+                Field::number(
+                    "ReplayGain preamp (dB)",
+                    access!(shared.playback.replaygain_preamp_db),
+                    -12.0,
+                    12.0,
+                ),
+            ],
+        },
+    ];
+    // A section per style group, with a row per colour, straight from the
+    // style metadata.
+    sections.extend(shared_style::GROUPS.iter().map(|group| {
+        Section {
+            title: group.name,
+            fields: group
+                .fields
+                .iter()
+                .map(|field| Field::new(field.label, Kind::Color(field)))
+                .collect(),
+        }
+    }));
+    sections.push(Section {
+        title: "App",
+        fields: vec![Field::number(
+            "Tick rate (ms)",
+            access!(general.tick_rate_ms),
+            10,
+            1000,
+        )],
+    });
+    sections
+}
+
+/// A row of the settings list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// A blank line between sections.
+    Spacer,
+    /// A section's title.
+    Header(usize),
+    /// Field `.1` of section `.0`.
+    Field(usize, usize),
+}
+
+impl Row {
+    fn is_selectable(self) -> bool {
+        matches!(self, Row::Field(..))
+    }
+}
+
+/// Which HSV component of a colour is being adjusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HsvComponent {
     H,
@@ -36,462 +471,129 @@ pub(crate) enum HsvComponent {
     V,
 }
 
-/// Represents one row in the settings list.
-#[derive(Debug, Clone)]
-enum SettingsRow {
-    /// Blank line between sections for visual spacing.
-    SectionSpacer,
-    SectionHeader(&'static str),
-    BoolField {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> bool,
-        set: fn(&mut crate::config::Config, bool),
-        default: fn() -> bool,
-    },
-    StringField {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> String,
-        set: fn(&mut crate::config::Config, String),
-        default: fn() -> String,
-        password: bool,
-    },
-    UsizeField {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> usize,
-        set: fn(&mut crate::config::Config, usize),
-        default: fn() -> usize,
-        min: usize,
-        max: usize,
-    },
-    F32Field {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> f32,
-        set: fn(&mut crate::config::Config, f32),
-        default: fn() -> f32,
-        min: f32,
-        max: f32,
-    },
-    U64Field {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> u64,
-        set: fn(&mut crate::config::Config, u64),
-        default: fn() -> u64,
-        min: u64,
-        max: u64,
-    },
-    EnumField {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> AlbumArtStyle,
-        set: fn(&mut crate::config::Config, AlbumArtStyle),
-        default: fn() -> AlbumArtStyle,
-    },
-    /// Dynamic enum field using index-based get/set with a static variant list.
-    EnumFieldDyn {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> usize,
-        set: fn(&mut crate::config::Config, usize),
-        default: fn() -> usize,
-        variants: &'static [&'static str],
-    },
-    /// An ordered multi-component list with add/remove/reorder editing.
-    ComponentList {
-        label: &'static str,
-        section: Section,
-        get: fn(&crate::config::Config) -> Vec<SidebarComponent>,
-        set: fn(&mut crate::config::Config, Vec<SidebarComponent>),
-        default: fn() -> Vec<SidebarComponent>,
-    },
-    HsvField {
-        field: &'static shared_style::FieldInfo,
-    },
+impl HsvComponent {
+    const ALL: [HsvComponent; 3] = [HsvComponent::H, HsvComponent::S, HsvComponent::V];
+
+    /// The component's index in an HSV triple.
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            HsvComponent::H => "H",
+            HsvComponent::S => "S",
+            HsvComponent::V => "V",
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Section {
-    Server,
-    Layout,
-    Playback,
-    Sidebar,
-    Colors,
-    General,
+/// The edit in progress on the selected row.
+#[derive(Debug, Clone, PartialEq)]
+enum Editing {
+    None,
+    /// Typing into a text or number field; `error` is why the last commit
+    /// was refused.
+    Text {
+        buffer: String,
+        error: Option<String>,
+    },
+    /// Adjusting a colour.
+    Color {
+        component: HsvComponent,
+    },
+    /// Editing the component list. While an item is `armed`, moving slides
+    /// it and deleting removes it.
+    Components {
+        selected: usize,
+        armed: bool,
+    },
 }
 
 pub struct SettingsState {
-    pub selected_index: usize,
-    pub editing: bool,
-    pub edit_buffer: String,
-    pub hsv_component: HsvComponent,
-    /// The in-row selection for the sidebar component list while editing.
-    pub component_list_sel: usize,
-    /// Whether the in-row list item is "armed" (selected for manipulation):
-    /// while armed, MoveUp/Down slide it and DeleteChar removes it.
-    pub component_list_armed: bool,
-    rows: Vec<SettingsRow>,
+    selected_index: usize,
+    editing: Editing,
+    sections: Vec<Section>,
+    rows: Vec<Row>,
 }
 
 impl SettingsState {
     pub fn new() -> Self {
-        let rows = build_rows();
-        // Find the first selectable row (skip spacers and headers).
-        let initial_index = rows
-            .iter()
-            .position(|r| {
-                !matches!(
-                    r,
-                    SettingsRow::SectionSpacer | SettingsRow::SectionHeader(_)
-                )
-            })
-            .unwrap_or(0);
-        Self {
-            selected_index: initial_index,
-            editing: false,
-            edit_buffer: String::new(),
-            hsv_component: HsvComponent::H,
-            component_list_sel: 0,
-            component_list_armed: false,
-            rows,
+        let sections = sections();
+        let mut rows = Vec::new();
+        for (s, section) in sections.iter().enumerate() {
+            if s > 0 {
+                rows.push(Row::Spacer);
+            }
+            rows.push(Row::Header(s));
+            rows.extend((0..section.fields.len()).map(|f| Row::Field(s, f)));
         }
+        let mut state = Self {
+            selected_index: 0,
+            editing: Editing::None,
+            sections,
+            rows,
+        };
+        state.reset();
+        state
     }
 
+    /// Returns to the first field, with nothing being edited.
     pub fn reset(&mut self) {
-        let initial_index = self
+        self.selected_index = self
             .rows
             .iter()
-            .position(|r| {
-                !matches!(
-                    r,
-                    SettingsRow::SectionSpacer | SettingsRow::SectionHeader(_)
-                )
-            })
+            .position(|row| row.is_selectable())
             .unwrap_or(0);
-        self.selected_index = initial_index;
-        self.editing = false;
-        self.edit_buffer.clear();
-        self.hsv_component = HsvComponent::H;
-        self.component_list_sel = 0;
-        self.component_list_armed = false;
+        self.editing = Editing::None;
     }
 
     /// The editing substate of the panel, used to pick the help bar bindings.
-    pub fn edit_mode(&self) -> crate::keys::SettingsEditMode {
-        if !self.editing {
-            return crate::keys::SettingsEditMode::Navigating;
-        }
-        match &self.rows[self.selected_index] {
-            SettingsRow::HsvField { .. } => crate::keys::SettingsEditMode::HsvEdit,
-            SettingsRow::ComponentList { .. } => crate::keys::SettingsEditMode::ComponentList {
-                armed: self.component_list_armed,
-            },
-            _ => crate::keys::SettingsEditMode::TextEdit,
-        }
-    }
-}
-
-fn build_rows() -> Vec<SettingsRow> {
-    let mut rows = vec![
-        // Server section (no spacer before the first section).
-        SettingsRow::SectionHeader("Server (changes reload library)"),
-        SettingsRow::StringField {
-            label: "Base URL",
-            section: Section::Server,
-            get: |c| c.shared.server.base_url.clone(),
-            set: |c, v| c.shared.server.base_url = v,
-            default: || blackbird_shared::config::Server::default().base_url,
-            password: false,
-        },
-        SettingsRow::StringField {
-            label: "Username",
-            section: Section::Server,
-            get: |c| c.shared.server.username.clone(),
-            set: |c, v| c.shared.server.username = v,
-            default: || blackbird_shared::config::Server::default().username,
-            password: false,
-        },
-        SettingsRow::StringField {
-            label: "Password",
-            section: Section::Server,
-            get: |c| c.shared.server.password.clone(),
-            set: |c, v| c.shared.server.password = v,
-            default: || blackbird_shared::config::Server::default().password,
-            password: true,
-        },
-        SettingsRow::BoolField {
-            label: "Transcode",
-            section: Section::Server,
-            get: |c| c.shared.server.transcode,
-            set: |c, v| c.shared.server.transcode = v,
-            default: || blackbird_shared::config::Server::default().transcode,
-        },
-        // Layout section.
-        SettingsRow::SectionSpacer,
-        SettingsRow::SectionHeader("Layout"),
-        SettingsRow::EnumField {
-            label: "Album art style",
-            section: Section::Layout,
-            get: |c| c.shared.layout.shared.album_art_style,
-            set: |c, v| c.shared.layout.shared.album_art_style = v,
-            default: || Layout::default().album_art_style,
-        },
-        SettingsRow::UsizeField {
-            label: "Album spacing",
-            section: Section::Layout,
-            get: |c| c.shared.layout.shared.album_spacing,
-            set: |c, v| c.shared.layout.shared.album_spacing = v,
-            default: || Layout::default().album_spacing,
-            min: 0,
-            max: 10,
-        },
-        SettingsRow::BoolField {
-            label: "Use terminal background",
-            section: Section::Layout,
-            get: |c| c.shared.layout.use_terminal_background,
-            set: |c, v| c.shared.layout.use_terminal_background = v,
-            default: || crate::config::Layout::default().use_terminal_background,
-        },
-        SettingsRow::BoolField {
-            label: "Inline lyrics overlay",
-            section: Section::Layout,
-            get: |c| c.shared.layout.show_inline_lyrics,
-            set: |c, v| c.shared.layout.show_inline_lyrics = v,
-            default: || crate::config::Layout::default().show_inline_lyrics,
-        },
-        SettingsRow::F32Field {
-            label: "Scroll multiplier",
-            section: Section::Layout,
-            get: |c| c.shared.layout.shared.scroll_multiplier,
-            set: |c, v| c.shared.layout.shared.scroll_multiplier = v,
-            default: || Layout::default().scroll_multiplier,
-            min: 1.0,
-            max: 200.0,
-        },
-        // Sidebar section.
-        SettingsRow::SectionSpacer,
-        SettingsRow::SectionHeader("Sidebar"),
-        SettingsRow::BoolField {
-            label: "Sidebar enabled",
-            section: Section::Sidebar,
-            get: |c| c.shared.layout.shared.sidebar.enabled,
-            set: |c, v| c.shared.layout.shared.sidebar.enabled = v,
-            default: || blackbird_client_shared::config::SidebarSettings::default().enabled,
-        },
-        SettingsRow::EnumFieldDyn {
-            label: "Sidebar position",
-            section: Section::Sidebar,
-            get: |c| {
-                let pos = c.shared.layout.shared.sidebar.position;
-                SidebarPosition::ALL
-                    .iter()
-                    .position(|p| *p == pos)
-                    .unwrap_or(0)
-            },
-            set: |c, idx| {
-                c.shared.layout.shared.sidebar.position =
-                    SidebarPosition::ALL.get(idx).copied().unwrap_or_default();
-            },
-            default: || {
-                let pos = SidebarPosition::default();
-                SidebarPosition::ALL
-                    .iter()
-                    .position(|p| *p == pos)
-                    .unwrap_or(0)
-            },
-            variants: &["left", "right"],
-        },
-        SettingsRow::ComponentList {
-            label: "Sidebar components",
-            section: Section::Sidebar,
-            get: |c| c.shared.layout.shared.sidebar.components().to_vec(),
-            set: |c, v| c.shared.layout.shared.sidebar.set_components(v),
-            default: || {
-                blackbird_client_shared::config::SidebarSettings::default()
-                    .components()
-                    .to_vec()
-            },
-        },
-        SettingsRow::UsizeField {
-            label: "Similar songs count",
-            section: Section::Sidebar,
-            get: |c| c.shared.layout.shared.sidebar.similar_songs_count,
-            set: |c, v| c.shared.layout.shared.sidebar.similar_songs_count = v,
-            default: || {
-                blackbird_client_shared::config::SidebarSettings::default().similar_songs_count
-            },
-            min: 1,
-            max: 100,
-        },
-        // Playback section.
-        SettingsRow::SectionSpacer,
-        SettingsRow::SectionHeader("Playback"),
-        SettingsRow::BoolField {
-            label: "Apply ReplayGain",
-            section: Section::Playback,
-            get: |c| c.shared.playback.apply_replaygain,
-            set: |c, v| c.shared.playback.apply_replaygain = v,
-            default: || Playback::default().apply_replaygain,
-        },
-        SettingsRow::F32Field {
-            label: "ReplayGain preamp (dB)",
-            section: Section::Playback,
-            get: |c| c.shared.playback.replaygain_preamp_db,
-            set: |c, v| c.shared.playback.replaygain_preamp_db = v,
-            default: || Playback::default().replaygain_preamp_db,
-            min: -12.0,
-            max: 12.0,
-        },
-        // Colors section (grouped by concept).
-        SettingsRow::SectionSpacer,
-    ];
-
-    // The colour rows come straight from the style metadata, with a header per
-    // group.
-    rows.push(SettingsRow::SectionSpacer);
-    for group in shared_style::GROUPS {
-        rows.push(SettingsRow::SectionHeader(group.name));
-        for field in group.fields {
-            rows.push(SettingsRow::HsvField { field });
+    pub fn edit_mode(&self) -> SettingsEditMode {
+        match self.editing {
+            Editing::None => SettingsEditMode::Navigating,
+            Editing::Text { .. } => SettingsEditMode::TextEdit,
+            Editing::Color { .. } => SettingsEditMode::HsvEdit,
+            Editing::Components { armed, .. } => SettingsEditMode::ComponentList { armed },
         }
     }
 
-    rows.extend([
-        // App section.
-        SettingsRow::SectionSpacer,
-        SettingsRow::SectionHeader("App"),
-        SettingsRow::U64Field {
-            label: "Tick rate (ms)",
-            section: Section::General,
-            get: |c| c.general.tick_rate_ms,
-            set: |c, v| c.general.tick_rate_ms = v,
-            default: || crate::config::General::default().tick_rate_ms,
-            min: 10,
-            max: 1000,
-        },
-    ]);
-
-    rows
-}
-
-/// Returns `true` for rows that cannot be selected (spacers and section headers).
-fn is_non_selectable(row: &SettingsRow) -> bool {
-    matches!(
-        row,
-        SettingsRow::SectionSpacer | SettingsRow::SectionHeader(_)
-    )
-}
-
-/// Moves selection by `delta` rows, skipping non-selectable rows.
-fn move_selection(state: &mut SettingsState, delta: i32) {
-    let len = state.rows.len();
-    let mut idx = state.selected_index as i32 + delta;
-    // Skip non-selectable rows in the direction of movement.
-    while idx >= 0 && (idx as usize) < len && is_non_selectable(&state.rows[idx as usize]) {
-        idx += delta.signum();
-    }
-    if idx >= 0 && (idx as usize) < len && !is_non_selectable(&state.rows[idx as usize]) {
-        state.selected_index = idx as usize;
-    }
-}
-
-/// Swaps the component at `sel` with the one above it (only valid when the
-/// user is editing the component list row). Returns the new selection index.
-fn move_component_up(
-    config: &mut crate::config::Config,
-    get: fn(&crate::config::Config) -> Vec<SidebarComponent>,
-    set: fn(&mut crate::config::Config, Vec<SidebarComponent>),
-    sel: usize,
-) -> usize {
-    let mut components = get(config);
-    if sel == 0 || sel >= components.len() {
-        return sel;
-    }
-    components.swap(sel, sel - 1);
-    set(config, components);
-    sel - 1
-}
-
-/// Swaps the component at `sel` with the one below it. Returns the new
-/// selection index.
-fn move_component_down(
-    config: &mut crate::config::Config,
-    get: fn(&crate::config::Config) -> Vec<SidebarComponent>,
-    set: fn(&mut crate::config::Config, Vec<SidebarComponent>),
-    sel: usize,
-) -> usize {
-    let mut components = get(config);
-    if components.len() < 2 || sel >= components.len() - 1 {
-        return sel;
-    }
-    components.swap(sel, sel + 1);
-    set(config, components);
-    sel + 1
-}
-
-/// Adds the first component not currently in the list (or cycles through
-/// absent ones). Returns the new selection index.
-fn add_component(
-    config: &mut crate::config::Config,
-    get: fn(&crate::config::Config) -> Vec<SidebarComponent>,
-    set: fn(&mut crate::config::Config, Vec<SidebarComponent>),
-) -> usize {
-    let mut components = get(config);
-    for c in SidebarComponent::ALL {
-        if !components.contains(c) {
-            components.push(*c);
-            let new_len = components.len();
-            set(config, components);
-            return new_len - 1;
+    /// The selected field, with the section it is in.
+    fn selected(&self) -> Option<(&Section, &Field)> {
+        match self.rows.get(self.selected_index)? {
+            Row::Field(s, f) => {
+                let section = &self.sections[*s];
+                Some((section, &section.fields[*f]))
+            }
+            Row::Spacer | Row::Header(_) => None,
         }
     }
-    // All components present.
-    components.len().saturating_sub(1)
-}
 
-/// Removes the component at `sel`. Returns the new selection index (clamped).
-fn remove_component(
-    config: &mut crate::config::Config,
-    get: fn(&crate::config::Config) -> Vec<SidebarComponent>,
-    set: fn(&mut crate::config::Config, Vec<SidebarComponent>),
-    sel: usize,
-) -> usize {
-    let mut components = get(config);
-    if components.is_empty() || sel >= components.len() {
-        return sel;
-    }
-    components.remove(sel);
-    let new_len = components.len();
-    set(config, components);
-    sel.min(new_len.saturating_sub(1))
-}
-
-/// Selects the row at `idx` if it is selectable. If it falls on a non-selectable
-/// row, searches downward then upward for the nearest selectable row.
-fn select_nearest(state: &mut SettingsState, idx: usize) {
-    let len = state.rows.len();
-    if idx >= len {
-        return;
-    }
-    if !is_non_selectable(&state.rows[idx]) {
-        state.selected_index = idx;
-        return;
-    }
-    // Search downward.
-    for i in (idx + 1)..len {
-        if !is_non_selectable(&state.rows[i]) {
-            state.selected_index = i;
-            return;
+    /// Moves the selection by `delta` rows, skipping rows that can't be
+    /// selected, and staying put if there is no selectable row that way.
+    fn move_selection(&mut self, delta: isize) {
+        let mut index = self.selected_index;
+        while let Some(next) = index
+            .checked_add_signed(delta)
+            .filter(|&i| i < self.rows.len())
+        {
+            index = next;
+            if self.rows[index].is_selectable() {
+                self.selected_index = index;
+                return;
+            }
         }
     }
-    // Search upward.
-    for i in (0..idx).rev() {
-        if !is_non_selectable(&state.rows[i]) {
-            state.selected_index = i;
-            return;
+
+    /// Selects the row at `index`, or the nearest selectable row below it,
+    /// or else above it.
+    fn select_nearest(&mut self, index: usize) {
+        let selectable = |&i: &usize| self.rows[i].is_selectable();
+        if let Some(i) = (index..self.rows.len())
+            .find(selectable)
+            .or_else(|| (0..index.min(self.rows.len())).rev().find(selectable))
+        {
+            self.selected_index = i;
         }
     }
 }
@@ -501,15 +603,11 @@ fn select_nearest(state: &mut SettingsState, idx: usize) {
 pub(crate) fn draw(
     frame: &mut Frame,
     state: &SettingsState,
-    config: &crate::config::Config,
+    config: &Config,
+    palette: &Palette,
     area: Rect,
 ) -> ListRows {
-    let style = &config.shared.style;
-    let block = Block::default()
-        .title(" Settings ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(style.panels.border().to_color()));
-
+    let block = framed_block(" Settings ", palette.colors.panels.border);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -517,11 +615,15 @@ pub(crate) fn draw(
         return ListRows::default();
     }
 
+    let look = RowLook::new(palette);
     let texts: Vec<Text> = state
         .rows
         .iter()
         .enumerate()
-        .map(|(idx, row)| render_row(row, config, style, idx == state.selected_index, state))
+        .map(|(index, row)| {
+            let editing = (index == state.selected_index).then_some(&state.editing);
+            render_row(state, *row, config, &look, editing)
+        })
         .collect();
     let heights: Vec<u16> = texts
         .iter()
@@ -561,314 +663,168 @@ fn list_offset(heights: &[u16], selected: usize, visible_height: u16) -> usize {
     first
 }
 
+/// The colours of the settings rows.
+struct RowLook {
+    highlight: Color,
+    text: Color,
+    dim: Color,
+    header: Color,
+}
+
+impl RowLook {
+    fn new(palette: &Palette) -> Self {
+        let colors = &palette.colors;
+        Self {
+            highlight: colors.library.track_name_playing,
+            text: colors.general.text,
+            dim: colors.general.dim,
+            header: colors.library.album,
+        }
+    }
+
+    /// The highlight colour if `on`, else the text colour.
+    fn highlighted(&self, on: bool) -> Style {
+        Style::default().fg(if on { self.highlight } else { self.text })
+    }
+
+    /// The style of the active part of an edit (a selected item, or a
+    /// component being adjusted).
+    fn active(&self, on: bool, modifier: Modifier) -> Style {
+        self.highlighted(on)
+            .add_modifier(if on { modifier } else { Modifier::empty() })
+    }
+}
+
+/// Styles `row`. `editing` is the edit in progress if the row is selected.
 fn render_row(
-    row: &SettingsRow,
-    config: &crate::config::Config,
-    style: &shared_style::Style,
-    is_selected: bool,
     state: &SettingsState,
+    row: Row,
+    config: &Config,
+    look: &RowLook,
+    editing: Option<&Editing>,
 ) -> Text<'static> {
-    let highlight = style.library.track_name_playing().to_color();
-    let text_fg = style.general.text().to_color();
-    let dim_fg = style.library.track_duration().to_color();
+    let (s, f) = match row {
+        Row::Spacer => return Text::from(Line::from("")),
+        Row::Header(s) => {
+            return Text::from(Line::from(Span::styled(
+                format!("── {} ──", state.sections[s].title),
+                Style::default()
+                    .fg(look.header)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        Row::Field(s, f) => (s, f),
+    };
+    let field = &state.sections[s].fields[f];
+    let selected = editing.is_some();
+    let label_style = look.highlighted(selected);
+    let label = field.label;
 
-    match row {
-        SettingsRow::SectionSpacer => Text::from(Line::from("")),
-        SettingsRow::SectionHeader(label) => Text::from(Line::from(Span::styled(
-            format!("── {label} ──"),
-            Style::default()
-                .fg(style.library.album().to_color())
-                .add_modifier(Modifier::BOLD),
-        ))),
-        SettingsRow::BoolField {
-            label,
-            get,
-            default,
-            ..
-        } => {
-            let value = get(config);
-            let is_default = value == default();
-            let check = if value { "[x]" } else { "[ ]" };
-            let mut spans = vec![Span::styled(
+    let mut lines = match (&field.kind, editing) {
+        (Kind::Toggle(access), _) => {
+            let check = if *access.get(config) { "[x]" } else { "[ ]" };
+            vec![Line::from(Span::styled(
                 format!("{check} {label}"),
-                Style::default().fg(if is_selected { highlight } else { text_fg }),
-            )];
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
+                label_style,
+            ))]
         }
-        SettingsRow::StringField {
-            label,
-            get,
-            default,
-            password,
-            ..
-        } => {
-            let value = get(config);
-            let is_default = value == default();
-            let display_value = if is_selected && state.editing {
-                state.edit_buffer.clone()
-            } else if *password {
-                "*".repeat(value.len())
-            } else {
-                value
-            };
+        (_, Some(Editing::Text { buffer, error })) => {
             let mut spans = vec![
-                Span::styled(
-                    format!("{label}: "),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
-                ),
-                Span::styled(
-                    display_value,
-                    Style::default().fg(if is_selected && state.editing {
-                        highlight
-                    } else {
-                        text_fg
-                    }),
-                ),
+                Span::styled(format!("{label}: "), label_style),
+                Span::styled(buffer.clone(), look.highlighted(true)),
+                Span::styled("_", look.highlighted(true)),
             ];
-            if is_selected && state.editing {
-                spans.push(Span::styled("_", Style::default().fg(highlight)));
-            }
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
-        }
-        SettingsRow::UsizeField {
-            label,
-            get,
-            default,
-            ..
-        } => {
-            let value = get(config);
-            let is_default = value == default();
-            let display_value = if is_selected && state.editing {
-                state.edit_buffer.clone()
-            } else {
-                value.to_string()
-            };
-            let mut spans = vec![
-                Span::styled(
-                    format!("{label}: "),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
-                ),
-                Span::styled(display_value, Style::default().fg(text_fg)),
-            ];
-            if is_selected && state.editing {
-                spans.push(Span::styled("_", Style::default().fg(highlight)));
-            }
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
-        }
-        SettingsRow::F32Field {
-            label,
-            get,
-            default,
-            ..
-        } => {
-            let value = get(config);
-            let is_default = (value - default()).abs() < f32::EPSILON;
-            let display_value = if is_selected && state.editing {
-                state.edit_buffer.clone()
-            } else {
-                format!("{value:.1}")
-            };
-            let mut spans = vec![
-                Span::styled(
-                    format!("{label}: "),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
-                ),
-                Span::styled(display_value, Style::default().fg(text_fg)),
-            ];
-            if is_selected && state.editing {
-                spans.push(Span::styled("_", Style::default().fg(highlight)));
-            }
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
-        }
-        SettingsRow::U64Field {
-            label,
-            get,
-            default,
-            ..
-        } => {
-            let value = get(config);
-            let is_default = value == default();
-            let display_value = if is_selected && state.editing {
-                state.edit_buffer.clone()
-            } else {
-                value.to_string()
-            };
-            let mut spans = vec![
-                Span::styled(
-                    format!("{label}: "),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
-                ),
-                Span::styled(display_value, Style::default().fg(text_fg)),
-            ];
-            if is_selected && state.editing {
-                spans.push(Span::styled("_", Style::default().fg(highlight)));
-            }
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
-        }
-        SettingsRow::EnumField {
-            label,
-            get,
-            default,
-            ..
-        } => {
-            let value = get(config);
-            let is_default = value == default();
-            let mut spans = vec![Span::styled(
-                format!("{label}: {}", value.as_str()),
-                Style::default().fg(if is_selected { highlight } else { text_fg }),
-            )];
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
-        }
-        SettingsRow::EnumFieldDyn {
-            label,
-            get,
-            default,
-            variants,
-            ..
-        } => {
-            let value_idx = get(config);
-            let default_idx = default();
-            let is_default = value_idx == default_idx;
-            let value_str = variants.get(value_idx).copied().unwrap_or("?");
-            let mut spans = vec![Span::styled(
-                format!("{label}: {value_str}"),
-                Style::default().fg(if is_selected { highlight } else { text_fg }),
-            )];
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
-        }
-        SettingsRow::ComponentList {
-            label,
-            get,
-            default,
-            ..
-        } => {
-            let components = get(config);
-            let is_default = components == default();
-            if is_selected && state.editing {
-                // Vertical list: a header line, one line per component with the
-                // in-row selection highlighted.
-                let mut lines = vec![Line::from(vec![Span::styled(
-                    format!("{label}:"),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
-                )])];
-                for (i, c) in components.iter().enumerate() {
-                    let name = c.as_str();
-                    let is_sel = i == state.component_list_sel;
-                    let marker = if is_sel && state.component_list_armed {
-                        ">>"
-                    } else if is_sel {
-                        "> "
-                    } else {
-                        "  "
-                    };
-                    lines.push(Line::from(vec![Span::styled(
-                        format!("  {marker} {name}"),
-                        Style::default()
-                            .fg(if is_sel { highlight } else { text_fg })
-                            .add_modifier(if is_sel {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    )]));
-                }
-                if !is_default {
-                    lines[0]
-                        .spans
-                        .push(Span::styled(" *", Style::default().fg(dim_fg)));
-                }
-                Text::from(lines)
-            } else {
-                let mut spans = vec![Span::styled(
-                    format!("{label}:"),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
-                )];
-                let names: Vec<&str> = components.iter().map(EnumerableEnum::as_str).collect();
+            if let Some(error) = error {
                 spans.push(Span::styled(
-                    format!(" {}", names.join(", ")),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
+                    format!(" ({error})"),
+                    Style::default().fg(Color::Red),
                 ));
-                if !is_default {
-                    spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-                }
-                Text::from(Line::from(spans))
             }
+            vec![Line::from(spans)]
         }
-        SettingsRow::HsvField { field } => {
-            let label = field.label;
-            let hsv = field.get(&config.shared.style);
-            let is_default = field.is_default(&config.shared.style);
-
-            // Convert HSV to an RGB swatch for preview.
-            let swatch_color = super::style_color(hsv);
-
-            let mut spans = vec![Span::styled(
-                "\u{2588}\u{2588}",
-                Style::default().fg(swatch_color),
-            )];
-            spans.push(Span::raw(" "));
-
-            if is_selected && state.editing {
-                // Show editable H/S/V with the active component highlighted.
-                spans.push(Span::styled(
-                    format!("{label}: "),
-                    Style::default().fg(highlight),
-                ));
-                let components = [
-                    ("H", hsv[0], HsvComponent::H),
-                    ("S", hsv[1], HsvComponent::S),
-                    ("V", hsv[2], HsvComponent::V),
-                ];
-                for (i, (name, val, comp)) in components.iter().enumerate() {
+        (Kind::Text { access, password }, _) => {
+            let value = access.get(config);
+            let shown = if *password {
+                "*".repeat(value.chars().count())
+            } else {
+                value.clone()
+            };
+            vec![Line::from(vec![
+                Span::styled(format!("{label}: "), label_style),
+                Span::styled(shown, look.highlighted(false)),
+            ])]
+        }
+        (Kind::Number(number), _) => vec![Line::from(vec![
+            Span::styled(format!("{label}: "), label_style),
+            Span::styled(number.text(config), look.highlighted(false)),
+        ])],
+        (Kind::Choice(choice), _) => vec![Line::from(Span::styled(
+            format!("{label}: {}", choice.text(config)),
+            label_style,
+        ))],
+        (Kind::Color(info), editing) => {
+            let hsv = info.get(config.style());
+            let mut spans = vec![
+                Span::styled("\u{2588}\u{2588}", Style::default().fg(hsv_color(hsv))),
+                Span::raw(" "),
+            ];
+            if let Some(Editing::Color { component }) = editing {
+                spans.push(Span::styled(format!("{label}: "), look.highlighted(true)));
+                for (i, c) in HsvComponent::ALL.into_iter().enumerate() {
                     if i > 0 {
                         spans.push(Span::raw(" "));
                     }
-                    let is_active = state.hsv_component == *comp;
                     spans.push(Span::styled(
-                        format!("{name}:{val:.2}"),
-                        Style::default()
-                            .fg(if is_active { highlight } else { text_fg })
-                            .add_modifier(if is_active {
-                                Modifier::BOLD | Modifier::UNDERLINED
-                            } else {
-                                Modifier::empty()
-                            }),
+                        format!("{}:{:.2}", c.name(), hsv[c.index()]),
+                        look.active(c == *component, Modifier::BOLD | Modifier::UNDERLINED),
                     ));
                 }
             } else {
                 spans.push(Span::styled(
                     format!("{label}: H:{:.2} S:{:.2} V:{:.2}", hsv[0], hsv[1], hsv[2]),
-                    Style::default().fg(if is_selected { highlight } else { text_fg }),
+                    label_style,
                 ));
             }
-
-            if !is_default {
-                spans.push(Span::styled(" *", Style::default().fg(dim_fg)));
-            }
-            Text::from(Line::from(spans))
+            vec![Line::from(spans)]
         }
+        (Kind::Components, editing) => {
+            let components = config.sidebar().components();
+            if let Some(Editing::Components {
+                selected: item,
+                armed,
+            }) = editing
+            {
+                // A header line, then one line per component.
+                let mut lines = vec![Line::from(Span::styled(format!("{label}:"), label_style))];
+                lines.extend(components.iter().enumerate().map(|(i, component)| {
+                    let is_item = i == *item;
+                    let marker = match (is_item, armed) {
+                        (true, true) => ">>",
+                        (true, false) => "> ",
+                        (false, _) => "  ",
+                    };
+                    Line::from(Span::styled(
+                        format!("  {marker} {}", component.as_str()),
+                        look.active(is_item, Modifier::BOLD),
+                    ))
+                }));
+                lines
+            } else {
+                let names: Vec<&str> = components.iter().map(EnumerableEnum::as_str).collect();
+                vec![Line::from(vec![
+                    Span::styled(format!("{label}:"), label_style),
+                    Span::styled(format!(" {}", names.join(", ")), label_style),
+                ])]
+            }
+        }
+    };
+
+    if !field.is_default(config) {
+        lines[0]
+            .spans
+            .push(Span::styled(" *", Style::default().fg(look.dim)));
     }
+    Text::from(lines)
 }
 
 /// Handles `action` with the settings panel focused. Settings take every
@@ -884,482 +840,245 @@ pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
 /// Handles `action` in the settings panel, editing `config` in memory.
 pub(crate) fn handle_key(
     state: &mut SettingsState,
-    config: &mut crate::config::Config,
+    config: &mut Config,
     action: Action,
 ) -> SettingsOutcome {
-    let mut server_changed = false;
-
-    if state.editing {
-        match action {
-            Action::Back => {
-                // If an item in the component list is armed, Esc disarms it
-                // first; a second Esc cancels editing.
-                if matches!(
-                    &state.rows[state.selected_index],
-                    SettingsRow::ComponentList { .. }
-                ) && state.component_list_armed
-                {
-                    state.component_list_armed = false;
-                    return SettingsOutcome::Edited {
-                        server_changed: false,
-                    };
-                }
-                // Cancel editing.
-                state.editing = false;
-                state.edit_buffer.clear();
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::Select => {
-                // Confirm editing.
-                let row = &state.rows[state.selected_index];
-                match row {
-                    SettingsRow::StringField { set, section, .. } => {
-                        set(config, state.edit_buffer.clone());
-                        if *section == Section::Server {
-                            server_changed = true;
-                        }
-                    }
-                    SettingsRow::UsizeField {
-                        set,
-                        min,
-                        max,
-                        section,
-                        ..
-                    } => {
-                        if let Ok(v) = state.edit_buffer.parse::<usize>() {
-                            set(config, v.clamp(*min, *max));
-                            if *section == Section::Server {
-                                server_changed = true;
-                            }
-                        }
-                    }
-                    SettingsRow::F32Field {
-                        set,
-                        min,
-                        max,
-                        section,
-                        ..
-                    } => {
-                        if let Ok(v) = state.edit_buffer.parse::<f32>() {
-                            set(config, v.clamp(*min, *max));
-                            if *section == Section::Server {
-                                server_changed = true;
-                            }
-                        }
-                    }
-                    SettingsRow::U64Field {
-                        set,
-                        min,
-                        max,
-                        section,
-                        ..
-                    } => {
-                        if let Ok(v) = state.edit_buffer.parse::<u64>() {
-                            set(config, v.clamp(*min, *max));
-                            if *section == Section::Server {
-                                server_changed = true;
-                            }
-                        }
-                    }
-                    SettingsRow::HsvField { .. } => {
-                        // HSV editing confirms on Enter — values are already applied live.
-                    }
-                    SettingsRow::ComponentList { .. } => {
-                        // Enter confirms the list edit while armed, or arms an
-                        // item while navigating.
-                        if state.component_list_armed {
-                            state.editing = false;
-                            state.edit_buffer.clear();
-                            state.component_list_armed = false;
-                            return SettingsOutcome::Edited {
-                                server_changed: false,
-                            };
-                        }
-                        state.component_list_armed = true;
-                        return SettingsOutcome::Edited {
-                            server_changed: false,
-                        };
-                    }
-                    _ => {}
-                }
-                state.editing = false;
-                state.edit_buffer.clear();
-                return SettingsOutcome::Edited { server_changed };
-            }
-            Action::Char(c) => {
-                // HSV fields and the component list are edited with the
-                // arrow keys, so they ignore character input.
-                let row = &state.rows[state.selected_index];
-                if !matches!(
-                    row,
-                    SettingsRow::HsvField { .. } | SettingsRow::ComponentList { .. }
-                ) {
-                    state.edit_buffer.push(c);
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::AddComponent => {
-                if let SettingsRow::ComponentList { get, set, .. } =
-                    &state.rows[state.selected_index]
-                {
-                    state.component_list_sel = add_component(config, *get, *set);
-                    state.component_list_armed = true;
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::DeleteChar => {
-                let row = &state.rows[state.selected_index];
-                if let SettingsRow::ComponentList { get, set, .. } = row {
-                    if state.component_list_armed {
-                        state.component_list_sel =
-                            remove_component(config, *get, *set, state.component_list_sel);
-                        state.component_list_armed = false;
-                    }
-                } else {
-                    state.edit_buffer.pop();
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::MoveLeft => {
-                let row = &state.rows[state.selected_index];
-                if let SettingsRow::HsvField { .. } = row {
-                    state.hsv_component = match state.hsv_component {
-                        HsvComponent::H => HsvComponent::V,
-                        HsvComponent::S => HsvComponent::H,
-                        HsvComponent::V => HsvComponent::S,
-                    };
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::MoveRight => {
-                let row = &state.rows[state.selected_index];
-                if let SettingsRow::HsvField { .. } = row {
-                    state.hsv_component = match state.hsv_component {
-                        HsvComponent::H => HsvComponent::S,
-                        HsvComponent::S => HsvComponent::V,
-                        HsvComponent::V => HsvComponent::H,
-                    };
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::MoveUp => {
-                let row = &state.rows[state.selected_index];
-                if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.shared.style);
-                    let comp_idx = match state.hsv_component {
-                        HsvComponent::H => 0,
-                        HsvComponent::S => 1,
-                        HsvComponent::V => 2,
-                    };
-                    hsv[comp_idx] = (hsv[comp_idx] + 0.01).min(1.0);
-                } else if let SettingsRow::ComponentList { get, set, .. } = row {
-                    if state.component_list_armed {
-                        // Slide the armed item up.
-                        state.component_list_sel =
-                            move_component_up(config, *get, *set, state.component_list_sel);
-                    } else {
-                        // Navigate up within the list.
-                        let len = get(config).len();
-                        if state.component_list_sel > 0 {
-                            state.component_list_sel -= 1;
-                        } else if len > 0 {
-                            state.component_list_sel = len - 1;
-                        }
-                    }
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::MoveDown => {
-                let row = &state.rows[state.selected_index];
-                if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.shared.style);
-                    let comp_idx = match state.hsv_component {
-                        HsvComponent::H => 0,
-                        HsvComponent::S => 1,
-                        HsvComponent::V => 2,
-                    };
-                    hsv[comp_idx] = (hsv[comp_idx] - 0.01).max(0.0);
-                } else if let SettingsRow::ComponentList { get, set, .. } = row {
-                    if state.component_list_armed {
-                        // Slide the armed item down.
-                        state.component_list_sel =
-                            move_component_down(config, *get, *set, state.component_list_sel);
-                    } else {
-                        // Navigate down within the list.
-                        let len = get(config).len();
-                        if len > 0 && state.component_list_sel + 1 < len {
-                            state.component_list_sel += 1;
-                        } else if len > 0 {
-                            state.component_list_sel = 0;
-                        }
-                    }
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::PageUp => {
-                let row = &state.rows[state.selected_index];
-                if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.shared.style);
-                    let comp_idx = match state.hsv_component {
-                        HsvComponent::H => 0,
-                        HsvComponent::S => 1,
-                        HsvComponent::V => 2,
-                    };
-                    hsv[comp_idx] = (hsv[comp_idx] + 0.05).min(1.0);
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            Action::PageDown => {
-                let row = &state.rows[state.selected_index];
-                if let SettingsRow::HsvField { field } = row {
-                    let hsv = field.get_mut(&mut config.shared.style);
-                    let comp_idx = match state.hsv_component {
-                        HsvComponent::H => 0,
-                        HsvComponent::S => 1,
-                        HsvComponent::V => 2,
-                    };
-                    hsv[comp_idx] = (hsv[comp_idx] - 0.05).max(0.0);
-                }
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-            _ => {
-                return SettingsOutcome::Edited {
-                    server_changed: false,
-                };
-            }
-        }
+    if state.editing == Editing::None {
+        navigate(state, config, action)
+    } else {
+        edit(state, config, action)
     }
+}
 
+/// Handles `action` while no row is being edited.
+fn navigate(state: &mut SettingsState, config: &mut Config, action: Action) -> SettingsOutcome {
     match action {
         Action::Back => return SettingsOutcome::Close,
-        Action::MoveUp => {
-            move_selection(state, -1);
-        }
-        Action::MoveDown => {
-            move_selection(state, 1);
-        }
-        Action::Select => {
-            let row = &state.rows[state.selected_index];
-            match row {
-                SettingsRow::SectionSpacer | SettingsRow::SectionHeader(_) => {}
-                SettingsRow::BoolField {
-                    get, set, section, ..
-                } => {
-                    let v = get(config);
-                    set(config, !v);
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::StringField { get, .. } => {
-                    state.editing = true;
-                    state.edit_buffer = get(config);
-                }
-                SettingsRow::UsizeField { get, .. } => {
-                    state.editing = true;
-                    state.edit_buffer = get(config).to_string();
-                }
-                SettingsRow::F32Field { get, .. } => {
-                    state.editing = true;
-                    state.edit_buffer = format!("{:.1}", get(config));
-                }
-                SettingsRow::U64Field { get, .. } => {
-                    state.editing = true;
-                    state.edit_buffer = get(config).to_string();
-                }
-                SettingsRow::EnumField {
-                    get, set, section, ..
-                } => {
-                    let current = get(config);
-                    let all = AlbumArtStyle::ALL;
-                    let idx = all.iter().position(|v| *v == current).unwrap_or(0);
-                    let next = (idx + 1) % all.len();
-                    set(config, all[next]);
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::EnumFieldDyn {
-                    get,
-                    set,
-                    section,
-                    variants,
-                    ..
-                } => {
-                    let current = get(config);
-                    let next = (current + 1) % variants.len();
-                    set(config, next);
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::ComponentList { .. } => {
-                    state.editing = true;
-                    state.edit_buffer.clear();
-                    state.component_list_sel = 0;
-                }
-                SettingsRow::HsvField { .. } => {
-                    state.editing = true;
-                    state.hsv_component = HsvComponent::H;
-                }
-            }
-        }
+        Action::MoveUp => state.move_selection(-1),
+        Action::MoveDown => state.move_selection(1),
+        Action::Select => return activate(state, config),
         Action::ResetField => {
-            // Reset field to default.
-            let row = &state.rows[state.selected_index];
-            match row {
-                SettingsRow::BoolField {
-                    default,
-                    set,
-                    section,
-                    ..
-                } => {
-                    set(config, default());
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::StringField {
-                    default,
-                    set,
-                    section,
-                    ..
-                } => {
-                    set(config, default());
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::UsizeField {
-                    default,
-                    set,
-                    section,
-                    ..
-                } => {
-                    set(config, default());
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::F32Field {
-                    default,
-                    set,
-                    section,
-                    ..
-                } => {
-                    set(config, default());
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::U64Field {
-                    default,
-                    set,
-                    section,
-                    ..
-                } => {
-                    set(config, default());
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::EnumField {
-                    default,
-                    set,
-                    section,
-                    ..
-                } => {
-                    set(config, default());
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::EnumFieldDyn {
-                    default,
-                    set,
-                    section,
-                    ..
-                } => {
-                    set(config, default());
-                    if *section == Section::Server {
-                        server_changed = true;
-                    }
-                }
-                SettingsRow::ComponentList { default, set, .. } => {
-                    set(config, default());
-                }
-                SettingsRow::HsvField { field } => {
-                    field.reset(&mut config.shared.style);
-                }
-                SettingsRow::SectionSpacer | SettingsRow::SectionHeader(_) => {}
+            if let Some((_, field)) = state.selected() {
+                let server_changed = field.reloads && !field.is_default(config);
+                field.reset(config);
+                return SettingsOutcome::Edited { server_changed };
             }
         }
         Action::ResetSection => {
-            // Reset entire section.
-            let row = &state.rows[state.selected_index];
-            let section = match row {
-                SettingsRow::SectionSpacer | SettingsRow::SectionHeader(_) => None,
-                SettingsRow::BoolField { section, .. }
-                | SettingsRow::StringField { section, .. }
-                | SettingsRow::UsizeField { section, .. }
-                | SettingsRow::F32Field { section, .. }
-                | SettingsRow::U64Field { section, .. }
-                | SettingsRow::EnumField { section, .. }
-                | SettingsRow::EnumFieldDyn { section, .. }
-                | SettingsRow::ComponentList { section, .. } => Some(*section),
-                SettingsRow::HsvField { .. } => Some(Section::Colors),
-            };
-            if let Some(section) = section {
-                match section {
-                    Section::Server => {
-                        config.shared.server = blackbird_shared::config::Server::default();
-                        server_changed = true;
-                    }
-                    Section::Layout => {
-                        config.shared.layout = crate::config::Layout::default();
-                    }
-                    Section::Playback => {
-                        config.shared.playback = Playback::default();
-                    }
-                    Section::Sidebar => {
-                        config.shared.layout.shared.sidebar =
-                            blackbird_client_shared::config::SidebarSettings::default();
-                    }
-                    Section::Colors => {
-                        config.shared.style = shared_style::Style::default();
-                    }
-                    Section::General => {
-                        let extra = config.general.extra.clone();
-                        config.general = crate::config::General::default();
-                        config.general.extra = extra;
-                    }
-                }
+            if let Some((section, _)) = state.selected() {
+                return SettingsOutcome::Edited {
+                    server_changed: section.reset(config),
+                };
             }
         }
         _ => {}
     }
+    SettingsOutcome::UNCHANGED
+}
 
-    SettingsOutcome::Edited { server_changed }
+/// Activates the selected row: a toggle or choice changes at once, and the
+/// other kinds start an edit.
+fn activate(state: &mut SettingsState, config: &mut Config) -> SettingsOutcome {
+    let Some((_, field)) = state.selected() else {
+        return SettingsOutcome::UNCHANGED;
+    };
+    let reloads = field.reloads;
+    let editing = match &field.kind {
+        Kind::Toggle(access) => {
+            let value = !*access.get(config);
+            access.set(config, value);
+            return SettingsOutcome::Edited {
+                server_changed: reloads,
+            };
+        }
+        Kind::Choice(choice) => {
+            choice.cycle(config);
+            return SettingsOutcome::Edited {
+                server_changed: reloads,
+            };
+        }
+        Kind::Text { .. } | Kind::Number(_) => Editing::Text {
+            buffer: field.typed_text(config).unwrap_or_default(),
+            error: None,
+        },
+        Kind::Color(_) => Editing::Color {
+            component: HsvComponent::H,
+        },
+        Kind::Components => Editing::Components {
+            selected: 0,
+            armed: false,
+        },
+    };
+    state.editing = editing;
+    SettingsOutcome::UNCHANGED
+}
+
+/// Handles `action` while the selected row is being edited.
+fn edit(state: &mut SettingsState, config: &mut Config, action: Action) -> SettingsOutcome {
+    let SettingsState {
+        selected_index,
+        editing,
+        sections,
+        rows,
+    } = state;
+    let Some(Row::Field(s, f)) = rows.get(*selected_index) else {
+        *editing = Editing::None;
+        return SettingsOutcome::UNCHANGED;
+    };
+    let field = &sections[*s].fields[*f];
+    let (ended, outcome) = match (&field.kind, &mut *editing) {
+        (kind, Editing::Text { buffer, error }) => {
+            edit_text(field, kind, buffer, error, config, action)
+        }
+        (Kind::Color(info), Editing::Color { component }) => (
+            edit_color(info, component, config, action),
+            SettingsOutcome::UNCHANGED,
+        ),
+        (Kind::Components, Editing::Components { selected, armed }) => (
+            edit_components(config.sidebar_mut(), selected, armed, action),
+            SettingsOutcome::UNCHANGED,
+        ),
+        _ => (true, SettingsOutcome::UNCHANGED),
+    };
+    if ended {
+        *editing = Editing::None;
+    }
+    outcome
+}
+
+/// Handles `action` while typing into `field`, returning whether the edit
+/// ended. A number that doesn't parse is refused with an `error`, and the
+/// edit stays open.
+fn edit_text(
+    field: &Field,
+    kind: &Kind,
+    buffer: &mut String,
+    error: &mut Option<String>,
+    config: &mut Config,
+    action: Action,
+) -> (bool, SettingsOutcome) {
+    match action {
+        Action::Back => return (true, SettingsOutcome::UNCHANGED),
+        Action::Char(c) => {
+            buffer.push(c);
+            *error = None;
+        }
+        Action::DeleteChar => {
+            buffer.pop();
+            *error = None;
+        }
+        Action::Select => {
+            let committed = match kind {
+                Kind::Text { access, .. } => {
+                    access.set(config, buffer.clone());
+                    Ok(())
+                }
+                Kind::Number(number) => number.commit(config, buffer),
+                Kind::Toggle(_) | Kind::Choice(_) | Kind::Color(_) | Kind::Components => Ok(()),
+            };
+            match committed {
+                Ok(()) => {
+                    return (
+                        true,
+                        SettingsOutcome::Edited {
+                            server_changed: field.reloads,
+                        },
+                    );
+                }
+                Err(invalid) => *error = Some(invalid.to_string()),
+            }
+        }
+        _ => {}
+    }
+    (false, SettingsOutcome::UNCHANGED)
+}
+
+/// Handles `action` while adjusting the colour `info`, returning whether the
+/// edit ended. Changes apply as they are made.
+fn edit_color(
+    info: &FieldInfo,
+    component: &mut HsvComponent,
+    config: &mut Config,
+    action: Action,
+) -> bool {
+    let step = match action {
+        Action::Back | Action::Select => return true,
+        Action::MoveLeft => {
+            *component = cycle(&HsvComponent::ALL, *component, Direction::Backward);
+            return false;
+        }
+        Action::MoveRight => {
+            *component = cycle(&HsvComponent::ALL, *component, Direction::Forward);
+            return false;
+        }
+        Action::MoveUp => 0.01,
+        Action::MoveDown => -0.01,
+        Action::PageUp => 0.05,
+        Action::PageDown => -0.05,
+        _ => return false,
+    };
+    let value = &mut info.get_mut(config.style_mut())[component.index()];
+    *value = (*value + step).clamp(0.0, 1.0);
+    false
+}
+
+/// Handles `action` in the component list editor, on `sidebar`'s
+/// components, returning whether the edit ended. `selected` and `armed` are
+/// the editor's state.
+fn edit_components(
+    sidebar: &mut SidebarSettings,
+    selected: &mut usize,
+    armed: &mut bool,
+    action: Action,
+) -> bool {
+    let mut components = sidebar.components().to_vec();
+    let len = components.len();
+    match action {
+        // Esc disarms an armed item first; a second Esc ends the edit.
+        Action::Back if *armed => *armed = false,
+        Action::Back => return true,
+        // Enter confirms the edit while armed, or arms the item.
+        Action::Select if *armed => return true,
+        Action::Select => *armed = true,
+        Action::MoveUp if *armed => {
+            if *selected > 0 && *selected < len {
+                components.swap(*selected, *selected - 1);
+                sidebar.set_components(components);
+                *selected -= 1;
+            }
+        }
+        Action::MoveDown if *armed => {
+            if *selected + 1 < len {
+                components.swap(*selected, *selected + 1);
+                sidebar.set_components(components);
+                *selected += 1;
+            }
+        }
+        Action::MoveUp if len > 0 => *selected = selected.checked_sub(1).unwrap_or(len - 1),
+        Action::MoveDown if len > 0 => *selected = (*selected + 1) % len,
+        // Adding appends the first component not in the list, and arms it.
+        Action::AddComponent => {
+            if let Some(&absent) = SidebarComponent::ALL
+                .iter()
+                .find(|c| !components.contains(c))
+            {
+                components.push(absent);
+                sidebar.set_components(components);
+                *selected = len;
+            } else {
+                *selected = len.saturating_sub(1);
+            }
+            *armed = true;
+        }
+        Action::DeleteChar if *armed && *selected < len => {
+            components.remove(*selected);
+            *selected = (*selected).min(len.saturating_sub(2));
+            sidebar.set_components(components);
+            *armed = false;
+        }
+        _ => {}
+    }
+    false
 }
 
 /// Handles a mouse click at row `y` of the settings list as `rows` was drawn.
@@ -1367,7 +1086,7 @@ pub(crate) fn handle_key(
 /// enters edit mode for text). Returns whether a server setting changed.
 pub(crate) fn handle_mouse_click(
     state: &mut SettingsState,
-    config: &mut crate::config::Config,
+    config: &mut Config,
     rows: &ListRows,
     y: u16,
 ) -> bool {
@@ -1380,24 +1099,19 @@ pub(crate) fn handle_mouse_click(
 
     // While the component list is being edited, its row lists the
     // components below its header; only the header line activates it.
-    if state.editing
+    if matches!(state.editing, Editing::Components { .. })
         && clicked_index == state.selected_index
-        && matches!(
-            &state.rows[state.selected_index],
-            SettingsRow::ComponentList { .. }
-        )
         && line != 0
     {
         return false;
     }
 
     // Clicking a different row cancels an edit in progress.
-    if state.editing && clicked_index != state.selected_index {
-        state.editing = false;
-        state.edit_buffer.clear();
+    if clicked_index != state.selected_index {
+        state.editing = Editing::None;
     }
 
-    select_nearest(state, clicked_index);
+    state.select_nearest(clicked_index);
     matches!(
         handle_key(state, config, Action::Select),
         SettingsOutcome::Edited {
@@ -1408,10 +1122,8 @@ pub(crate) fn handle_mouse_click(
 
 /// Scrolls the settings selection by `delta` rows (used for mouse wheel).
 pub fn scroll_selection(state: &mut SettingsState, delta: i32) {
-    let steps = delta.unsigned_abs() as usize;
-    let direction = delta.signum();
-    for _ in 0..steps {
-        move_selection(state, direction);
+    for _ in 0..delta.unsigned_abs() {
+        state.move_selection(delta.signum() as isize);
     }
 }
 
@@ -1419,26 +1131,37 @@ pub fn scroll_selection(state: &mut SettingsState, delta: i32) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn settings_width_stays_within_area() {
-        // The unified clamp (shared with the render/drag paths) lives in
-        // `ui::layout`; this test pins its contract here alongside the
-        // settings module.
-        let w = crate::ui::layout::settings_width;
-        // The panel must never collapse below 20 and must leave at least 20
-        // columns for the library preview.
-        // width 20: max(20, 0) = 20, so even a huge configured value clamps to 20.
-        assert_eq!(w(20, 100), 20);
-        assert_eq!(w(20, 20), 20);
-        // width 39: max(20, 19) = 20, so 40 configured clamps to 20 (leaves 19).
-        assert_eq!(w(39, 40), 20);
-        assert_eq!(w(39, 20), 20);
-        // width 40: max(20, 20) = 20, so 40 clamps to 20 (leaves exactly 20).
-        assert_eq!(w(40, 40), 20);
-        // width 100: room for the full configured width (40) plus 60 preview.
-        assert_eq!(w(100, 40), 40);
-        // Tiny width (e.g. 10): max(20, 0) = 20, configured clamps up to 20.
-        assert_eq!(w(10, 5), 20);
+    /// The index of the row labelled `label`.
+    fn row_of(state: &SettingsState, label: &str) -> usize {
+        state
+            .rows
+            .iter()
+            .position(|row| match row {
+                Row::Field(s, f) => state.sections[*s].fields[*f].label == label,
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("no row labelled {label}"))
+    }
+
+    fn select(state: &mut SettingsState, label: &str) {
+        state.selected_index = row_of(state, label);
+    }
+
+    fn press(state: &mut SettingsState, config: &mut Config, actions: &[Action]) {
+        for &action in actions {
+            let _ = handle_key(state, config, action);
+        }
+    }
+
+    fn components_editor(state: &SettingsState) -> (usize, bool) {
+        match state.editing {
+            Editing::Components { selected, armed } => (selected, armed),
+            ref other => panic!("not editing the components: {other:?}"),
+        }
+    }
+
+    fn typing(text: &str) -> Vec<Action> {
+        text.chars().map(Action::Char).collect()
     }
 
     #[test]
@@ -1458,22 +1181,18 @@ mod tests {
     #[test]
     fn a_click_below_an_expanded_component_list_selects_the_row_below() {
         let mut state = SettingsState::new();
-        let mut config = crate::config::Config::default();
-        let list_row = state
-            .rows
-            .iter()
-            .position(|r| matches!(r, SettingsRow::ComponentList { .. }))
-            .unwrap();
+        let mut config = Config::default();
+        let list_row = row_of(&state, "Sidebar components");
         state.selected_index = list_row;
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(state.editing);
+        press(&mut state, &mut config, &[Action::Select]);
+        assert!(matches!(state.editing, Editing::Components { .. }));
 
         let area = Rect::new(0, 0, 40, 30);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 30)).unwrap();
         let mut rows = ListRows::default();
         terminal
-            .draw(|frame| rows = draw(frame, &state, &config, area))
+            .draw(|frame| rows = draw(frame, &state, &config, &Palette::default(), area))
             .unwrap();
         let list_height = rows.heights[list_row];
         assert!(list_height > 1, "the edited list should be expanded");
@@ -1487,179 +1206,300 @@ mod tests {
             header_y + 1
         ));
         assert_eq!(state.selected_index, list_row);
-        assert!(state.editing);
+        assert!(matches!(state.editing, Editing::Components { .. }));
 
         // The first line below it is the next row, which the click selects
         // (cancelling the edit).
         let below_y = header_y + list_height;
         let below = (list_row + 1..state.rows.len())
-            .find(|&i| !is_non_selectable(&state.rows[i]))
+            .find(|&i| state.rows[i].is_selectable())
             .unwrap();
         let _ = handle_mouse_click(&mut state, &mut config, &rows, below_y);
         assert_eq!(state.selected_index, below);
     }
 
     #[test]
-    fn test_settings_component_order_row() {
+    fn the_component_list_is_reordered_added_to_and_removed_from() {
+        use SidebarComponent::{Lyrics, Queue, SimilarSongs};
         let mut state = SettingsState::new();
-        let mut config = crate::config::Config::default();
+        let mut config = Config::default();
+        select(&mut state, "Sidebar components");
+        assert_eq!(config.sidebar().components(), [Lyrics, SimilarSongs]);
 
-        // Find the "Sidebar components" row.
-        let row_idx = state
-            .rows
-            .iter()
-            .position(|r| {
-                matches!(r, SettingsRow::ComponentList { label, .. } if *label == "Sidebar components")
+        // Navigating within the list doesn't reorder it.
+        press(&mut state, &mut config, &[Action::Select, Action::MoveDown]);
+        assert_eq!(components_editor(&state), (1, false));
+        assert_eq!(config.sidebar().components(), [Lyrics, SimilarSongs]);
+
+        // An armed item slides.
+        press(&mut state, &mut config, &[Action::Select, Action::MoveUp]);
+        assert_eq!(components_editor(&state), (0, true));
+        assert_eq!(config.sidebar().components(), [SimilarSongs, Lyrics]);
+        press(&mut state, &mut config, &[Action::MoveDown]);
+        assert_eq!(config.sidebar().components(), [Lyrics, SimilarSongs]);
+        assert_eq!(components_editor(&state), (1, true));
+
+        // Adding appends the first absent component, rebalancing the heights.
+        press(&mut state, &mut config, &[Action::AddComponent]);
+        assert_eq!(config.sidebar().components(), [Lyrics, SimilarSongs, Queue]);
+        assert_eq!(config.sidebar().heights().len(), 3);
+        assert_eq!(components_editor(&state), (2, true));
+
+        // Esc disarms first; then an armed Enter confirms and ends the edit.
+        press(&mut state, &mut config, &[Action::Back]);
+        assert_eq!(components_editor(&state), (2, false));
+        press(&mut state, &mut config, &[Action::Select, Action::Select]);
+        assert_eq!(state.editing, Editing::None);
+
+        // An armed item is deleted.
+        press(
+            &mut state,
+            &mut config,
+            &[
+                Action::Select,
+                Action::MoveDown,
+                Action::MoveDown,
+                Action::Select,
+                Action::DeleteChar,
+            ],
+        );
+        assert_eq!(config.sidebar().components(), [Lyrics, SimilarSongs]);
+        assert_eq!(components_editor(&state), (1, false));
+
+        // A second Esc ends the edit.
+        press(&mut state, &mut config, &[Action::Back]);
+        assert_eq!(state.editing, Editing::None);
+    }
+
+    #[test]
+    fn a_toggle_row_toggles_its_setting() {
+        let mut state = SettingsState::new();
+        let mut config = Config::default();
+        select(&mut state, "Sidebar enabled");
+        assert!(config.sidebar().enabled);
+        press(&mut state, &mut config, &[Action::Select]);
+        assert!(!config.sidebar().enabled);
+    }
+
+    #[test]
+    fn a_choice_row_cycles_through_the_enum() {
+        let mut state = SettingsState::new();
+        let mut config = Config::default();
+        select(&mut state, "Sidebar position");
+        assert_eq!(config.sidebar().position, SidebarPosition::Right);
+        press(&mut state, &mut config, &[Action::Select]);
+        assert_eq!(config.sidebar().position, SidebarPosition::Left);
+        press(&mut state, &mut config, &[Action::Select]);
+        assert_eq!(config.sidebar().position, SidebarPosition::Right);
+    }
+
+    #[test]
+    fn a_number_row_takes_typed_numbers_within_its_range() {
+        let mut state = SettingsState::new();
+        let mut config = Config::default();
+        select(&mut state, "Similar songs count");
+        assert_eq!(config.sidebar().similar_songs_count, 20);
+
+        press(&mut state, &mut config, &[Action::Select]);
+        // The buffer starts as "20".
+        press(
+            &mut state,
+            &mut config,
+            &[Action::DeleteChar, Action::DeleteChar],
+        );
+        press(&mut state, &mut config, &typing("50"));
+        press(&mut state, &mut config, &[Action::Select]);
+        assert_eq!(config.sidebar().similar_songs_count, 50);
+        assert_eq!(state.editing, Editing::None);
+
+        // A number past the range is clamped to it.
+        press(
+            &mut state,
+            &mut config,
+            &[Action::Select, Action::Char('0')],
+        );
+        press(&mut state, &mut config, &[Action::Select]);
+        assert_eq!(config.sidebar().similar_songs_count, 100);
+    }
+
+    /// Text that isn't a number is refused with an error, and the edit
+    /// stays open with the text, rather than being silently dropped.
+    #[test]
+    fn an_invalid_number_shows_an_error() {
+        let mut state = SettingsState::new();
+        let mut config = Config::default();
+        select(&mut state, "Album spacing");
+        press(
+            &mut state,
+            &mut config,
+            &[Action::Select, Action::DeleteChar],
+        );
+        press(&mut state, &mut config, &typing("lots"));
+        press(&mut state, &mut config, &[Action::Select]);
+
+        assert_eq!(config.shared_layout().album_spacing, 1);
+        let Editing::Text { buffer, error } = &state.editing else {
+            panic!("the edit should stay open");
+        };
+        assert_eq!(buffer, "lots");
+        let error = error.as_deref().expect("an error should be shown");
+        assert_eq!(error, "enter a number from 0 to 10");
+
+        // The error is drawn beside the text.
+        let area = Rect::new(0, 0, 60, 60);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 60)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, &state, &config, &Palette::default(), area);
             })
-            .expect("Sidebar components row should exist");
-        state.selected_index = row_idx;
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains(error), "{screen}");
 
-        // Default order is [Lyrics, SimilarSongs].
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
-        );
+        // Typing clears the error; a valid number is then taken.
+        press(&mut state, &mut config, &typing("x"));
+        assert!(matches!(&state.editing, Editing::Text { error: None, .. }));
+        press(&mut state, &mut config, &[Action::DeleteChar]);
+        press(&mut state, &mut config, &[Action::DeleteChar]);
+        press(&mut state, &mut config, &[Action::DeleteChar]);
+        press(&mut state, &mut config, &[Action::DeleteChar]);
+        press(&mut state, &mut config, &[Action::DeleteChar]);
+        press(&mut state, &mut config, &typing("3"));
+        press(&mut state, &mut config, &[Action::Select]);
+        assert_eq!(config.shared_layout().album_spacing, 3);
+    }
 
-        // Enter editing mode.
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(state.editing);
-        assert_eq!(state.component_list_sel, 0);
-        assert!(!state.component_list_armed);
+    /// A section's reset resets the fields shown in it and nothing else: a
+    /// layout reset leaves the sidebar and the panel widths alone, and a
+    /// colour group's reset leaves the other groups alone.
+    #[test]
+    fn a_section_reset_only_resets_its_section() {
+        let mut state = SettingsState::new();
+        let mut config = Config::default();
+        config.shared_layout_mut().album_spacing = 4;
+        config.layout_mut().show_inline_lyrics = true;
+        config.layout_mut().sidebar_width = 50;
+        config.layout_mut().settings_sidebar_width = 60;
+        config.sidebar_mut().enabled = false;
+        config
+            .sidebar_mut()
+            .set_components(vec![SidebarComponent::Queue]);
+        config.style_mut().library.album = [0.1, 0.2, 0.3];
+        config.style_mut().panels.border = [0.4, 0.5, 0.6];
 
-        // Navigate down (not armed → moves selection, no reorder).
-        let _ = handle_key(&mut state, &mut config, Action::MoveDown);
-        assert_eq!(state.component_list_sel, 1);
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
-        );
+        select(&mut state, "Album spacing");
+        press(&mut state, &mut config, &[Action::ResetSection]);
+        assert_eq!(config.shared_layout().album_spacing, 1);
+        assert!(!config.layout().show_inline_lyrics);
+        assert_eq!(config.layout().sidebar_width, 50);
+        assert_eq!(config.layout().settings_sidebar_width, 60);
+        assert!(!config.sidebar().enabled);
+        assert_eq!(config.sidebar().components(), [SidebarComponent::Queue]);
 
-        // Enter arms the item; armed MoveDown slides the selected item down.
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(state.component_list_armed);
-        // (Selection is at 1 from the navigation above; navigate to the top
-        // while armed slides: move up once swaps 1↔0.)
-        let _ = handle_key(&mut state, &mut config, Action::MoveUp);
-        assert_eq!(state.component_list_sel, 0);
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![SidebarComponent::SimilarSongs, SidebarComponent::Lyrics]
-        );
-        // Armed MoveDown slides lyrics back below similar songs.
-        let _ = handle_key(&mut state, &mut config, Action::MoveDown);
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
-        );
-        assert_eq!(state.component_list_sel, 1);
-
-        // Add: with Lyrics and SimilarSongs present, adding picks Queue (the first absent).
-        let _ = handle_key(&mut state, &mut config, Action::AddComponent);
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![
-                SidebarComponent::Lyrics,
-                SidebarComponent::SimilarSongs,
-                SidebarComponent::Queue
-            ]
-        );
-
-        // Esc disarms the armed item (armed Select now confirms and exits).
-        let _ = handle_key(&mut state, &mut config, Action::Back);
-        assert!(!state.component_list_armed);
-        assert!(state.editing);
-        // Re-arm to verify armed Select confirms and exits editing.
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(state.component_list_armed);
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(!state.component_list_armed);
-        assert!(!state.editing);
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![
-                SidebarComponent::Lyrics,
-                SidebarComponent::SimilarSongs,
-                SidebarComponent::Queue
-            ]
-        );
-
-        // Re-enter editing and delete queue.
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(state.editing);
-        let _ = handle_key(&mut state, &mut config, Action::MoveDown);
-        let _ = handle_key(&mut state, &mut config, Action::MoveDown);
-        assert_eq!(state.component_list_sel, 2);
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(state.component_list_armed);
-        let _ = handle_key(&mut state, &mut config, Action::DeleteChar);
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
-        );
-        assert_eq!(state.component_list_sel, 1);
-        assert!(!state.component_list_armed);
-
-        // Add 'a' again: re-adds Queue (the first absent).
-        let _ = handle_key(&mut state, &mut config, Action::AddComponent);
-        assert_eq!(
-            config.shared.layout.shared.sidebar.components(),
-            vec![
-                SidebarComponent::Lyrics,
-                SidebarComponent::SimilarSongs,
-                SidebarComponent::Queue
-            ]
-        );
-        assert_eq!(config.shared.layout.shared.sidebar.heights().len(), 3);
-        // Adding arms the new item; Esc disarms it first...
-        assert!(state.component_list_armed);
-        let _ = handle_key(&mut state, &mut config, Action::Back);
-        assert!(!state.component_list_armed);
-        assert!(state.editing);
-        // ...and a second Esc exits editing.
-        let _ = handle_key(&mut state, &mut config, Action::Back);
-        assert!(!state.editing);
+        // The library colours, of which "Album" is the first.
+        let album = state
+            .rows
+            .iter()
+            .position(|row| match row {
+                Row::Field(s, f) => {
+                    state.sections[*s].title == "Library"
+                        && state.sections[*s].fields[*f].label == "Album"
+                }
+                _ => false,
+            })
+            .unwrap();
+        state.selected_index = album;
+        press(&mut state, &mut config, &[Action::ResetSection]);
+        assert_eq!(config.style().library, Default::default());
+        assert_eq!(config.style().panels.border, [0.4, 0.5, 0.6]);
     }
 
     #[test]
-    fn sidebar_enabled_row_toggles_config() {
+    fn a_field_reset_restores_its_default() {
         let mut state = SettingsState::new();
-        let mut config = crate::config::Config::default();
+        let mut config = Config::default();
+        config.shared.server.username = "someone".into();
+        select(&mut state, "Username");
+        let outcome = handle_key(&mut state, &mut config, Action::ResetField);
+        assert_eq!(
+            config.shared.server.username,
+            Config::default().shared.server.username
+        );
+        // The server changed, so the library reloads.
+        assert_eq!(
+            outcome,
+            SettingsOutcome::Edited {
+                server_changed: true
+            }
+        );
+        // Resetting it again changes nothing.
+        assert_eq!(
+            handle_key(&mut state, &mut config, Action::ResetField),
+            SettingsOutcome::UNCHANGED
+        );
+    }
 
-        let row_idx = state
-            .rows
+    /// A password is masked with one asterisk per character, however many
+    /// bytes it takes.
+    #[test]
+    fn a_password_is_masked_by_characters() {
+        let state = SettingsState::new();
+        let mut config = Config::default();
+        config.shared.server.password = "pässwörd".into();
+        let row = row_of(&state, "Password");
+        let text = render_row(
+            &state,
+            state.rows[row],
+            &config,
+            &RowLook::new(&Palette::default()),
+            None,
+        );
+        let line: String = text.lines[0]
+            .spans
             .iter()
-            .position(|r| matches!(r, SettingsRow::BoolField { label, .. } if *label == "Sidebar enabled"))
-            .expect("Sidebar enabled row should exist");
-        state.selected_index = row_idx;
-
-        assert!(config.shared.layout.shared.sidebar.enabled);
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(!config.shared.layout.shared.sidebar.enabled);
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(line.starts_with("Password: ********"), "{line}");
+        assert!(!line.contains("*********"), "{line}");
     }
 
     #[test]
-    fn similar_songs_count_row_edits() {
+    fn colour_components_are_adjusted_in_turn() {
         let mut state = SettingsState::new();
-        let mut config = crate::config::Config::default();
+        let mut config = Config::default();
+        select(&mut state, "Background");
+        let before = config.style().general.background;
+        press(
+            &mut state,
+            &mut config,
+            &[Action::Select, Action::MoveRight, Action::PageUp],
+        );
+        let after = config.style().general.background;
+        assert_eq!(after[0], before[0]);
+        assert!((after[1] - (before[1] + 0.05)).abs() < 1e-6);
+        // Left from the first component wraps to the last.
+        press(
+            &mut state,
+            &mut config,
+            &[Action::MoveLeft, Action::MoveLeft, Action::MoveDown],
+        );
+        assert!((config.style().general.background[2] - (before[2] - 0.01).max(0.0)).abs() < 1e-6);
+    }
 
-        let row_idx = state
-            .rows
-            .iter()
-            .position(|r| matches!(r, SettingsRow::UsizeField { label, .. } if *label == "Similar songs count"))
-            .expect("Similar songs count row should exist");
-        state.selected_index = row_idx;
-
-        assert_eq!(config.shared.layout.shared.sidebar.similar_songs_count, 20);
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert!(state.editing);
-        // The buffer starts as "20"; clear it then type "50".
-        for _ in 0..2 {
-            let _ = handle_key(&mut state, &mut config, Action::DeleteChar);
+    /// Sections are separated by exactly one blank row.
+    #[test]
+    fn sections_are_separated_by_one_spacer() {
+        let state = SettingsState::new();
+        for pair in state.rows.windows(2) {
+            assert!(pair != [Row::Spacer, Row::Spacer]);
         }
-        for c in "50".chars() {
-            let _ = handle_key(&mut state, &mut config, Action::Char(c));
-        }
-        let _ = handle_key(&mut state, &mut config, Action::Select);
-        assert_eq!(config.shared.layout.shared.sidebar.similar_songs_count, 50);
+        assert!(matches!(state.rows[0], Row::Header(0)));
     }
 }

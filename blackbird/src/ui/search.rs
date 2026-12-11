@@ -1,13 +1,12 @@
 //! The search panel: a query line over the matching tracks.
 
-use blackbird_client_shared::style as shared_style;
 use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Paragraph},
 };
 
 use crate::{
@@ -17,8 +16,10 @@ use crate::{
 };
 
 use super::{
-    ToColor,
-    list_view::{ListView, TrackRows},
+    dim_message, framed_block,
+    list_view::{ListLook, ListView},
+    palette::Palette,
+    track_line::TrackRows,
 };
 
 /// The shortest query that is searched for, in characters.
@@ -143,29 +144,21 @@ pub(crate) fn release(app: &mut App) {
 pub fn draw(
     frame: &mut Frame,
     search: &mut SearchState,
-    style: &shared_style::Style,
+    palette: &Palette,
     logic: &bc::Logic,
     mouse: Option<(u16, u16)>,
     area: Rect,
     results: Rect,
 ) {
-    let block = Block::default()
-        .title(" Search ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(style.panels.border().to_color()));
-    frame.render_widget(block, area);
+    let colors = &palette.colors;
+    frame.render_widget(framed_block(" Search ", colors.panels.border), area);
     let [query_line, _] = split(area);
 
+    let highlight = Style::default().fg(colors.panels.search_highlight);
     let input = Paragraph::new(Line::from(vec![
-        Span::styled("> ", Style::default().fg(style.panels.border().to_color())),
-        Span::styled(
-            &search.query,
-            Style::default().fg(style.general.text().to_color()),
-        ),
-        Span::styled(
-            "\u{2588}",
-            Style::default().fg(style.panels.border().to_color()),
-        ),
+        Span::styled("> ", highlight),
+        Span::styled(&search.query, Style::default().fg(colors.general.text)),
+        Span::styled("\u{2588}", highlight),
     ]));
     frame.render_widget(input, query_line);
 
@@ -179,24 +172,24 @@ pub fn draw(
         None
     };
     if let Some(hint) = hint {
-        let hint = Paragraph::new(hint)
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(hint, results);
+        frame.render_widget(dim_message(hint, palette), results);
         return;
     }
 
     let library = logic.library();
-    search.list.draw_tracks(
+    let rows = TrackRows {
+        tracks: &search.results,
+        current: None,
+        library: &library,
+        palette,
+        title: |colors| colors.library.track_name,
+    };
+    search.list.draw(
         frame,
         results,
-        TrackRows {
-            tracks: &search.results,
-            current: None,
-            library: &library,
-            style,
-        },
-        mouse,
-        true,
+        search.results.len(),
+        ListLook::new(palette, mouse, true),
+        |row| rows.line(row),
     );
 }
 

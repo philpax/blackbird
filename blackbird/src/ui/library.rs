@@ -8,7 +8,6 @@ use blackbird_client_shared::{
 use blackbird_core::{
     self as bc, SortOrder,
     blackbird_state::{AlbumId, CoverArtId, TrackId},
-    util::seconds_to_hms_string,
 };
 use ratatui::{
     Frame,
@@ -17,75 +16,65 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{List, ListItem, ListState, Paragraph},
 };
-use ratatui_image::{
-    protocol::Protocol,
-    sliced::{SignedPosition, SlicedImage, SlicedProtocol},
-};
+use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
+use smallvec::SmallVec;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    app::App,
-    cover_art::{ArtColorGrid, THUMBNAIL_GRID_SIZE},
+    app::{App, StarTarget},
+    cover_art::{ArtColorGrid, CoverArtCache},
     input::Handled,
     keys::Action,
     ui::album_art_overlay::AlbumArtOverlay,
 };
 
 use super::{
-    ToColor,
+    art::{Thumbnail, halfblock_row},
     flat_library::{BuildKey, FlatLibrary, LibraryEntry},
     heart_to_tui,
+    palette::Palette,
     scroll::{DragKind, InertiaTick, Release, Scroller},
-    string_to_color,
+    track_line::{self, Segment, TrackLine},
 };
 
 /// Lines past the bottom of the screen whose entries are built too, so that
 /// partly visible entries are drawn whole.
 const VISIBLE_BUFFER_LINES: usize = 5;
 
-/// Context for rendering a single `LibraryEntry` into a `ListItem`.
-///
-/// Extracted so that both the main library view and the settings preview
-/// can share the same rendering logic.
-pub(crate) struct EntryRenderContext<'a> {
-    pub album_art_style: AlbumArtStyle,
-    pub list_width: usize,
+/// What drawing a frame of the library knows beyond each entry: the
+/// geometry, the colours, and what is selected, hovered, and playing.
+struct EntryRenderContext<'a> {
+    album_art_style: AlbumArtStyle,
+    list_width: usize,
     /// Geometry of the large BelowAlbum art column, shared by the blank
     /// reservation spans, the half-block rendering, and the image overlay.
-    pub large_art: super::layout::ArtColumn,
-    pub background_color: Color,
-    pub album_color: Color,
-    pub album_year_color: Color,
-    pub album_length_color: Color,
-    pub track_number_color: Color,
-    pub track_name_color: Color,
-    pub track_name_playing_color: Color,
-    pub track_name_hovered_color: Color,
-    pub track_length_color: Color,
-    pub track_duration_color: Color,
-    pub playing_track_id: Option<&'a TrackId>,
-    pub selected_index: usize,
-    pub underline_index: Option<usize>,
-    pub hovered_heart_index: Option<usize>,
-    pub hovered_entry_index: Option<usize>,
-    pub art_colors: &'a HashMap<CoverArtId, Arc<ArtColorGrid>>,
-    pub large_art_grids: &'a HashMap<CoverArtId, Arc<ArtColorGrid>>,
-    /// When `true`, image protocols are available for visible groups —
-    /// `render_library_entry` renders blank spaces in the art columns
-    /// instead of half-block art, reserving space for `SlicedImage`
-    /// widgets rendered on top afterward.
-    pub has_image_protocol: bool,
+    large_art: super::layout::ArtColumn,
+    palette: &'a Palette,
+    playing_track_id: Option<&'a TrackId>,
+    selected_index: usize,
+    underline_index: Option<usize>,
+    hovered_heart_index: Option<usize>,
+    hovered_entry_index: Option<usize>,
+    large_art_grids: &'a HashMap<CoverArtId, Arc<ArtColorGrid>>,
+    /// When `true`, image protocols are available for the large art of
+    /// visible groups: `render_library_entry` renders blank spaces in the
+    /// art column instead of half-block art, reserving space for the
+    /// `SlicedImage` widgets rendered on top afterward.
+    has_image_protocol: bool,
 }
 
 /// Renders a single `LibraryEntry` at the given absolute index into its
 /// styled lines. Callers wrap the result in a `ListItem`; the library view
-/// may first clip lines that are scrolled above the viewport.
-pub(crate) fn render_library_entry<'a>(
+/// may first clip lines that are scrolled above the viewport. Thumbnails
+/// are drawn over the blank cells reserved for them afterwards.
+fn render_library_entry<'a>(
     entry: &'a LibraryEntry,
     i: usize,
     ctx: &EntryRenderContext<'a>,
 ) -> Text<'a> {
+    let colors = &ctx.palette.colors;
     let is_selected = i == ctx.selected_index;
+    let is_heart_hovered = ctx.hovered_heart_index == Some(i) || ctx.hovered_entry_index == Some(i);
     match entry {
         LibraryEntry::GroupHeader {
             artist,
@@ -94,138 +83,58 @@ pub(crate) fn render_library_entry<'a>(
             created,
             duration,
             starred,
-            cover_art_id,
             ..
         } => {
-            let is_heart_hovered =
-                ctx.hovered_heart_index == Some(i) || ctx.hovered_entry_index == Some(i);
             let (heart, heart_style) = heart_to_tui(
                 HeartState::from_interaction(*starred, is_heart_hovered),
-                ctx.track_duration_color,
+                colors.general.dim,
             );
-
-            // Format year and added date.
             let year_str = year.map(|y| format!(" ({y})")).unwrap_or_default();
             let added_str = created
                 .as_ref()
                 .and_then(|c| c.get(..10))
                 .map(|d| format!(" +{d}"))
                 .unwrap_or_default();
-            let dur_str = seconds_to_hms_string(*duration, false);
 
-            match ctx.album_art_style {
+            // A LeftOfAlbum header leaves the thumbnail's column blank for
+            // the thumbnail drawn over it.
+            let lead_width = match ctx.album_art_style {
                 AlbumArtStyle::LeftOfAlbum => {
-                    let colors = cover_art_id
-                        .as_ref()
-                        .and_then(|id| ctx.art_colors.get(id))
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            Arc::new(ArtColorGrid::empty(
-                                THUMBNAIL_GRID_SIZE,
-                                THUMBNAIL_GRID_SIZE,
-                            ))
-                        });
-
-                    let thumbnail = super::layout::ArtColumn::thumbnail();
-                    let mut line1_spans =
-                        vec![Span::raw(" ".repeat(thumbnail.left_margin as usize))];
-                    if ctx.has_image_protocol {
-                        // Reserve space for the Image widget overlay.
-                        line1_spans.push(Span::raw(" ".repeat(thumbnail.cols as usize)));
-                    } else {
-                        line1_spans.extend(super::art_row_spans(&colors, 0, 1));
-                    }
-                    line1_spans.push(Span::raw(" ".repeat(thumbnail.right_margin as usize)));
-                    line1_spans.push(Span::styled(
-                        artist,
-                        Style::default().fg(string_to_color(artist)),
-                    ));
-                    let line1 = Line::from(line1_spans);
-
-                    let left_content_width = thumbnail.total_width() as usize
-                        + album.width()
-                        + year_str.width()
-                        + added_str.width();
-                    let right_content = format!(" {dur_str} ");
-                    let right_width = right_content.width() + 1;
-                    let padding_needed = ctx
-                        .list_width
-                        .saturating_sub(left_content_width + right_width);
-
-                    let mut line2_spans =
-                        vec![Span::raw(" ".repeat(thumbnail.left_margin as usize))];
-                    if ctx.has_image_protocol {
-                        line2_spans.push(Span::raw(" ".repeat(thumbnail.cols as usize)));
-                    } else {
-                        line2_spans.extend(super::art_row_spans(&colors, 2, 3));
-                    }
-                    line2_spans.push(Span::raw(" ".repeat(thumbnail.right_margin as usize)));
-                    let content_start = line2_spans.len();
-                    line2_spans.push(Span::styled(album, Style::default().fg(ctx.album_color)));
-                    line2_spans.push(Span::styled(
-                        year_str,
-                        Style::default().fg(ctx.album_year_color),
-                    ));
-                    line2_spans.push(Span::styled(
-                        added_str,
-                        Style::default().fg(ctx.album_year_color),
-                    ));
-                    line2_spans.push(Span::raw(" ".repeat(padding_needed)));
-                    line2_spans.push(Span::styled(
-                        right_content,
-                        Style::default().fg(ctx.album_length_color),
-                    ));
-                    line2_spans.push(Span::styled(heart, heart_style));
-
-                    if ctx.underline_index == Some(i) {
-                        for span in &mut line2_spans[content_start..] {
-                            span.style = span.style.add_modifier(Modifier::UNDERLINED);
-                        }
-                    }
-
-                    Text::from(vec![line1, Line::from(line2_spans)])
+                    super::layout::ArtColumn::thumbnail().total_width() as usize
                 }
-                AlbumArtStyle::BelowAlbum => {
-                    let line1 = Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled(artist, Style::default().fg(string_to_color(artist))),
-                    ]);
+                AlbumArtStyle::BelowAlbum => 1,
+            };
+            let lead = || Span::raw(" ".repeat(lead_width));
+            let line1 = Line::from(vec![
+                lead(),
+                Span::styled(artist, Style::default().fg(Palette::artist(artist, false))),
+            ]);
 
-                    let left_content_width =
-                        1 + album.width() + year_str.width() + added_str.width();
-                    let right_content = format!(" {dur_str} ");
-                    let right_width = right_content.width() + 1;
-                    let padding_needed = ctx
-                        .list_width
-                        .saturating_sub(left_content_width + right_width);
+            let left_content_width =
+                lead_width + album.width() + year_str.width() + added_str.width();
+            let right_content = format!(" {} ", track_line::duration(*duration));
+            let right_width = right_content.width() + 1;
+            let padding_needed = ctx
+                .list_width
+                .saturating_sub(left_content_width + right_width);
 
-                    let mut line2_spans = vec![Span::raw(" ")];
-                    let content_start = line2_spans.len();
-                    line2_spans.push(Span::styled(album, Style::default().fg(ctx.album_color)));
-                    line2_spans.push(Span::styled(
-                        year_str,
-                        Style::default().fg(ctx.album_year_color),
-                    ));
-                    line2_spans.push(Span::styled(
-                        added_str,
-                        Style::default().fg(ctx.album_year_color),
-                    ));
-                    line2_spans.push(Span::raw(" ".repeat(padding_needed)));
-                    line2_spans.push(Span::styled(
-                        right_content,
-                        Style::default().fg(ctx.album_length_color),
-                    ));
-                    line2_spans.push(Span::styled(heart, heart_style));
-
-                    if ctx.underline_index == Some(i) {
-                        for span in &mut line2_spans[content_start..] {
-                            span.style = span.style.add_modifier(Modifier::UNDERLINED);
-                        }
-                    }
-
-                    Text::from(vec![line1, Line::from(line2_spans)])
-                }
+            let year_style = Style::default().fg(colors.library.album_year);
+            let mut line2_spans = vec![
+                lead(),
+                Span::styled(album, Style::default().fg(colors.library.album)),
+                Span::styled(year_str, year_style),
+                Span::styled(added_str, year_style),
+                Span::raw(" ".repeat(padding_needed)),
+                Span::styled(
+                    right_content,
+                    Style::default().fg(colors.library.album_length),
+                ),
+                Span::styled(heart, heart_style),
+            ];
+            if ctx.underline_index == Some(i) {
+                underline(&mut line2_spans[1..]);
             }
+            Text::from(vec![line1, Line::from(line2_spans)])
         }
         LibraryEntry::Track {
             id,
@@ -241,184 +150,99 @@ pub(crate) fn render_library_entry<'a>(
             track_index_in_group,
         } => {
             let is_playing = ctx.playing_track_id == Some(id);
-            let is_heart_hovered =
-                ctx.hovered_heart_index == Some(i) || ctx.hovered_entry_index == Some(i);
             let (heart, heart_style) = heart_to_tui(
                 HeartState::from_interaction(*starred, is_heart_hovered),
-                ctx.track_duration_color,
+                colors.general.dim,
             );
-
-            let track_str = if let Some(disc) = disc_number {
-                format!("{disc}.{}", track_number.unwrap_or(0))
-            } else {
-                format!("{}", track_number.unwrap_or(0))
-            };
-
-            let dur_str = duration
-                .map(|d| seconds_to_hms_string(d, false))
-                .unwrap_or_default();
-
+            let playing_style = Style::default()
+                .fg(colors.library.track_name_playing)
+                .add_modifier(Modifier::BOLD);
             let title_style = if is_playing {
-                Style::default()
-                    .fg(ctx.track_name_playing_color)
-                    .add_modifier(Modifier::BOLD)
+                playing_style
             } else if is_selected {
-                Style::default().fg(ctx.track_name_hovered_color)
+                Style::default().fg(colors.library.track_name_hovered)
             } else {
-                Style::default().fg(ctx.track_name_color)
+                Style::default().fg(colors.library.track_name)
             };
 
-            // Two-pass budgeting for track layout.
-            // Priority (highest to lowest): fixed left > title > play count > artist > right.
-            // Duration and heart are always visible and right-aligned.
-            // Artist fills remaining space between left content and right content.
-            // Truncation order: artist (dropped first) → play count → title.
-
-            // --- Build fixed-left spans (never truncated). ---
-            let mut left_spans: Vec<Span<'_>> = Vec::new();
-            let indent_width: usize;
-            let underline_start: usize;
-
+            // The lead: the indent (or the large art's row), the track
+            // number, and the playing indicator.
+            let mut lead: Vec<Span<'_>> = Vec::new();
             match ctx.album_art_style {
                 AlbumArtStyle::LeftOfAlbum => {
-                    left_spans.push(Span::raw(" ".repeat(super::layout::TRACK_INDENT)));
-                    indent_width = super::layout::TRACK_INDENT;
-                    underline_start = 1;
+                    lead.push(Span::raw(" ".repeat(super::layout::TRACK_INDENT)));
                 }
                 AlbumArtStyle::BelowAlbum => {
-                    indent_width = ctx.large_art.total_width() as usize;
-
                     if *track_index_in_group < ctx.large_art.rows as usize {
                         large_art_row_spans(
-                            &mut left_spans,
+                            &mut lead,
                             ctx,
                             cover_art_id.as_ref(),
                             *track_index_in_group,
                         );
                     } else {
-                        left_spans.push(Span::raw(" ".repeat(indent_width)));
+                        lead.push(Span::raw(" ".repeat(ctx.large_art.total_width() as usize)));
                     }
-                    underline_start = left_spans.len();
                 }
             }
-
-            let track_num_formatted = format!("{:>5} ", track_str);
-            let track_num_width = track_num_formatted.width();
-            left_spans.push(Span::styled(
-                track_num_formatted,
-                Style::default().fg(ctx.track_number_color),
-            ));
-
-            let playing_width = if is_playing {
-                left_spans.push(Span::styled(
-                    "\u{25B6} ",
-                    Style::default()
-                        .fg(ctx.track_name_playing_color)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                2
-            } else {
-                0
+            let underline_start = lead.len();
+            let track_str = match disc_number {
+                Some(disc) => format!("{disc}.{}", track_number.unwrap_or(0)),
+                None => format!("{}", track_number.unwrap_or(0)),
             };
-
-            // --- Budget-based layout using segment solver. ---
-            // Segments (in display order): title, play count, artist.
-            // Fixed elements: indent/art, track number, ▶ indicator, right side.
-            let fixed_left_width = indent_width + track_num_width + playing_width;
-            let right_width = dur_str.width() + 3; // space + dur + space + heart
-            let variable_budget = ctx
-                .list_width
-                .saturating_sub(fixed_left_width + right_width);
-
-            // Build segments for the solver. Each segment carries its content
-            // and style so the renderer is a dumb linear emitter.
-            let mut segments: Vec<Segment> = Vec::new();
-
-            // Title (priority 1, never dropped).
-            let title_width = title.width();
-            segments.push(Segment {
-                priority: 1,
-                max_width: title_width,
-                min_width: 1,
-                separator: 0,
-                content: title.clone(),
-                style: title_style,
-            });
-
-            // Play count (priority 2, droppable, leading space as separator).
-            if let Some(pc) = play_count {
-                let pc_num = pc.to_string();
-                segments.push(Segment {
-                    priority: 2,
-                    max_width: pc_num.width(),
-                    min_width: 0,
-                    separator: 1, // leading space
-                    content: pc_num,
-                    style: Style::default().fg(ctx.track_number_color),
-                });
+            lead.push(Span::styled(
+                format!("{track_str:>5} "),
+                Style::default().fg(colors.library.track_number),
+            ));
+            if is_playing {
+                lead.push(Span::styled("\u{25B6} ", playing_style));
             }
 
-            // Artist (priority 3, droppable, leading space separator).
+            // The title is never dropped; the play count and then the track
+            // artist (right-aligned, and only if it isn't the album's) give
+            // way first.
+            let mut segments = SmallVec::new();
+            segments.push(Segment::kept(1, 0, title.clone(), title_style));
+            if let Some(play_count) = play_count {
+                segments.push(Segment::droppable(
+                    2,
+                    1,
+                    play_count.to_string(),
+                    Style::default().fg(colors.library.track_number),
+                ));
+            }
             if let Some(track_artist) = artist
                 && track_artist != album_artist
             {
                 segments.push(Segment {
-                    priority: 3,
-                    max_width: track_artist.width(),
-                    min_width: 0,
-                    separator: 1, // leading space before artist
-                    content: track_artist.clone(),
-                    style: Style::default().fg(string_to_color(track_artist)),
+                    flex_before: true,
+                    ..Segment::droppable(
+                        3,
+                        1,
+                        track_artist.clone(),
+                        Style::default().fg(Palette::artist(track_artist, false)),
+                    )
                 });
             }
 
-            // Solve allocations.
-            let (allocs, padding) = allocate_segments(&segments, variable_budget);
-
-            // --- Dumb linear emitter: iterate segments and emit spans. ---
-            // The artist (priority 3) is right-aligned by emitting padding before it.
-            // If there's no artist or it was dropped, padding goes after all segments.
-            let artist_idx = segments.iter().position(|s| s.priority == 3);
-            let artist_allocated = artist_idx.map(|idx| allocs[idx] > 0).unwrap_or(false);
-
-            for (i, (seg, &alloc)) in segments.iter().zip(allocs.iter()).enumerate() {
-                if alloc == 0 {
-                    continue;
-                }
-                // Emit padding before the artist to right-align it.
-                if Some(i) == artist_idx && padding > 0 {
-                    left_spans.push(Span::raw(" ".repeat(padding)));
-                }
-                // Emit separator spaces.
-                if seg.separator > 0 {
-                    left_spans.push(Span::raw(" ".repeat(seg.separator)));
-                }
-                // Emit content truncated to allocation.
-                let text = super::truncate_to_width(&seg.content, alloc);
-                left_spans.push(Span::styled(text, seg.style));
-            }
-
-            // No artist present or it was dropped: padding goes after all segments.
-            if !artist_allocated && padding > 0 {
-                left_spans.push(Span::raw(" ".repeat(padding)));
-            }
-
-            // Right side: space + duration + space + heart.
-            left_spans.push(Span::raw(" "));
-            left_spans.push(Span::styled(
-                dur_str,
-                Style::default().fg(ctx.track_length_color),
-            ));
-            left_spans.push(Span::raw(" "));
-            left_spans.push(Span::styled(heart, heart_style));
-
+            let line = TrackLine {
+                lead,
+                segments,
+                trail: vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        duration.map(track_line::duration).unwrap_or_default(),
+                        Style::default().fg(colors.library.track_length),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(heart, heart_style),
+                ],
+            };
+            let mut spans = line.into_spans(ctx.list_width);
             if ctx.underline_index == Some(i) {
-                for span in &mut left_spans[underline_start..] {
-                    span.style = span.style.add_modifier(Modifier::UNDERLINED);
-                }
+                underline(&mut spans[underline_start..]);
             }
-
-            Text::from(Line::from(left_spans))
+            Text::from(Line::from(spans))
         }
         LibraryEntry::GroupSpacer {
             cover_art_id,
@@ -436,6 +260,13 @@ pub(crate) fn render_library_entry<'a>(
             Text::from(Line::from(spans))
         }
         LibraryEntry::AlbumGap => Text::from(Line::from("")),
+    }
+}
+
+/// Underlines `spans`, as for the entry under the cursor.
+fn underline(spans: &mut [Span]) {
+    for span in spans {
+        span.style = span.style.add_modifier(Modifier::UNDERLINED);
     }
 }
 
@@ -474,27 +305,15 @@ fn large_art_row_spans<'a>(
     if ctx.has_image_protocol {
         // Reserve blank cells for the SlicedImage overlay.
         spans.push(Span::raw(" ".repeat(art.cols as usize)));
+    } else if let Some(grid) = cover_art_id.and_then(|id| ctx.large_art_grids.get(id)) {
+        spans.extend(halfblock_row(
+            grid,
+            term_row,
+            art.cols as usize,
+            ctx.palette.colors.general.background,
+        ));
     } else {
-        let grid = cover_art_id.and_then(|id| ctx.large_art_grids.get(id));
-        if let Some(grid) = grid {
-            let color_row_top = term_row * 2;
-            let color_row_bot = color_row_top + 1;
-            for col in 0..art.cols as usize {
-                let fg = if color_row_top < grid.rows() {
-                    grid.colors[color_row_top][col]
-                } else {
-                    ctx.background_color
-                };
-                let bg = if color_row_bot < grid.rows() {
-                    grid.colors[color_row_bot][col]
-                } else {
-                    ctx.background_color
-                };
-                spans.push(Span::styled("\u{2580}", Style::default().fg(fg).bg(bg)));
-            }
-        } else {
-            spans.push(Span::raw(" ".repeat(art.cols as usize)));
-        }
+        spans.push(Span::raw(" ".repeat(art.cols as usize)));
     }
 
     spans.push(Span::raw(" ".repeat(art.right_margin as usize)));
@@ -731,14 +550,14 @@ impl LibraryState {
 /// directing the user to the settings panel or config file.
 fn draw_connection_error(
     frame: &mut Frame,
-    style: &blackbird_client_shared::style::Style,
+    palette: &Palette,
     error: &str,
     config_path: &Path,
     area: Rect,
 ) {
-    let accent = style.library.track_name_playing().to_color();
-    let dim = style.library.track_duration().to_color();
-    let text_color = style.general.text().to_color();
+    let accent = palette.colors.library.track_name_playing;
+    let dim = palette.colors.general.dim;
+    let text_color = palette.colors.general.text;
 
     let config_path_str = config_path.display().to_string();
 
@@ -780,41 +599,18 @@ fn draw_connection_error(
 /// Draws the library wrapped in a "Library" frame (used when the sidebar is
 /// present, so the library matches the framed sidebar panels). `outer` is the
 /// full area the frame covers; the content draws into its inner rect.
-pub fn draw_in_frame(frame: &mut Frame, app: &mut App, outer: Rect, border_color: Color) {
-    let block = super::framed_block(" Library ", border_color);
+pub fn draw_in_frame(frame: &mut Frame, app: &mut App, outer: Rect) {
+    let block = super::framed_block(" Library ", app.palette.colors.library.border);
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
     draw(frame, app, inner);
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
-    // Extract style colors upfront to avoid borrow conflicts later.
-    let background_color = super::effective_bg(&app.config);
-    let style = &app.config.shared.style;
-    let text_color = style.general.text().to_color();
-    let album_color = style.library.album().to_color();
-    let album_year_color = style.library.album_year().to_color();
-    let album_length_color = style.library.album_length().to_color();
-    let track_number_color = style.library.track_number().to_color();
-    let track_name_color = style.library.track_name().to_color();
-    let track_name_playing_color = style.library.track_name_playing().to_color();
-    let track_length_color = style.library.track_length().to_color();
-    let track_duration_color = style.library.track_duration().to_color();
-    let track_name_hovered_color = style.library.track_name_hovered().to_color();
-
-    // Use the full area directly (no frame/border)
-    let inner = area;
-
+pub fn draw(frame: &mut Frame, app: &mut App, inner: Rect) {
     if !app.logic.has_loaded_all_tracks() {
         // Check if the initial fetch failed (server unreachable, auth error, etc.).
         if let Some(error) = app.logic.library_load_error() {
-            draw_connection_error(
-                frame,
-                &app.config.shared.style,
-                &error,
-                app.config_path(),
-                inner,
-            );
+            draw_connection_error(frame, &app.palette, &error, app.config_path(), inner);
             return;
         }
 
@@ -823,20 +619,17 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         // it is on screen; nothing else changes during the initial fetch.
         app.request_render_animation(super::loading::FRAME_INTERVAL);
         let elapsed = app.elapsed();
-        super::loading::draw(frame, elapsed, &app.config.shared.style, track_count, inner);
+        super::loading::draw(frame, elapsed, &app.palette, track_count, inner);
         return;
     }
 
     // The flat library is brought up to date before anything reads it, so a
     // change to the library or the layout shows in this frame.
-    app.library
-        .refresh(&app.logic, &app.config.shared.layout.shared);
-    let album_art_style = app.config.shared.layout.shared.album_art_style;
+    app.library.refresh(&app.logic, app.config.shared_layout());
+    let album_art_style = app.config.shared_layout().album_art_style;
 
     if app.library.flat.is_empty() {
-        let empty =
-            Paragraph::new("No tracks found").style(Style::default().fg(track_duration_color));
-        frame.render_widget(empty, inner);
+        frame.render_widget(super::dim_message("No tracks found", &app.palette), inner);
         return;
     }
 
@@ -858,9 +651,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     app.layout.rows.library_top_line = top_line;
 
     // Determine which entry's heart is being hovered (for hover color effect).
-    let hovered_heart_index = compute_hovered_heart_index(app, area);
+    let hovered_heart_index = compute_hovered_heart_index(app, inner);
     // Determine which track entry is being hovered anywhere on the row.
-    let hovered_entry_index = compute_hovered_entry_index(app, area);
+    let hovered_entry_index = compute_hovered_entry_index(app, inner);
     // During a content drag, keep the underline on the drag-selected row;
     // otherwise fall back to the normal hover detection.
     let underline_index = app.library.drag_selected.or(hovered_entry_index);
@@ -890,30 +683,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         app.cover_art_cache.demand_nearby(entry.cover_art_id());
     }
 
-    // Pre-compute quadrant colors only for visible group headers (used in LeftOfAlbum mode).
-    let mut art_colors: HashMap<CoverArtId, Arc<ArtColorGrid>> = HashMap::new();
-    if album_art_style == AlbumArtStyle::LeftOfAlbum {
-        for entry in &entries[item_offset..visible_item_end] {
-            if let LibraryEntry::GroupHeader {
-                cover_art_id: Some(id),
-                ..
-            } = entry
-                && !art_colors.contains_key(id)
-            {
-                let colors = app.cover_art_cache.thumbnail_colors(Some(id));
-                art_colors.insert(id.clone(), colors);
-            }
-        }
-    }
-
     // Pre-compute large art grids for visible tracks and spacers (used in BelowAlbum mode).
     let large_art = super::layout::ArtColumn::large();
     let large_art_pixel_rows = large_art.rows as usize * 2;
     let mut large_art_grids: HashMap<CoverArtId, Arc<ArtColorGrid>> = HashMap::new();
     // Pre-fetch sliced protocols for visible groups (used in BelowAlbum mode).
     let mut sliced_protocols: HashMap<CoverArtId, Option<Arc<SlicedProtocol>>> = HashMap::new();
-    // Pre-fetch fixed-size protocols for visible group headers (used in LeftOfAlbum mode).
-    let mut thumbnail_protocols: HashMap<CoverArtId, Option<Arc<Protocol>>> = HashMap::new();
     let has_picker = app.cover_art_cache.has_picker();
     if album_art_style == AlbumArtStyle::BelowAlbum {
         for entry in &entries[item_offset..visible_item_end] {
@@ -947,51 +722,24 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
         }
-    } else if album_art_style == AlbumArtStyle::LeftOfAlbum && has_picker {
-        // Pre-fetch thumbnail-sized protocols for visible group headers.
-        let thumbnail = super::layout::ArtColumn::thumbnail();
-        for entry in &entries[item_offset..visible_item_end] {
-            if let LibraryEntry::GroupHeader {
-                cover_art_id: Some(id),
-                ..
-            } = entry
-                && !thumbnail_protocols.contains_key(id)
-            {
-                let proto =
-                    app.cover_art_cache
-                        .protocol(Some(id), Resolution::Library, thumbnail.size());
-                thumbnail_protocols.insert(id.clone(), proto);
-            }
-        }
     }
-    // Determine whether image protocols are available for the art columns.
-    // When true, ListItems render blank spaces instead of half-block art,
-    // reserving space for Image/SlicedImage widgets rendered on top afterward.
-    let has_image_protocol = has_picker
-        && ((album_art_style == AlbumArtStyle::BelowAlbum && !sliced_protocols.is_empty())
-            || (album_art_style == AlbumArtStyle::LeftOfAlbum && !thumbnail_protocols.is_empty()));
+    // When image protocols are available for the large art, the list rows
+    // leave its column blank for the SlicedImage widgets rendered on top
+    // afterward.
+    let has_image_protocol =
+        has_picker && album_art_style == AlbumArtStyle::BelowAlbum && !sliced_protocols.is_empty();
 
     // Build ListItems only for the visible range.
     let render_ctx = EntryRenderContext {
         album_art_style,
         list_width,
         large_art,
-        background_color,
-        album_color,
-        album_year_color,
-        album_length_color,
-        track_number_color,
-        track_name_color,
-        track_name_playing_color,
-        track_name_hovered_color,
-        track_length_color,
-        track_duration_color,
+        palette: &app.palette,
         playing_track_id: playing_track_id.as_ref(),
         selected_index,
         underline_index,
         hovered_heart_index,
         hovered_entry_index,
-        art_colors: &art_colors,
         large_art_grids: &large_art_grids,
         has_image_protocol,
     };
@@ -1028,22 +776,25 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_stateful_widget(list, inner, &mut state);
 
-    // Render image-protocol widgets on top of the List for art that has
-    // a graphics protocol available. This overlays the blank space reserved
-    // during List rendering.
-    if has_image_protocol {
-        let window = OverlayWindow {
-            flat,
-            item_offset,
-            item_end: visible_item_end,
-            origin: top_line as i32,
-            inner,
-        };
-        if album_art_style == AlbumArtStyle::BelowAlbum {
+    // Art is drawn over the cells the rows left blank for it.
+    let window = OverlayWindow {
+        flat,
+        item_offset,
+        item_end: visible_item_end,
+        origin: top_line as i32,
+        inner,
+    };
+    match album_art_style {
+        AlbumArtStyle::BelowAlbum if has_image_protocol => {
             render_below_album_images(frame, &window, large_art, &sliced_protocols);
-        } else if album_art_style == AlbumArtStyle::LeftOfAlbum {
-            render_left_of_album_thumbnails(frame, &window, &thumbnail_protocols);
         }
+        AlbumArtStyle::BelowAlbum => {}
+        AlbumArtStyle::LeftOfAlbum => render_left_of_album_thumbnails(
+            frame,
+            &window,
+            &mut app.cover_art_cache,
+            app.palette.colors.general.background,
+        ),
     }
 
     // Render combined scrollbar + library indicator on the right column.
@@ -1051,6 +802,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let marker = thumb.and(playing_position).map(|position| {
         ((position * visible_height as f32) as u16).min(inner.height.saturating_sub(1))
     });
+    let colors = &app.palette.colors;
     render_scrollbar_with_library_indicator(
         frame,
         inner,
@@ -1058,9 +810,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             labels: &app.library.flat.scroll_label_rows(visible_height),
             thumb,
             marker,
-            text: text_color,
-            background: background_color,
-            accent: track_name_playing_color,
+            text: colors.general.text,
+            background: colors.general.background,
+            accent: colors.library.track_name_playing,
         },
     );
 }
@@ -1126,12 +878,14 @@ fn render_below_album_images(
     }
 }
 
-/// Renders `Image` widgets on top of the List for visible group headers in
-/// `LeftOfAlbum` mode (thumbnail-sized art).
+/// Draws the thumbnails of the visible group headers in `LeftOfAlbum` mode
+/// over the cells the headers left blank for them, including the visible
+/// part of a header scrolled partly above the viewport.
 fn render_left_of_album_thumbnails(
     frame: &mut Frame,
     window: &OverlayWindow<'_>,
-    thumbnail_protocols: &HashMap<CoverArtId, Option<Arc<Protocol>>>,
+    cache: &mut CoverArtCache,
+    background: Color,
 ) {
     let inner = window.inner;
     let thumbnail = super::layout::ArtColumn::thumbnail();
@@ -1143,30 +897,22 @@ fn render_left_of_album_thumbnails(
         .take(window.item_end)
         .skip(window.item_offset)
     {
-        let LibraryEntry::GroupHeader {
-            cover_art_id: Some(id),
-            ..
-        } = entry
-        else {
+        let LibraryEntry::GroupHeader { cover_art_id, .. } = entry else {
             continue;
         };
-        let Some(Some(protocol)) = thumbnail_protocols.get(id) else {
-            continue;
-        };
-        // The thumbnail sits on the first row of the 2-line header. A header
-        // whose first line is clipped above the viewport is skipped: unlike
-        // `SlicedImage`, a plain `Image` cannot skip rows, and drawing it
-        // lower would cover the following entry.
+        // The thumbnail sits on the 2-line header's rows; rows above the
+        // viewport are hidden.
         let screen_offset = window.flat.line_of(i) as i32 - window.origin;
-        if screen_offset < 0 {
+        let hidden_rows = (-screen_offset).max(0) as u16;
+        if hidden_rows >= thumbnail.rows {
             continue;
         }
-        let art_rect = thumbnail.rect(inner, inner.y + screen_offset as u16);
+        let mut art_rect = thumbnail.rect(inner, inner.y + screen_offset.max(0) as u16);
+        art_rect.height = art_rect.height.min(thumbnail.rows - hidden_rows);
         if art_rect.height == 0 || art_rect.width == 0 {
             continue;
         }
-        frame.render_widget(ratatui::widgets::Clear, art_rect);
-        frame.render_widget(ratatui_image::Image::new(protocol), art_rect);
+        Thumbnail::new(cache, cover_art_id.as_ref()).draw(frame, art_rect, hidden_rows, background);
     }
 }
 
@@ -1224,12 +970,7 @@ fn compute_hovered_heart_index(app: &App, area: Rect) -> Option<usize> {
     let (i, line_in_entry) = entry_at_row(flat, area, app.layout.rows.library_top_line, my)?;
     let entry = flat.get(i)?;
     // Suppress hover for entries under the art area in BelowAlbum mode.
-    if is_over_below_album_art(
-        app.config.shared.layout.shared.album_art_style,
-        mx,
-        area,
-        entry,
-    ) {
+    if is_over_below_album_art(app.config.shared_layout().album_art_style, mx, area, entry) {
         return None;
     }
     match entry {
@@ -1253,12 +994,7 @@ fn compute_hovered_entry_index(app: &App, area: Rect) -> Option<usize> {
     let (i, line_in_entry) = entry_at_row(flat, area, app.layout.rows.library_top_line, my)?;
     let entry = flat.get(i)?;
     // Suppress hover for entries under the art area in BelowAlbum mode.
-    if is_over_below_album_art(
-        app.config.shared.layout.shared.album_art_style,
-        mx,
-        area,
-        entry,
-    ) {
+    if is_over_below_album_art(app.config.shared_layout().album_art_style, mx, area, entry) {
         return None;
     }
     match entry {
@@ -1456,22 +1192,20 @@ pub fn handle_mouse_click(app: &mut App, area: Rect, x: u16, y: u16) {
     let indicator_width = scroll_indicator_width(app.logic.get_sort_order());
     let heart_col = super::layout::library_geometry(area, total_lines, indicator_width).heart_col;
     let is_heart_click = x as usize >= heart_col && x as usize <= heart_col + 1;
-    let album_art_style = app.config.shared.layout.shared.album_art_style;
+    let album_art_style = app.config.shared_layout().album_art_style;
 
     // In BelowAlbum mode, clicking the art area on a track or spacer opens the overlay.
     if is_over_below_album_art(album_art_style, x, area, entry) {
         if let Some(id) = entry.cover_art_id().cloned() {
-            app.album_art_overlay = Some(AlbumArtOverlay {
-                cover_art_id: id,
-                title: flat.group_title(index).unwrap_or_default(),
-            });
+            let (artist, album) = flat.group_names(index).unwrap_or_default();
+            app.album_art_overlay = Some(AlbumArtOverlay::new(id, artist, album));
         }
         return;
     }
 
     match entry {
-        LibraryEntry::Track { id, starred, .. } if is_heart_click => {
-            app.logic.set_track_starred(&id.clone(), !*starred);
+        LibraryEntry::Track { id, .. } if is_heart_click => {
+            app.toggle_star(StarTarget::Track(id.clone()));
         }
         LibraryEntry::GroupHeader {
             artist,
@@ -1482,16 +1216,11 @@ pub fn handle_mouse_click(app: &mut App, area: Rect, x: u16, y: u16) {
             && x < area.x + super::layout::art_end_col() =>
         {
             if let Some(id) = cover_art_id {
-                app.album_art_overlay = Some(AlbumArtOverlay {
-                    cover_art_id: id.clone(),
-                    title: format!("{artist} \u{2013} {album}"),
-                });
+                app.album_art_overlay = Some(AlbumArtOverlay::new(id.clone(), artist, album));
             }
         }
-        LibraryEntry::GroupHeader {
-            album_id, starred, ..
-        } if is_heart_click && line_in_entry == 1 => {
-            app.logic.set_album_starred(&album_id.clone(), !*starred);
+        LibraryEntry::GroupHeader { album_id, .. } if is_heart_click && line_in_entry == 1 => {
+            app.toggle_star(StarTarget::Album(album_id.clone()));
         }
         // Only tracks play on release, but any entry can start a drag.
         LibraryEntry::Track { .. }
@@ -1552,67 +1281,6 @@ pub fn handle_scroll(app: &mut App, direction: i32, steps: usize) {
     library.snap_cursor_to_viewport_center();
 }
 
-/// A segment in the track line layout, with priority-based allocation.
-#[derive(Debug)]
-struct Segment {
-    /// Priority: lower number = higher priority (allocated first).
-    priority: u8,
-    /// Maximum display width of this segment.
-    max_width: usize,
-    /// Minimum width; if 0, the segment can be dropped entirely.
-    min_width: usize,
-    /// Width of the separator space before this segment (0 if none).
-    separator: usize,
-    /// Content string (without separator space).
-    content: String,
-    /// Style to apply when rendering.
-    style: Style,
-}
-
-/// Allocates budget across segments by priority.
-///
-/// Segments are sorted by priority ascending. Each segment claims as much
-/// budget as possible, but never exceeds its max_width. Droppable segments
-/// (min_width == 0) get zero allocation when budget is exhausted. Non-
-/// droppable segments (title) are truncated to fit whatever remains.
-///
-/// Returns `(allocations, padding)` where allocations match the input
-/// segment order and padding is the unclaimed remainder.
-fn allocate_segments(segments: &[Segment], budget: usize) -> (Vec<usize>, usize) {
-    let mut remaining = budget;
-    let mut allocations: Vec<usize> = vec![0; segments.len()];
-
-    // Process segments in priority order.
-    let mut by_priority: Vec<(u8, usize)> = segments
-        .iter()
-        .enumerate()
-        .map(|(idx, seg)| (seg.priority, idx))
-        .collect();
-    by_priority.sort_unstable_by_key(|&(pri, _)| pri);
-
-    for &(_, idx) in &by_priority {
-        let seg = &segments[idx];
-        let cost_floor = seg.separator + seg.min_width;
-        if remaining < cost_floor {
-            // Not enough room even for the minimum.
-            if seg.min_width > 0 {
-                // Non-droppable: truncate to whatever fits after separator.
-                let avail = remaining.saturating_sub(seg.separator);
-                allocations[idx] = avail;
-                remaining = remaining.saturating_sub(avail + seg.separator);
-            }
-            // else: droppable, stays at 0.
-        } else {
-            // Full allocation fits.
-            let alloc = seg.max_width.min(remaining - seg.separator);
-            allocations[idx] = alloc;
-            remaining -= alloc + seg.separator;
-        }
-    }
-
-    (allocations, remaining)
-}
-
 #[cfg(test)]
 mod tests {
     use ratatui::{Terminal, backend::TestBackend, layout::Position};
@@ -1623,6 +1291,8 @@ mod tests {
     use blackbird_core::test_support::raw_library;
 
     use crate::{test_support::test_app, ui::flat_library::tests::flat};
+
+    static PALETTE: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(Palette::default);
 
     // -----------------------------------------------------------------------
     // Keeping the selection across library replacements
@@ -1635,8 +1305,7 @@ mod tests {
     }
 
     fn refresh(app: &mut crate::app::App) -> bool {
-        app.library
-            .refresh(&app.logic, &app.config.shared.layout.shared)
+        app.library.refresh(&app.logic, app.config.shared_layout())
     }
 
     fn select_track(app: &mut crate::app::App, track_id: &str) {
@@ -1725,15 +1394,15 @@ mod tests {
     fn a_layout_change_shows_in_the_next_frame() {
         let mut app = test_app();
         set_library(&app, &[("A", &["a1"]), ("B", &["b1"])]);
-        app.config.shared.layout.shared.album_art_style = AlbumArtStyle::LeftOfAlbum;
-        app.config.shared.layout.shared.album_spacing = 0;
+        app.config.shared_layout_mut().album_art_style = AlbumArtStyle::LeftOfAlbum;
+        app.config.shared_layout_mut().album_spacing = 0;
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         assert_eq!(app.library.flat.len(), 4);
 
-        app.config.shared.layout.shared.album_art_style = AlbumArtStyle::BelowAlbum;
+        app.config.shared_layout_mut().album_art_style = AlbumArtStyle::BelowAlbum;
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
@@ -1776,124 +1445,6 @@ mod tests {
         assert_eq!(cell.fg, Color::Red);
         assert_eq!(buffer[(9, 6)].symbol(), "│");
         assert_eq!(buffer[(9, 0)].symbol(), "█");
-    }
-
-    // -----------------------------------------------------------------------
-    // Segment solver unit tests
-    // -----------------------------------------------------------------------
-
-    fn seg(priority: u8, max_width: usize, min_width: usize, separator: usize) -> Segment {
-        Segment {
-            priority,
-            max_width,
-            min_width,
-            separator,
-            content: String::new(),
-            style: Style::default(),
-        }
-    }
-
-    /// When budget is generous, all segments get their full width.
-    #[test]
-    fn test_segment_solver_wide_budget() {
-        let segments = [
-            seg(1, 10, 1, 0), // title
-            seg(2, 3, 0, 0),  // pc
-            seg(3, 12, 0, 1), // artist + leading space
-        ];
-        let (allocs, padding) = allocate_segments(&segments, 50);
-        assert_eq!(allocs, vec![10, 3, 12]);
-        // 50 - (10 + 3 + 1 + 12) = 24
-        assert_eq!(padding, 24);
-    }
-
-    /// Artist is dropped when budget is tight, play count survives.
-    #[test]
-    fn test_segment_solver_artist_dropped_before_pc() {
-        let segments = [seg(1, 5, 1, 0), seg(2, 3, 0, 0), seg(3, 18, 0, 1)];
-        // Budget just enough for title + pc, not enough for artist (needs 1+1=2).
-        let (allocs, padding) = allocate_segments(&segments, 8);
-        assert_eq!(allocs, vec![5, 3, 0]);
-        assert_eq!(padding, 0);
-    }
-
-    /// Play count is dropped when budget can't fit it, but title gets full.
-    #[test]
-    fn test_segment_solver_pc_dropped() {
-        let segments = [seg(1, 7, 1, 0), seg(2, 3, 0, 0), seg(3, 10, 0, 1)];
-        // Budget fits title (7) but not pc (3 more needed).
-        let (allocs, padding) = allocate_segments(&segments, 7);
-        assert_eq!(allocs, vec![7, 0, 0]);
-        assert_eq!(padding, 0);
-    }
-
-    /// Title is truncated when budget is very tight.
-    #[test]
-    fn test_segment_solver_title_truncated() {
-        let segments = [seg(1, 10, 1, 0), seg(2, 3, 0, 0), seg(3, 12, 0, 1)];
-        // Budget too small for full title.
-        let (allocs, padding) = allocate_segments(&segments, 4);
-        assert_eq!(allocs, vec![4, 0, 0]);
-        assert_eq!(padding, 0);
-    }
-
-    /// Medium budget: title full, pc full, artist truncated.
-    #[test]
-    fn test_segment_solver_artist_truncated() {
-        let segments = [seg(1, 5, 1, 0), seg(2, 3, 0, 0), seg(3, 18, 0, 1)];
-        // Budget: 5 + 3 + 1 + 6 = 15, so artist gets 6 of 18.
-        let (allocs, padding) = allocate_segments(&segments, 15);
-        assert_eq!(allocs, vec![5, 3, 6]);
-        assert_eq!(padding, 0);
-    }
-
-    /// Padding is returned when budget exceeds total segment cost.
-    #[test]
-    fn test_segment_solver_padding() {
-        let segments = [seg(1, 5, 1, 0), seg(2, 3, 0, 0), seg(3, 4, 0, 1)];
-        // Full cost: 5 + 3 + 1 + 4 = 13. Budget 20 → padding 7.
-        let (allocs, padding) = allocate_segments(&segments, 20);
-        assert_eq!(allocs, vec![5, 3, 4]);
-        assert_eq!(padding, 7);
-    }
-
-    /// Empty segment list returns full budget as padding.
-    #[test]
-    fn test_segment_solver_empty() {
-        let (allocs, padding) = allocate_segments(&[], 30);
-        assert!(allocs.is_empty());
-        assert_eq!(padding, 30);
-    }
-
-    /// Zero budget drops everything except non-droppable title (gets 0).
-    #[test]
-    fn test_segment_solver_zero_budget() {
-        let segments = [seg(1, 10, 1, 0), seg(2, 3, 0, 0)];
-        let (allocs, _padding) = allocate_segments(&segments, 0);
-        assert_eq!(allocs, vec![0, 0]);
-    }
-
-    /// Separator costs are respected — a segment with separator=1 needs
-    /// at least 2 budget (separator + min_width=1) to claim anything.
-    #[test]
-    fn test_segment_solver_separator_cost() {
-        let segments = [seg(1, 10, 1, 0), seg(3, 12, 0, 1)];
-        // Budget 6: title takes 6, remaining 0. Artist needs 1 separator but
-        // has 0 remaining → dropped.
-        let (allocs, padding) = allocate_segments(&segments, 6);
-        assert_eq!(allocs, vec![6, 0]);
-        assert_eq!(padding, 0);
-    }
-
-    /// Priority ordering is respected regardless of segment array order.
-    #[test]
-    fn test_segment_solver_priority_order() {
-        // Segments in reverse priority order.
-        let segments = [seg(3, 12, 0, 1), seg(2, 3, 0, 0), seg(1, 10, 1, 0)];
-        // Budget 8: title(10→8) takes 8, nothing left for pc or artist.
-        let (allocs, _padding) = allocate_segments(&segments, 8);
-        // allocations follow input order: [artist, pc, title]
-        assert_eq!(allocs, vec![0, 0, 8]);
     }
 
     fn test_header(id: &str) -> LibraryEntry {
@@ -2048,30 +1599,18 @@ mod tests {
         };
 
         fn make_ctx(list_width: usize) -> EntryRenderContext<'static> {
-            static EMPTY_COLORS: std::sync::LazyLock<HashMap<CoverArtId, Arc<ArtColorGrid>>> =
-                std::sync::LazyLock::new(HashMap::new);
             static EMPTY_GRIDS: std::sync::LazyLock<HashMap<CoverArtId, Arc<ArtColorGrid>>> =
                 std::sync::LazyLock::new(HashMap::new);
             EntryRenderContext {
                 album_art_style: AlbumArtStyle::LeftOfAlbum,
                 list_width,
                 large_art: crate::ui::layout::ArtColumn::thumbnail(),
-                background_color: Color::Reset,
-                album_color: Color::Reset,
-                album_year_color: Color::Reset,
-                album_length_color: Color::Reset,
-                track_number_color: Color::Reset,
-                track_name_color: Color::Reset,
-                track_name_playing_color: Color::Reset,
-                track_name_hovered_color: Color::Reset,
-                track_length_color: Color::Reset,
-                track_duration_color: Color::Reset,
+                palette: &PALETTE,
                 playing_track_id: None,
                 selected_index: 999,
                 underline_index: None,
                 hovered_heart_index: None,
                 hovered_entry_index: None,
-                art_colors: &EMPTY_COLORS,
                 large_art_grids: &EMPTY_GRIDS,
                 has_image_protocol: false,
             }
@@ -2191,22 +1730,12 @@ mod tests {
             album_art_style: AlbumArtStyle::LeftOfAlbum,
             list_width: 100,
             large_art: crate::ui::layout::ArtColumn::thumbnail(),
-            background_color: Color::Reset,
-            album_color: Color::Reset,
-            album_year_color: Color::Reset,
-            album_length_color: Color::Reset,
-            track_number_color: Color::Reset,
-            track_name_color: Color::Reset,
-            track_name_playing_color: Color::Reset,
-            track_name_hovered_color: Color::Reset,
-            track_length_color: Color::Reset,
-            track_duration_color: Color::Reset,
+            palette: &PALETTE,
             playing_track_id: None,
             selected_index: 999,
             underline_index: None,
             hovered_heart_index: None,
             hovered_entry_index: None,
-            art_colors: &HashMap::new(),
             large_art_grids: &HashMap::new(),
             has_image_protocol: false,
         };
@@ -2257,22 +1786,12 @@ mod tests {
             album_art_style: AlbumArtStyle::LeftOfAlbum,
             list_width: 40,
             large_art: crate::ui::layout::ArtColumn::thumbnail(),
-            background_color: Color::Reset,
-            album_color: Color::Reset,
-            album_year_color: Color::Reset,
-            album_length_color: Color::Reset,
-            track_number_color: Color::Reset,
-            track_name_color: Color::Reset,
-            track_name_playing_color: Color::Reset,
-            track_name_hovered_color: Color::Reset,
-            track_length_color: Color::Reset,
-            track_duration_color: Color::Reset,
+            palette: &PALETTE,
             playing_track_id: None,
             selected_index: 999,
             underline_index: None,
             hovered_heart_index: None,
             hovered_entry_index: None,
-            art_colors: &HashMap::new(),
             large_art_grids: &HashMap::new(),
             has_image_protocol: false,
         };

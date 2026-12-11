@@ -31,6 +31,24 @@ pub trait EnumerableEnum: Copy + PartialEq + 'static {
     fn as_str(&self) -> &'static str;
 }
 
+// The core's enums keep their own lists and labels, as the core can't depend
+// on this crate; these impls expose them to the UI through the same trait.
+impl EnumerableEnum for PlaybackMode {
+    const ALL: &'static [PlaybackMode] = &PlaybackMode::ALL;
+
+    fn as_str(&self) -> &'static str {
+        PlaybackMode::as_str(self)
+    }
+}
+
+impl EnumerableEnum for SortOrder {
+    const ALL: &'static [SortOrder] = &SortOrder::ALL;
+
+    fn as_str(&self) -> &'static str {
+        SortOrder::as_str(self)
+    }
+}
+
 impl EnumerableEnum for AlbumArtStyle {
     const ALL: &'static [AlbumArtStyle] = &[AlbumArtStyle::LeftOfAlbum, AlbumArtStyle::BelowAlbum];
 

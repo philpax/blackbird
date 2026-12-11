@@ -188,10 +188,11 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
             if let Some(details) = app.logic.get_track_display_details()
                 && let Some(cover_art_id) = details.cover_art_id
             {
-                app.album_art_overlay = Some(AlbumArtOverlay {
+                app.album_art_overlay = Some(AlbumArtOverlay::new(
                     cover_art_id,
-                    title: format!("{} \u{2013} {}", details.album_artist, details.album_name),
-                });
+                    &details.album_artist,
+                    &details.album_name,
+                ));
             }
         }
         Target::TrackHeart => app.toggle_star_playing(),
@@ -307,7 +308,7 @@ fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
         }
         Drag::SidebarBorder => {
             if let Some(column) = app.layout.sidebar {
-                app.config.shared.layout.sidebar_width =
+                app.config.layout_mut().sidebar_width =
                     layout::sidebar_width_from_drag(column.content, column.position, x);
             }
         }
@@ -316,7 +317,7 @@ fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
                 // The border is the panel's last column, so a border at `x`
                 // makes the panel `x - column.x + 1` wide.
                 let width = x.saturating_sub(settings.column.x) + 1;
-                app.config.shared.layout.settings_sidebar_width =
+                app.config.layout_mut().settings_sidebar_width =
                     layout::settings_width(settings.column.width, width);
             }
         }
@@ -327,12 +328,7 @@ fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
                 // On the same basis as the layout's fractions, so the
                 // boundary lands on the cursor's row.
                 let fraction = y.saturating_sub(column.area.y) as f32 / column.area.height as f32;
-                app.config
-                    .shared
-                    .layout
-                    .shared
-                    .sidebar
-                    .move_boundary(boundary, fraction);
+                app.config.sidebar_mut().move_boundary(boundary, fraction);
             }
         }
         Drag::List(ListId::Library) => {
@@ -561,18 +557,12 @@ mod tests {
             .map(|((album, _), tracks)| (album.as_str(), tracks.as_slice()))
             .collect();
         app.logic.replace_library(raw_library(&albums));
-        app.library
-            .refresh(&app.logic, &app.config.shared.layout.shared);
+        app.library.refresh(&app.logic, app.config.shared_layout());
     }
 
     /// Configures the sidebar's components.
     fn set_components(app: &mut App, components: &[SidebarComponent]) {
-        app.config
-            .shared
-            .layout
-            .shared
-            .sidebar
-            .set_components(components.to_vec());
+        app.config.sidebar_mut().set_components(components.to_vec());
     }
 
     /// Queues `count` tracks, the first of them current.
@@ -625,10 +615,11 @@ mod tests {
     fn the_wheel_under_the_overlay_scrolls_nothing() {
         let mut app = test_app();
         fill_library(&mut app, 20, 5);
-        app.album_art_overlay = Some(AlbumArtOverlay {
-            cover_art_id: bc::blackbird_state::CoverArtId("art".into()),
-            title: "title".into(),
-        });
+        app.album_art_overlay = Some(AlbumArtOverlay::new(
+            bc::blackbird_state::CoverArtId("art".into()),
+            "artist",
+            "album",
+        ));
         draw(&mut app);
         let inner = app.layout.panel_inner;
         let line = app.library.line();
@@ -687,7 +678,7 @@ mod tests {
     #[test]
     fn the_queue_sidebar_drags_without_similar_songs() {
         let mut app = test_app();
-        app.config.shared.layout.shared.sidebar.enabled = true;
+        app.config.sidebar_mut().enabled = true;
         set_components(&mut app, &[SidebarComponent::Queue]);
         let tracks = queue_tracks(&mut app, 60);
         draw(&mut app);
@@ -753,7 +744,7 @@ mod tests {
     #[test]
     fn the_queue_panel_opens_while_the_queue_is_in_the_sidebar() {
         let mut app = test_app();
-        app.config.shared.layout.shared.sidebar.enabled = true;
+        app.config.sidebar_mut().enabled = true;
         set_components(&mut app, &[SidebarComponent::Queue]);
         dispatch(&mut app, Action::Queue);
         assert_eq!(app.focus(), FocusedPanel::Queue);
@@ -792,8 +783,8 @@ mod tests {
     fn sidebar_border_drags_track_the_drawn_border() {
         for position in [SidebarPosition::Left, SidebarPosition::Right] {
             let mut app = test_app();
-            app.config.shared.layout.shared.sidebar.enabled = true;
-            app.config.shared.layout.shared.sidebar.position = position;
+            app.config.sidebar_mut().enabled = true;
+            app.config.sidebar_mut().position = position;
             draw(&mut app);
             let border = app.layout.sidebar.unwrap().border;
             let target = match position {
@@ -822,8 +813,8 @@ mod tests {
     #[test]
     fn resizing_saves_the_config_on_release() {
         let mut app = test_app();
-        app.config.shared.layout.shared.sidebar.enabled = true;
-        app.config.shared.layout.shared.sidebar.position = SidebarPosition::Right;
+        app.config.sidebar_mut().enabled = true;
+        app.config.sidebar_mut().position = SidebarPosition::Right;
         draw(&mut app);
         let border = app.layout.sidebar.unwrap().border;
         drag(
@@ -833,10 +824,10 @@ mod tests {
         );
         let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
         assert_eq!(
-            saved.shared.layout.sidebar_width,
-            app.config.shared.layout.sidebar_width
+            saved.layout().sidebar_width,
+            app.config.layout().sidebar_width
         );
-        assert_eq!(saved.shared.layout.sidebar_width, 35);
+        assert_eq!(saved.layout().sidebar_width, 35);
     }
 
     #[test]
@@ -882,12 +873,12 @@ mod tests {
     fn leaving_settings_by_any_path_saves() {
         let mut app = test_app();
         app.set_focus(FocusedPanel::Settings);
-        app.config.shared.layout.shared.album_spacing = 7;
+        app.config.shared_layout_mut().album_spacing = 7;
         // Focus moves away other than through the settings panel's own Back,
         // as a click on the now-playing bar does.
         app.set_focus(FocusedPanel::Library);
         let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
-        assert_eq!(saved.shared.layout.shared.album_spacing, 7);
+        assert_eq!(saved.shared_layout().album_spacing, 7);
     }
 
     #[test]
@@ -911,7 +902,7 @@ mod tests {
     #[test]
     fn coalesced_wheel_events_keep_their_place_among_clicks() {
         let mut app = test_app();
-        app.config.shared.layout.shared.sidebar.enabled = true;
+        app.config.sidebar_mut().enabled = true;
         set_components(
             &mut app,
             &[SidebarComponent::Lyrics, SidebarComponent::Queue],

@@ -10,8 +10,6 @@
 //! [`FrameLayout`](super::frame_layout::FrameLayout), and its mouse handlers
 //! are given the same rect, so a click lands on the row that was drawn there.
 
-use blackbird_client_shared::style as shared_style;
-use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -23,7 +21,9 @@ use ratatui::{
 use crate::keys::Action;
 
 use super::{
-    ToColor, TrackIndicator, layout, panel,
+    layout,
+    palette::Palette,
+    panel,
     scroll::{InertiaTick, Release, Scroller},
 };
 
@@ -230,47 +230,6 @@ impl ListView {
             look.scrollbar.thumb,
         );
     }
-
-    /// Draws `rows` as track lines.
-    pub fn draw_tracks(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        rows: TrackRows,
-        mouse: Option<(u16, u16)>,
-        focused: bool,
-    ) {
-        let TrackRows {
-            tracks,
-            current,
-            library,
-            style,
-        } = rows;
-        let look = ListLook {
-            mouse,
-            focused,
-            scrollbar: ScrollbarColors::from_style(style),
-        };
-        self.draw(frame, area, tracks.len(), look, |row| {
-            let indicator = if current == Some(row.index) {
-                TrackIndicator::Playing
-            } else if row.selected {
-                TrackIndicator::Selected
-            } else {
-                TrackIndicator::None
-            };
-            let dimmed = current.is_some_and(|current| row.index < current);
-            super::render_track_line(
-                &tracks[row.index],
-                library,
-                style,
-                row.selected,
-                indicator,
-                dimmed,
-                row.width,
-            )
-        });
-    }
 }
 
 /// How a list is drawn this frame.
@@ -283,14 +242,14 @@ pub(crate) struct ListLook {
     pub scrollbar: ScrollbarColors,
 }
 
-/// Tracks drawn by [`ListView::draw_tracks`].
-#[derive(Clone, Copy)]
-pub(crate) struct TrackRows<'a> {
-    pub tracks: &'a [TrackId],
-    /// The playing track, which is marked; the tracks before it are dimmed.
-    pub current: Option<usize>,
-    pub library: &'a bc::Library,
-    pub style: &'a shared_style::Style,
+impl ListLook {
+    pub fn new(palette: &Palette, mouse: Option<(u16, u16)>, focused: bool) -> Self {
+        Self {
+            mouse,
+            focused,
+            scrollbar: ScrollbarColors::new(palette),
+        }
+    }
 }
 
 /// The colours of a list's scrollbar.
@@ -301,10 +260,10 @@ pub(crate) struct ScrollbarColors {
 }
 
 impl ScrollbarColors {
-    pub fn from_style(style: &shared_style::Style) -> Self {
+    pub fn new(palette: &Palette) -> Self {
         Self {
-            track: style.library.track_duration().to_color(),
-            thumb: style.library.track_name_playing().to_color(),
+            track: palette.colors.general.dim,
+            thumb: palette.colors.library.track_name_playing,
         }
     }
 }

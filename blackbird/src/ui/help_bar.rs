@@ -17,8 +17,6 @@ use crate::{
     keys::{self, Action, HelpEntry},
 };
 
-use super::ToColor;
-
 /// The help bar's line and the click target of each entry.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HelpBar {
@@ -62,13 +60,7 @@ impl Builder {
 
 /// Builds the help bar for the focused context into `area`.
 pub(crate) fn build(app: &App, area: Rect) -> HelpBar {
-    let highlight = Style::default().fg(app
-        .config
-        .shared
-        .style
-        .library
-        .track_name_playing()
-        .to_color());
+    let highlight = Style::default().fg(app.palette.colors.library.track_name_playing);
     let mut b = Builder {
         spans: Vec::new(),
         items: Vec::new(),

@@ -15,8 +15,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 
-use super::{ToColor, effective_bg};
-
 const SCRUB_BAR_MIN_WIDTH: u16 = 20;
 const VOLUME_SLIDER_WIDTH: u16 = 16;
 /// The width of the "♪ " icon before the volume bar.
@@ -122,7 +120,7 @@ fn time_label(app: &App) -> String {
 
 /// Draws the scrub bar and the volume slider.
 pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
-    let style = &app.config.shared.style;
+    let colors = &app.palette.colors;
     let (position_secs, duration_secs) = position_and_duration(app);
 
     // The preview ratio gives instant feedback while dragging.
@@ -141,8 +139,8 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
     let full_cols = filled_half_blocks / 2;
     let has_half = filled_half_blocks % 2 == 1;
 
-    let fg = style.library.track_name_playing().to_color();
-    let bg = effective_bg(&app.config);
+    let fg = colors.library.track_name_playing;
+    let bg = colors.general.background;
     let buf = frame.buffer_mut();
     let y = layout.bar.y;
 
@@ -164,8 +162,8 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
         }
     }
 
-    // The time label uses the app background and the default text colour, so
-    // it reads as part of the surrounding chrome rather than a cut-out.
+    // The time label uses the app background, so it reads as part of the
+    // surrounding chrome rather than a cut-out.
     let label_area = Rect {
         x: layout.seekable.right(),
         width: layout.bar.width - layout.seekable.width,
@@ -173,7 +171,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
     };
     frame.render_widget(
         Paragraph::new(time_label(app))
-            .style(Style::default().fg(style.general.text().to_color()).bg(bg)),
+            .style(Style::default().fg(colors.now_playing.duration).bg(bg)),
         label_area,
     );
 
@@ -183,9 +181,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
     let filled = ((volume * slider_width as f32).round() as usize).min(slider_width);
     let empty = slider_width.saturating_sub(filled);
     let vol_active_color = if app.volume_editing {
-        style.library.track_name_playing().to_color()
+        colors.library.track_name_playing
     } else {
-        style.library.track_duration().to_color()
+        colors.general.dim
     };
     let vol_line = Line::from(vec![
         Span::styled("\u{266A} ", Style::default().fg(vol_active_color)),

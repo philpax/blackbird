@@ -23,7 +23,7 @@ use std::{
 };
 
 use blackbird_client_shared::{
-    cover_art_cache::{self, CachePriority, ClientData, Resolution},
+    cover_art_cache::{self, CachePriority, ClientData, Resolution, Tunables},
     thread_pool::ThreadPool,
 };
 use blackbird_core::{CoverArt, Logic, blackbird_state::CoverArtId};
@@ -43,11 +43,10 @@ use derived_cache::DerivedCache;
 use quantize::{compute_art_grid, image_aspect_ratio};
 
 const POOL_SIZE: usize = 4;
-/// Sized for the demand set: up to three pages of library entries (the
-/// viewport plus a `Nearby` page either side) and the next-track
-/// neighbourhood, with headroom for recently offscreen art.
-const MAX_CACHE_SIZE: usize = 150;
-const CACHE_ENTRY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The entry count is sized for the demand set: up to three pages of library
+/// entries (the viewport plus a `Nearby` page either side) and the
+/// next-track neighbourhood, with headroom for recently offscreen art.
+const TUNABLES: Tunables = Tunables::new(150, Duration::from_secs(30));
 
 /// The thumbnail colour grid's size in half-block pixels: 4 columns by 4
 /// rows, which is two terminal lines of half-blocks.
@@ -124,18 +123,18 @@ pub struct CoverArtCache {
 }
 
 impl CoverArtCache {
-    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`.
+    /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`, or
+    /// only in memory without one.
     pub fn new(
         cover_art_loaded_rx: std::sync::mpsc::Receiver<CoverArt>,
-        cache_dir: PathBuf,
+        cache_dir: Option<PathBuf>,
     ) -> Self {
         let pool = ThreadPool::new(POOL_SIZE);
         Self {
             inner: cover_art_cache::CoverArtCache::new(
                 cover_art_loaded_rx,
                 cache_dir,
-                MAX_CACHE_SIZE,
-                CACHE_ENTRY_TIMEOUT,
+                TUNABLES,
                 pool.clone(),
             ),
             pool,
@@ -651,7 +650,7 @@ mod tests {
     fn test_no_picker_disables_protocols() {
         let (_tx, rx) = std::sync::mpsc::channel::<CoverArt>();
         let dir = TestDir::new();
-        let cache = CoverArtCache::new(rx, dir.to_path_buf());
+        let cache = CoverArtCache::new(rx, Some(dir.to_path_buf()));
         // No picker set — has_picker() returns false, which is the guard
         // the protocol getters check first before touching Logic.
         assert!(!cache.has_picker());

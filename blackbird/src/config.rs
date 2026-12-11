@@ -3,14 +3,14 @@
 //! The TUI config embeds the sections every frontend shares
 //! ([`blackbird_client_shared::config::Config`]) with `#[serde(flatten)]` and
 //! adds the sections and fields only the TUI uses, following the convention in
-//! `CONTRIBUTING.md`. Shared fields are reached through the embedding fields
-//! (`config.shared.layout.shared.sidebar`), so it is always visible which
-//! struct a field belongs to. Unknown keys, such as settings only another frontend
-//! uses, are preserved via `#[serde(flatten)]` catch-all fields, so saving the
+//! `CONTRIBUTING.md`. The most used shared sections have accessors on
+//! [`Config`] (`config.sidebar()`, `config.shared_layout()`), and the rest are
+//! reached through the embedding field (`config.shared.server`). Unknown keys,
+//! such as settings only another frontend uses, are preserved via `#[serde(flatten)]` catch-all fields, so saving the
 //! config doesn't lose them.
 use std::path::Path;
 
-use blackbird_client_shared::config as shared;
+use blackbird_client_shared::{config as shared, style::Style};
 use blackbird_core as bc;
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +84,48 @@ impl Default for Layout {
     }
 }
 
+/// Accessors for the sections and settings that are reached through the
+/// embedded shared config, so that call sites name the setting rather than
+/// the path of structs it is nested in.
+impl Config {
+    /// The colours used to draw the UI.
+    pub fn style(&self) -> &Style {
+        &self.shared.style
+    }
+
+    pub fn style_mut(&mut self) -> &mut Style {
+        &mut self.shared.style
+    }
+
+    /// The TUI's layout section.
+    pub fn layout(&self) -> &Layout {
+        &self.shared.layout
+    }
+
+    pub fn layout_mut(&mut self) -> &mut Layout {
+        &mut self.shared.layout
+    }
+
+    /// The layout settings every frontend shares.
+    pub fn shared_layout(&self) -> &shared::Layout {
+        &self.shared.layout.shared
+    }
+
+    #[cfg(test)]
+    pub fn shared_layout_mut(&mut self) -> &mut shared::Layout {
+        &mut self.shared.layout.shared
+    }
+
+    /// The sidebar settings.
+    pub fn sidebar(&self) -> &shared::SidebarSettings {
+        &self.shared.layout.shared.sidebar
+    }
+
+    pub fn sidebar_mut(&mut self) -> &mut shared::SidebarSettings {
+        &mut self.shared.layout.shared.sidebar
+    }
+}
+
 impl Config {
     /// Saves the config to `path`. A failure is logged rather than returned,
     /// as it must not interrupt the session.
@@ -154,6 +196,7 @@ window_width = 1280
 [style.general]
 background = [0.015625, 0.5, 0.25]
 text = [0.03125, 0.5, 0.25]
+dim = [0.40625, 0.5, 0.25]
 
 [style.library]
 album = [0.046875, 0.5, 0.25]
@@ -249,57 +292,48 @@ play = "space"
         assert_ne!(config.general.volume, default.general.volume);
         assert_ne!(config.general.tick_rate_ms, default.general.tick_rate_ms);
         assert_ne!(
-            config.shared.layout.use_terminal_background,
-            default.shared.layout.use_terminal_background
+            config.layout().use_terminal_background,
+            default.layout().use_terminal_background
         );
         assert_ne!(
-            config.shared.layout.album_art_protocol,
-            default.shared.layout.album_art_protocol
+            config.layout().album_art_protocol,
+            default.layout().album_art_protocol
         );
         assert_ne!(
-            config.shared.layout.sidebar_width,
-            default.shared.layout.sidebar_width
+            config.layout().sidebar_width,
+            default.layout().sidebar_width
         );
         assert_ne!(
-            config.shared.layout.settings_sidebar_width,
-            default.shared.layout.settings_sidebar_width
+            config.layout().settings_sidebar_width,
+            default.layout().settings_sidebar_width
         );
         assert_ne!(
-            config.shared.layout.show_inline_lyrics,
-            default.shared.layout.show_inline_lyrics
+            config.layout().show_inline_lyrics,
+            default.layout().show_inline_lyrics
         );
         assert_ne!(
-            config.shared.layout.shared.album_art_style,
-            default.shared.layout.shared.album_art_style
+            config.shared_layout().album_art_style,
+            default.shared_layout().album_art_style
         );
         assert_ne!(
-            config.shared.layout.shared.album_spacing,
-            default.shared.layout.shared.album_spacing
+            config.shared_layout().album_spacing,
+            default.shared_layout().album_spacing
         );
         assert_ne!(
-            config.shared.layout.shared.scroll_multiplier,
-            default.shared.layout.shared.scroll_multiplier
+            config.shared_layout().scroll_multiplier,
+            default.shared_layout().scroll_multiplier
+        );
+        assert_ne!(config.sidebar().enabled, default.sidebar().enabled);
+        assert_ne!(config.sidebar().position, default.sidebar().position);
+        assert_ne!(
+            config.sidebar().components(),
+            default.sidebar().components()
         );
         assert_ne!(
-            config.shared.layout.shared.sidebar.enabled,
-            default.shared.layout.shared.sidebar.enabled
+            config.sidebar().similar_songs_count,
+            default.sidebar().similar_songs_count
         );
-        assert_ne!(
-            config.shared.layout.shared.sidebar.position,
-            default.shared.layout.shared.sidebar.position
-        );
-        assert_ne!(
-            config.shared.layout.shared.sidebar.components(),
-            default.shared.layout.shared.sidebar.components()
-        );
-        assert_ne!(
-            config.shared.layout.shared.sidebar.similar_songs_count,
-            default.shared.layout.shared.sidebar.similar_songs_count
-        );
-        assert_ne!(
-            config.shared.layout.shared.sidebar.heights(),
-            default.shared.layout.shared.sidebar.heights()
-        );
+        assert_ne!(config.sidebar().heights(), default.sidebar().heights());
         assert_ne!(config.shared.server, default.shared.server);
         assert_ne!(
             config.shared.last_playback.track_id,
@@ -330,7 +364,7 @@ play = "space"
             .flat_map(|group| group.fields)
         {
             assert!(
-                !field.is_default(&config.shared.style),
+                !field.is_default(config.style()),
                 "{} is left at its default",
                 field.label
             );
@@ -355,7 +389,7 @@ play = "space"
     #[test]
     fn config_roundtrip_with_tui_field() {
         let mut config = Config::default();
-        config.shared.layout.use_terminal_background = true;
+        config.layout_mut().use_terminal_background = true;
         let toml_str = toml::to_string(&config).unwrap();
         assert!(toml_str.contains("use_terminal_background = true"));
         let parsed: Config = toml::from_str(&toml_str).unwrap();
@@ -374,13 +408,13 @@ another_frontends_field = 42
         // `lyrics_display` is an obsolete key, now an unknown field that
         // must be preserved in the catch-all rather than erroring.
         assert_eq!(
-            config.shared.layout.extra.get("lyrics_display"),
+            config.layout().extra.get("lyrics_display"),
             Some(&toml::Value::String("right".to_string()))
         );
-        assert!(!config.shared.layout.use_terminal_background);
+        assert!(!config.layout().use_terminal_background);
         // The unknown field should be preserved in the catch-all.
         assert_eq!(
-            config.shared.layout.extra.get("another_frontends_field"),
+            config.layout().extra.get("another_frontends_field"),
             Some(&toml::Value::Integer(42))
         );
         // And it roundtrips.
@@ -396,7 +430,7 @@ another_frontends_field = 42
             AlbumArtProtocol::Halfblock,
         ] {
             let mut config = Config::default();
-            config.shared.layout.album_art_protocol = protocol;
+            config.layout_mut().album_art_protocol = protocol;
             let toml_str = toml::to_string(&config).unwrap();
             let parsed: Config = toml::from_str(&toml_str).unwrap();
             assert_eq!(config, parsed, "roundtrip failed for {protocol:?}");
@@ -410,16 +444,13 @@ another_frontends_field = 42
 album_art_protocol = "image"
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.shared.layout.album_art_protocol,
-            AlbumArtProtocol::Image
-        );
+        assert_eq!(config.layout().album_art_protocol, AlbumArtProtocol::Image);
     }
 
     #[test]
     fn config_roundtrip_sidebar_width() {
         let mut config = Config::default();
-        config.shared.layout.sidebar_width = 42;
+        config.layout_mut().sidebar_width = 42;
         let toml_str = toml::to_string(&config).unwrap();
         assert!(toml_str.contains("sidebar_width = 42"));
         let parsed: Config = toml::from_str(&toml_str).unwrap();
@@ -432,7 +463,7 @@ album_art_protocol = "image"
 [layout]
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.shared.layout.sidebar_width, 30);
+        assert_eq!(config.layout().sidebar_width, 30);
     }
 
     #[test]
@@ -444,7 +475,7 @@ album_art_protocol = "image"
 lyrics_sidebar_width = 42
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.shared.layout.sidebar_width, 42);
+        assert_eq!(config.layout().sidebar_width, 42);
     }
 
     #[test]
@@ -460,10 +491,10 @@ show_inline_lyrics = true
         let config: Config = toml::from_str(toml_str).unwrap();
         // `lyrics_display` is obsolete and preserved as an unknown field.
         assert_eq!(
-            config.shared.layout.extra.get("lyrics_display"),
+            config.layout().extra.get("lyrics_display"),
             Some(&toml::Value::String("right".to_string()))
         );
-        assert!(config.shared.layout.show_inline_lyrics);
+        assert!(config.layout().show_inline_lyrics);
         // And it roundtrips through the field, not the catch-all.
         let re_serialized = toml::to_string(&config).unwrap();
         assert!(re_serialized.contains("show_inline_lyrics = true"));
@@ -472,6 +503,6 @@ show_inline_lyrics = true
     #[test]
     fn config_defaults_show_inline_lyrics_off() {
         let config = Config::default();
-        assert!(!config.shared.layout.show_inline_lyrics);
+        assert!(!config.layout().show_inline_lyrics);
     }
 }

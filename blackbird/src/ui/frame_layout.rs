@@ -238,13 +238,13 @@ impl FrameLayout {
         let main = layout::split_main(size);
         let is_loading = !app.logic.has_loaded_all_tracks();
         let focus = app.focus();
-        let sidebar_settings = &app.config.shared.layout.shared.sidebar;
+        let sidebar_settings = app.config.sidebar();
 
         let split = if sidebar_settings.enabled && !is_loading {
             layout::split_content_with_sidebar(
                 main.content,
                 sidebar_settings.position,
-                app.config.shared.layout.sidebar_width,
+                app.config.layout().sidebar_width,
             )
         } else {
             ContentLayout {
@@ -267,7 +267,7 @@ impl FrameLayout {
             rect: Rect {
                 width: layout::settings_width(
                     split.main.width,
-                    app.config.shared.layout.settings_sidebar_width,
+                    app.config.layout().settings_sidebar_width,
                 ),
                 ..split.main
             },
@@ -306,7 +306,7 @@ impl FrameLayout {
         let mut inline_lyrics = None;
         if !is_loading
             && content.shows_library()
-            && app.config.shared.layout.show_inline_lyrics
+            && app.config.layout().show_inline_lyrics
             && app.lyrics.has_synced_lyrics()
         {
             let (rest, lyrics) = layout::split_inline_lyrics(panel);
@@ -582,8 +582,8 @@ mod tests {
     #[test]
     fn settings_and_a_left_sidebar_compose() {
         let mut app = test_app();
-        app.config.shared.layout.shared.sidebar.enabled = true;
-        app.config.shared.layout.shared.sidebar.position = SidebarPosition::Left;
+        app.config.sidebar_mut().enabled = true;
+        app.config.sidebar_mut().position = SidebarPosition::Left;
         app.set_focus(FocusedPanel::Settings);
         let layout = FrameLayout::compute(&app, Rect::new(0, 0, 160, 30));
         let column = layout.sidebar.expect("sidebar should be shown");
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn inline_lyrics_cut_into_the_library_and_block_it() {
         let mut app = test_app();
-        app.config.shared.layout.show_inline_lyrics = true;
+        app.config.layout_mut().show_inline_lyrics = true;
         inject_synced_lyrics(&mut app, "t1");
         let layout = FrameLayout::compute(&app, SIZE);
         let inline = layout.inline_lyrics.expect("inline lyrics should show");
@@ -616,7 +616,7 @@ mod tests {
 
         // Not without synced lyrics.
         let mut app = test_app();
-        app.config.shared.layout.show_inline_lyrics = true;
+        app.config.layout_mut().show_inline_lyrics = true;
         assert_eq!(FrameLayout::compute(&app, SIZE).inline_lyrics, None);
     }
 
@@ -644,10 +644,11 @@ mod tests {
     #[test]
     fn the_overlay_and_dropdown_cover_the_screen() {
         let mut app = test_app();
-        app.album_art_overlay = Some(AlbumArtOverlay {
-            cover_art_id: bc::blackbird_state::CoverArtId("art".into()),
-            title: "title".into(),
-        });
+        app.album_art_overlay = Some(AlbumArtOverlay::new(
+            bc::blackbird_state::CoverArtId("art".into()),
+            "artist",
+            "album",
+        ));
         let layout = FrameLayout::compute(&app, SIZE);
         let overlay = layout.overlay.expect("overlay should be open");
         assert_eq!(
@@ -681,7 +682,7 @@ mod tests {
     #[test]
     fn nothing_hidden_by_the_loading_screen_is_clickable() {
         let mut app = test_app();
-        app.config.shared.layout.shared.sidebar.enabled = true;
+        app.config.sidebar_mut().enabled = true;
         app.logic.set_has_loaded_all_tracks(false);
         let layout = FrameLayout::compute(&app, SIZE);
         assert_eq!(layout.content, MainContent::Loading);
@@ -698,12 +699,7 @@ mod tests {
     #[test]
     fn an_empty_sidebar_panel_shows_an_interactive_library() {
         let mut app = test_app();
-        app.config
-            .shared
-            .layout
-            .shared
-            .sidebar
-            .set_components(Vec::new());
+        app.config.sidebar_mut().set_components(Vec::new());
         app.set_focus(FocusedPanel::Sidebar);
         let layout = FrameLayout::compute(&app, SIZE);
         assert_eq!(layout.content, MainContent::EmptySidebar);
@@ -714,13 +710,10 @@ mod tests {
     #[test]
     fn sidebar_components_and_boundaries_are_targets() {
         let mut app = test_app();
-        app.config.shared.layout.shared.sidebar.enabled = true;
-        app.config.shared.layout.shared.sidebar.position = SidebarPosition::Right;
+        app.config.sidebar_mut().enabled = true;
+        app.config.sidebar_mut().position = SidebarPosition::Right;
         app.config
-            .shared
-            .layout
-            .shared
-            .sidebar
+            .sidebar_mut()
             .set_components(vec![SidebarComponent::Lyrics, SidebarComponent::Queue]);
         let layout = FrameLayout::compute(&app, SIZE);
         let column = layout.sidebar.expect("sidebar should be shown");

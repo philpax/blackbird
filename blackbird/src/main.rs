@@ -12,6 +12,7 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use app::App;
+use blackbird_client_shared::cover_art_cache;
 use blackbird_core as bc;
 use config::Config;
 use log_buffer::{LogBuffer, LogBufferLayer};
@@ -70,12 +71,18 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| tracing::warn!("Failed to initialize media controls: {e}"))
     .ok();
 
+    // Without a disk cache, cover art is still shown; it is just fetched
+    // again in each session.
+    let cover_art_cache_dir =
+        cover_art_cache::create_disk_cache_dir(blackbird_shared::paths::album_art_cache_dir())
+            .map_err(|e| tracing::error!("failed to {e}; cover art isn't cached on disk"))
+            .ok();
     let mut app = App::new(
         config,
         config_path,
         logic,
         receivers,
-        blackbird_shared::paths::album_art_cache_dir(),
+        cover_art_cache_dir,
         log_buffer,
     );
 
@@ -94,7 +101,7 @@ fn main() -> anyhow::Result<()> {
     // When `AlbumArtProtocol::Halfblock` is configured, skip the query entirely
     // and leave the picker unset — all three art sites use the existing
     // hand-rolled half-block rendering.
-    let picker = match app.config.shared.layout.album_art_protocol {
+    let picker = match app.config.layout().album_art_protocol {
         config::AlbumArtProtocol::Halfblock => {
             tracing::info!("album_art_protocol = halfblock, skipping graphics protocol query");
             None
@@ -245,7 +252,7 @@ fn run_app(
             // to force full redraws. Without this, ratatui's diff skips cells
             // that haven't changed from the default state, causing artifacts
             // during rapid scrolling.
-            if app.config.shared.layout.use_terminal_background
+            if app.config.layout().use_terminal_background
                 || last_full_redraw.elapsed() >= FULL_REDRAW_INTERVAL
             {
                 terminal.swap_buffers();
@@ -305,8 +312,12 @@ fn run_app(
             // harmless if the terminal already dropped the image.
             if let Some(deletes) = app.cover_art_cache.take_pending_deletes() {
                 let backend = terminal.backend_mut();
-                let _ = backend.write_all(deletes.as_bytes());
-                let _ = backend.flush();
+                if let Err(e) = backend
+                    .write_all(deletes.as_bytes())
+                    .and_then(|()| backend.flush())
+                {
+                    tracing::warn!("failed to delete evicted cover art images: {e}");
+                }
             }
             #[cfg(feature = "media-controls")]
             if let Some(mc) = media_controls.as_mut() {

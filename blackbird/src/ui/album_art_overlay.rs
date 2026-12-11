@@ -12,13 +12,23 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 
-use super::ToColor;
+use super::art::halfblock_row;
 
 /// State for the album art overlay popup.
 #[derive(Debug, Clone)]
 pub struct AlbumArtOverlay {
     pub cover_art_id: CoverArtId,
-    pub title: String,
+    title: String,
+}
+
+impl AlbumArtOverlay {
+    /// The overlay for the cover art of `album` by `artist`.
+    pub fn new(cover_art_id: CoverArtId, artist: &str, album: &str) -> Self {
+        Self {
+            cover_art_id,
+            title: format!("{artist} \u{2013} {album}"),
+        }
+    }
 }
 
 /// The width of the close button, `[X]`.
@@ -46,8 +56,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
     let cover_art_id = overlay.cover_art_id.clone();
     let title_text = format!(" {} ", overlay.title);
 
-    let background_color = super::effective_bg(&app.config);
-    let text_color = app.config.shared.style.general.text().to_color();
+    let background_color = app.palette.colors.general.background;
+    let text_color = app.palette.colors.general.text;
 
     if overlay_rect.width < 2 || overlay_rect.height < super::layout::OVERLAY_BORDER_OVERHEAD {
         return;
@@ -123,27 +133,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
         frame.render_widget(Clear, art_area);
         frame.render_widget(Image::new(protocol).allow_clipping(true), art_area);
     } else {
-        // Fall back to half-block character rendering.
         for term_row in 0..actual_art_term_rows {
-            let color_row_top = term_row * 2;
-            let color_row_bot = color_row_top + 1;
-
-            let mut spans = Vec::with_capacity(art_cols);
-            for col in 0..art_cols {
-                let fg = if color_row_top < grid.rows() {
-                    grid.colors[color_row_top][col]
-                } else {
-                    background_color
-                };
-                let bg = if color_row_bot < grid.rows() {
-                    grid.colors[color_row_bot][col]
-                } else {
-                    background_color
-                };
-
-                spans.push(Span::styled("\u{2580}", Style::default().fg(fg).bg(bg)));
-            }
-
+            let spans = halfblock_row(&grid, term_row, art_cols, background_color);
             let row_rect = Rect::new(art_x, art_y + term_row as u16, art_cols as u16, 1);
             frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
         }

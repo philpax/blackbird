@@ -1,21 +1,17 @@
 //! The queue view: the tracks around the playing one, in play order. The
 //! same view is the queue panel and the queue sidebar component.
 
-use blackbird_client_shared::style::Style as SharedStyle;
 use blackbird_core::{self as bc, PlayPick, QueueWindow};
-use ratatui::{
-    Frame,
-    layout::Rect,
-    style::{Color, Style},
-    widgets::{Block, Borders, Paragraph},
-};
+use ratatui::{Frame, layout::Rect, style::Color};
 
 use crate::{app::App, input::Handled, keys::Action};
 
 use super::{
-    ToColor, ViewContext,
-    list_view::{ListView, TrackRows},
+    ViewContext, dim_message, framed_block,
+    list_view::{ListLook, ListView},
+    palette::Colors,
     sidebar::SidebarView,
+    track_line::TrackRows,
 };
 
 /// Number of tracks to show before and after the current track in the queue window.
@@ -64,30 +60,30 @@ impl SidebarView for QueueView {
         " Queue "
     }
 
-    fn border_color(&self, style: &SharedStyle) -> Color {
-        style.sidebar.queue_border().to_color()
+    fn border_color(&self, colors: &Colors) -> Color {
+        colors.sidebar.queue_border
     }
 
     fn draw(&mut self, frame: &mut Frame, cx: &ViewContext, area: Rect, focused: bool) {
         let window = window(cx.logic);
         let Some(current) = window.current_index() else {
-            let message = Paragraph::new("No tracks in the queue.")
-                .style(Style::default().fg(cx.style.library.track_duration().to_color()));
-            frame.render_widget(message, area);
+            frame.render_widget(dim_message("No tracks in the queue.", cx.palette), area);
             return;
         };
         let library = cx.logic.library();
-        self.list.draw_tracks(
+        let rows = TrackRows {
+            tracks: window.tracks(),
+            current: Some(current),
+            library: &library,
+            palette: cx.palette,
+            title: |colors| colors.library.track_name,
+        };
+        self.list.draw(
             frame,
             area,
-            TrackRows {
-                tracks: window.tracks(),
-                current: Some(current),
-                library: &library,
-                style: cx.style,
-            },
-            cx.mouse,
-            focused,
+            window.len(),
+            ListLook::new(cx.palette, cx.mouse, focused),
+            |row| rows.line(row),
         );
     }
 
@@ -145,10 +141,10 @@ pub(crate) fn handle_action(app: &mut App, action: Action) -> Handled {
 pub(crate) fn draw_panel(frame: &mut Frame, app: &mut App) {
     let (panel, list) = (app.layout.panel, app.layout.panel_list);
     let mode = app.logic.get_playback_mode();
-    let block = Block::default()
-        .title(format!(" Queue [{mode}] "))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.config.shared.style.panels.border().to_color()));
+    let block = framed_block(
+        &format!(" Queue [{mode}] "),
+        app.palette.colors.panels.border,
+    );
     frame.render_widget(block, panel);
     let (queue, cx) = app.queue_view();
     queue.draw(frame, &cx, list, true);
