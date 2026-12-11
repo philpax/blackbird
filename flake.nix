@@ -13,26 +13,22 @@
       flake-utils,
     }:
     let
-      # blackbird's system dependencies (ALSA, D-Bus, Wayland, etc.) are
-      # Linux-only, so we only expose outputs for Linux systems.
+      # blackbird's system dependencies (ALSA and D-Bus) are Linux-only, so we
+      # only expose outputs for Linux systems.
       supportedSystems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
 
       # System libraries needed to both build and run the blackbird TUI client.
-      # Several of these (Wayland, libxkbcommon) are loaded at runtime via
-      # dlopen, so they must also be reachable through LD_LIBRARY_PATH for the
-      # final binary.
+      # Both are linked at build time, so the packaged binary finds them through
+      # its RPATH.
       systemDeps =
         pkgs: with pkgs; [
           alsa-lib.dev
           alsa-lib.out
           dbus.dev
           dbus.lib
-          wayland
-          libxkbcommon
-          libGL
         ];
 
       # Build the blackbird binary for a given nixpkgs instance. Factored out so
@@ -74,23 +70,12 @@
             "blackbird"
           ];
 
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-            makeWrapper
-          ];
+          nativeBuildInputs = with pkgs; [ pkg-config ];
           buildInputs = deps;
 
           # The test suite needs audio and display devices that are unavailable
           # in the build sandbox.
           doCheck = false;
-
-          # Expose the dlopen-ed libraries to the binary at runtime.
-          postInstall = ''
-            for bin in blackbird; do
-              wrapProgram $out/bin/$bin \
-                --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath deps}
-            done
-          '';
 
           meta = {
             description = "A subsonic music client (TUI)";
@@ -110,9 +95,10 @@
         packages.default = mkBlackbird pkgs;
         packages.blackbird = mkBlackbird pkgs;
 
-        # Development shell: provides the system dependencies and the runtime
-        # library path, but deliberately does not build the binary (bring your
-        # own Rust toolchain, e.g. via rustup).
+        # Development shell: provides the system dependencies, but deliberately
+        # does not build the binary (bring your own Rust toolchain, e.g. via
+        # rustup). Binaries built by that toolchain have no RPATH for the
+        # system libraries, so the shell also puts them on LD_LIBRARY_PATH.
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = deps;
