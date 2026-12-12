@@ -12,8 +12,9 @@ pub enum ClientError {
     /// The server answered with an HTTP error status, e.g. from a wrong base
     /// URL or a proxy in front of the server.
     HttpStatus(reqwest::StatusCode),
-    /// The server answered a request for binary data (audio or an image)
-    /// with something else, of this MIME type, such as an HTML page.
+    /// The server answered with something other than the requested JSON or
+    /// binary data (audio or an image), of this MIME type, such as an HTML
+    /// login page from a proxy in front of the server.
     UnexpectedContentType(String),
     /// The server answered with a Subsonic error response.
     SubsonicError {

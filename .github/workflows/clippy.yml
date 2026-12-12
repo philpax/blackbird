@@ -42,6 +42,11 @@ jobs:
       - name: Run clippy (no default features)
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
+      # The workspace checks unify features, and `blackbird-state` always
+      # enables `opensubsonic`, so they never build the crate without it.
+      - name: Run clippy (blackbird-subsonic without opensubsonic)
+        run: cargo clippy -p blackbird-subsonic --all-targets --no-default-features -- -D warnings
+
       - name: Run tests (all features)
         run: cargo test --workspace
 

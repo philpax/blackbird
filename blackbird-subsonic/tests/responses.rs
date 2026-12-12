@@ -1,5 +1,6 @@
 //! How responses that aren't the requested data are told apart from it:
-//! HTTP error statuses, Subsonic errors, and pages that aren't binary data.
+//! HTTP error statuses, Subsonic errors, and pages that aren't the requested
+//! JSON or binary data.
 
 mod common;
 
@@ -124,6 +125,21 @@ fn an_html_page_is_not_taken_for_binary_data() {
     assert!(
         matches!(&cover_art_error, ClientError::HttpStatus(status) if status.as_u16() == 502),
         "{cover_art_error:?}"
+    );
+}
+
+/// A login page from a proxy in front of the server, sent with a success
+/// status, is reported as such rather than as a JSON parse failure.
+#[test]
+fn an_html_page_is_not_parsed_as_a_json_response() {
+    let server = MockServer::spawn();
+    server.respond_raw("ping", "200 OK", "text/html; charset=utf-8", HTML_PAGE);
+
+    let error = block_on(client(&server).ping()).unwrap_err();
+
+    assert!(
+        matches!(&error, ClientError::UnexpectedContentType(content_type) if content_type == "text/html"),
+        "{error:?}"
     );
 }
 

@@ -12,13 +12,18 @@ impl Client {
     /// # Errors
     ///
     /// Returns an error if the request fails, the server answers with an
-    /// HTTP error status or a Subsonic error, or the response is not valid.
+    /// HTTP error status or a Subsonic error, the response is text that isn't
+    /// JSON (e.g. a login page from a proxy in front of the server), or the
+    /// response is not valid.
     pub async fn request<T: DeserializeOwned>(
         &self,
         endpoint: &str,
         parameters: &[(&str, String)],
     ) -> ClientResult<T> {
-        let (_, bytes) = self.fetch(endpoint, parameters).await?;
+        let (content_type, bytes) = self.fetch(endpoint, parameters).await?;
+        if let ContentType::Text(content_type) = content_type {
+            return Err(ClientError::UnexpectedContentType(content_type));
+        }
         Self::parse_response::<T>(&bytes)
     }
 

@@ -31,7 +31,7 @@ pub struct Request {
 
 impl Request {
     /// Whether the query string holds the given `key=value` pair.
-    pub fn has_param(&self, param: &str) -> bool {
+    fn has_param(&self, param: &str) -> bool {
         self.query.split('&').any(|p| p == param)
     }
 }
@@ -75,7 +75,8 @@ struct Reply {
 }
 
 impl Reply {
-    /// A successful Subsonic response with the JSON `body`.
+    /// A Subsonic response with the JSON `body`, sent with `200 OK` whether
+    /// the body is a success or a Subsonic error.
     fn envelope(body: String) -> Self {
         Self {
             status: "200 OK".to_string(),
