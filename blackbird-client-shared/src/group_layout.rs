@@ -72,12 +72,6 @@ impl GroupLayout {
         Some(self.start_of(index) as f32 / self.total_lines() as f32)
     }
 
-    /// The number of lines item `index` takes, or 0 past the end.
-    #[cfg(test)]
-    fn lines_of(&self, index: usize) -> usize {
-        self.start_of(index + 1) - self.start_of(index)
-    }
-
     /// The item that `line` belongs to, with the line of the item it is, or
     /// `None` past the last line. Items with no lines are never returned.
     pub fn item_at(&self, line: usize) -> Option<(usize, usize)> {
@@ -119,8 +113,6 @@ mod tests {
             (0..4).map(|i| layout.start_of(i)).collect::<Vec<_>>(),
             [0, 2, 3, 6]
         );
-        assert_eq!(layout.lines_of(2), 3);
-        assert_eq!(layout.lines_of(3), 0);
     }
 
     #[test]

@@ -1,7 +1,11 @@
 //! Style definitions shared between the blackbird frontends.
 
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+};
+
 use serde::{Deserialize, Serialize};
-use std::hash::{Hash, Hasher};
 
 /// HSV color representation (hue 0-1, saturation 0-1, value 0-1).
 pub type Hsv = [f32; 3];
@@ -23,7 +27,7 @@ impl Rgb {
 pub fn string_to_hsv(s: &str) -> Hsv {
     const DISTINCT_COLOURS: u64 = 36_000;
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = DefaultHasher::new();
     s.hash(&mut hasher);
     let hash = hasher.finish();
     let hue = (hash % DISTINCT_COLOURS) as f32 / DISTINCT_COLOURS as f32;

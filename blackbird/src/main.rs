@@ -25,7 +25,6 @@ use std::{
 };
 
 use app::App;
-use blackbird_client_shared::cover_art_cache;
 use blackbird_core as bc;
 use blackbird_shared::{config as shared_config, paths};
 use config::{AlbumArtProtocol, Config};
@@ -91,15 +90,12 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| tracing::warn!("failed to initialize media controls: {e}"))
     .ok();
 
-    let cover_art_cache_dir = cover_art_cache::create_disk_cache_dir(paths::album_art_cache_dir())
-        .map_err(|e| tracing::error!("failed to {e}; cover art isn't cached on disk"))
-        .ok();
     let mut app = App::new(
         config,
         config_path,
         logic,
         receivers,
-        cover_art_cache_dir,
+        Some(paths::album_art_cache_dir()),
         log_buffer,
     );
 

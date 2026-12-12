@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use blackbird_client_shared::per_track::{ForTrack, PerTrack};
 use blackbird_core::{
     self as bc,
     blackbird_state::{Track, TrackId},
@@ -18,64 +19,44 @@ use super::{
     view::{ListBacked, ViewContext},
 };
 
-/// What the view has fetched.
-#[derive(Debug, Default)]
-enum Results {
-    /// Nothing has been fetched since the last track started.
-    #[default]
-    Idle,
-    /// The similar songs to the track are being fetched.
-    Loading(TrackId),
-    /// The similar songs to the track, which may be none.
-    Loaded {
-        track_id: TrackId,
-        tracks: Vec<Track>,
-    },
-}
-
-impl Results {
-    /// The tracks fetched, if any.
-    fn tracks(&self) -> &[Track] {
-        match self {
-            Results::Loaded { tracks, .. } => tracks,
-            Results::Idle | Results::Loading(_) => &[],
-        }
-    }
-}
-
 /// The similar songs to the playing track.
 #[derive(Debug, Default)]
 pub(crate) struct SimilarSongsView {
-    results: Results,
+    results: PerTrack<Vec<Track>>,
     list: ListView,
 }
 
 impl SimilarSongsView {
-    /// The track the results are for, or are being fetched for.
-    pub fn track_id(&self) -> Option<&TrackId> {
-        match &self.results {
-            Results::Idle => None,
-            Results::Loading(track_id) | Results::Loaded { track_id, .. } => Some(track_id),
+    /// Returns whether the similar songs to `playing` should be fetched; see
+    /// [`PerTrack::wants_fetch`].
+    pub fn wants_fetch(&mut self, playing: &TrackId) -> bool {
+        let wants = self.results.wants_fetch(playing);
+        if wants {
+            self.list.reset();
         }
+        wants
     }
 
-    /// Marks a fetch for `track_id` as in flight.
-    pub fn on_fetch_started(&mut self, track_id: &TrackId) {
-        self.results = Results::Loading(track_id.clone());
-        self.list.reset();
+    /// The track the results are for, or are being fetched for.
+    #[cfg(test)]
+    pub fn track_id(&self) -> Option<&TrackId> {
+        self.results.track_id()
     }
 
     /// Takes the results of a fetch, if they are for the track being
     /// fetched for; a stale response for an earlier track is ignored.
     pub fn on_loaded(&mut self, data: &bc::SimilarSongsData) {
-        if !matches!(&self.results, Results::Loading(track_id) if *track_id == data.track_id) {
-            return;
+        if self.results.on_loaded(&data.track_id, data.similar.clone()) {
+            self.list.reset();
         }
-        self.results = Results::Loaded {
-            track_id: data.track_id.clone(),
-            tracks: data.similar.clone(),
-        };
-        self.list.reset();
+    }
+
+    /// The results for the playing track, empty until they are fetched.
+    fn tracks<'a>(&'a self, logic: &bc::Logic) -> &'a [Track] {
+        match self.results.get(logic.get_playing_track_id().as_ref()) {
+            ForTrack::Loaded(tracks) => tracks,
+            ForTrack::Loading | ForTrack::NoTrack => &[],
+        }
     }
 }
 
@@ -92,20 +73,19 @@ impl ListBacked for SimilarSongsView {
     /// are never drawn: until the playing track's are fetched, it shows as
     /// loading.
     fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
-        let playing = cx.logic.get_playing_track_id();
-        let message = match (&self.results, &playing) {
-            (_, None) => Some("No track is playing."),
-            (Results::Loaded { track_id, tracks }, Some(playing)) if track_id == playing => tracks
-                .is_empty()
-                .then_some("No similar songs available for this track."),
-            _ => Some("Loading similar songs..."),
+        let tracks = match self.results.get(cx.logic.get_playing_track_id().as_ref()) {
+            ForTrack::Loaded(tracks) if !tracks.is_empty() => tracks,
+            shown => {
+                let message = match shown {
+                    ForTrack::Loaded(_) => "No similar songs available for this track.",
+                    ForTrack::Loading => "Loading similar songs...",
+                    ForTrack::NoTrack => "No track is playing.",
+                };
+                frame.render_widget(dim_message(message, cx.palette), area);
+                return;
+            }
         };
-        if let Some(message) = message {
-            frame.render_widget(dim_message(message, cx.palette), area);
-            return;
-        }
         let library = cx.logic.library();
-        let tracks = self.results.tracks();
         let rows = TrackRows {
             tracks: RowSource::Fetched(tracks),
             current: None,
@@ -131,22 +111,23 @@ impl ListBacked for SimilarSongsView {
         &mut self.list
     }
 
-    fn len(&self, _cx: &ViewContext) -> usize {
-        self.results.tracks().len()
+    fn len(&self, cx: &ViewContext) -> usize {
+        self.tracks(cx.logic).len()
     }
 
     /// Plays result `index`, a fresh pick from outside the queue, so it
     /// re-anchors the queue.
     fn activate(&mut self, cx: &mut ViewContext, index: usize) {
-        if let Some(track) = self.results.tracks().get(index) {
+        if let Some(track) = self.tracks(cx.logic).get(index) {
             cx.logic.request_play_track(&track.id, bc::PlayPick::Anchor);
         }
     }
 }
 
 impl SidebarView for SimilarSongsView {
-    fn on_track_started(&mut self, _logic: &bc::Logic) {
-        self.results = Results::Idle;
+    /// Resets the list; the results are kept, so a track that starts again
+    /// isn't fetched again.
+    fn start_afresh(&mut self, _logic: &bc::Logic) {
         self.list.reset();
     }
 }
@@ -185,20 +166,19 @@ mod tests {
         screen_text(&app.render(120, 20))
     }
 
-    /// The results of a fetch are drawn only if they are for the track
-    /// fetched for, and are dropped when the next track starts.
+    /// The results of a fetch are drawn only if they are for the playing
+    /// track; a track starting again keeps them.
     #[test]
-    fn similar_songs_are_kept_until_the_next_track() {
+    fn similar_songs_are_shown_only_for_the_playing_track() {
         const LOADING: &str = "Loading similar songs...";
         let mut app = app_showing_similar_songs();
         let current = TrackId("current".into());
-        app.sidebar.similar_songs.on_fetch_started(&current);
+        assert!(app.sidebar.similar_songs.wants_fetch(&current));
         assert!(screen(&mut app).contains(LOADING));
 
         app.sidebar
             .similar_songs
             .on_loaded(&data("earlier", &["stale"]));
-        assert_eq!(app.sidebar.similar_songs.track_id(), Some(&current));
         let shown = screen(&mut app);
         assert!(shown.contains(LOADING), "{shown}");
         assert!(!shown.contains("Track stale"), "{shown}");
@@ -206,11 +186,15 @@ mod tests {
         app.sidebar
             .similar_songs
             .on_loaded(&data("current", &["a"]));
-        let shown = screen(&mut app);
-        assert!(shown.contains("Track a"), "{shown}");
+        assert!(screen(&mut app).contains("Track a"));
 
         let inner = &mut *app;
-        inner.sidebar.similar_songs.on_track_started(&inner.logic);
+        inner.sidebar.similar_songs.start_afresh(&inner.logic);
+        assert!(!app.sidebar.similar_songs.wants_fetch(&current));
+        assert!(screen(&mut app).contains("Track a"));
+
+        app.logic
+            .set_playing(TrackId("next".into()), Duration::ZERO);
         let shown = screen(&mut app);
         assert!(shown.contains(LOADING), "{shown}");
         assert!(!shown.contains("Track a"), "{shown}");
@@ -223,7 +207,7 @@ mod tests {
         let mut app = app_showing_similar_songs();
         app.sidebar
             .similar_songs
-            .on_fetch_started(&TrackId("current".into()));
+            .wants_fetch(&TrackId("current".into()));
         app.sidebar
             .similar_songs
             .on_loaded(&data("current", &["elsewhere"]));

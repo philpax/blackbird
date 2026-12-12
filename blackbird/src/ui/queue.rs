@@ -135,7 +135,7 @@ impl ListBacked for QueueView {
 }
 
 impl SidebarView for QueueView {
-    fn on_track_started(&mut self, logic: &bc::Logic) {
+    fn start_afresh(&mut self, logic: &bc::Logic) {
         self.reset(logic);
     }
 }

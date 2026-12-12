@@ -51,8 +51,9 @@ fn playback_for(library: &Library, track_id: TrackId, data: Arc<[u8]>) -> TrackP
 
 /// Works out how to get the target's pending play going; see
 /// [`QueueState::start_pending_play`].
-pub(crate) fn start_pending_play(st: &mut AppState, can_load: bool) -> TargetStart {
-    st.queue.start_pending_play(&st.library, can_load)
+pub(crate) fn start_pending_play(st: &mut AppState, has_playback_thread: bool) -> TargetStart {
+    st.queue
+        .start_pending_play(&st.library, has_playback_thread)
 }
 
 /// A track that failed to load while it was the queue target, which the
@@ -142,7 +143,8 @@ fn apply_load_response(
     match response {
         Ok(data) => {
             st.queue.finish_load(track_id, Some(data));
-            let start = is_target.then(|| start_pending_play(st, false));
+            // Loads only run with a playback thread.
+            let start = is_target.then(|| start_pending_play(st, true));
             LoadOutcome::Cached(match start {
                 Some(TargetStart::Send(message)) => Some(message),
                 _ => None,
@@ -317,7 +319,7 @@ impl Logic {
     /// Claims `track_id` as the target and plays it once it has loaded.
     /// Callers check [`Self::can_play`] first.
     pub(super) fn schedule_play_track(&self, track_id: &TrackId) {
-        let can_load = self.session.playback_thread().is_some();
+        let has_playback_thread = self.session.playback_thread().is_some();
         let (start, clear_next) = {
             let mut st = self.write_state();
             st.scroll_target = Some(track_id.clone());
@@ -325,7 +327,7 @@ impl Logic {
             st.queue.play_target(TrackLoadMode::Play);
             tracing::debug!("Scheduling track {track_id} (req_id={request_id})");
             let clear_next = st.queue.invalidate_next();
-            (start_pending_play(&mut st, can_load), clear_next)
+            (start_pending_play(&mut st, has_playback_thread), clear_next)
         };
         self.send_to_playback(clear_next);
         self.start_target(start);
@@ -954,6 +956,27 @@ mod tests {
         let st = AppState::default();
         assert_eq!(find_next_group_start(&st), None);
         assert_eq!(find_previous_group_start(&st), None);
+    }
+
+    /// Cached audio is only handed over once there is a playback thread to
+    /// take it; otherwise the play would be marked as started and never be.
+    #[test]
+    fn a_cached_target_waits_for_the_playback_thread() {
+        let mut st = AppState::default();
+        let track_id = TrackId("t".into());
+        st.queue.claim_target(track_id.clone());
+        st.queue.play_target(TrackLoadMode::Play);
+        st.queue.cache(track_id.clone(), &[1, 2, 3]);
+
+        assert!(matches!(
+            start_pending_play(&mut st, false),
+            TargetStart::Wait
+        ));
+        assert!(matches!(
+            start_pending_play(&mut st, true),
+            TargetStart::Send(LogicToPlaybackMessage::LoadTrack { track, .. })
+                if track.track_id == track_id
+        ));
     }
 
     /// Sets up a state where `track_id` is the current target, being loaded

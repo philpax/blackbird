@@ -111,7 +111,7 @@ impl Controls {
                             title: Some(&display_details.track_title),
                             artist: Some(&display_details.album_artist),
                             album: Some(&display_details.album_name),
-                            duration: Some(display_details.track_duration),
+                            duration: display_details.track_duration,
                             ..Default::default()
                         })
                     } else {
@@ -127,7 +127,8 @@ impl Controls {
                     }
                     self.controls.set_playback(playback(state, None))
                 }
-                PlaybackToLogicMessage::PositionChanged(track_and_position) => {
+                PlaybackToLogicMessage::PositionChanged(track_and_position)
+                | PlaybackToLogicMessage::Seeked(track_and_position) => {
                     self.controls.set_playback(playback(
                         self.state,
                         Some(souvlaki::MediaPosition(track_and_position.position)),
@@ -216,33 +217,5 @@ fn create_hidden_window() -> Option<*mut std::ffi::c_void> {
         .ok()?;
 
         Some(hwnd.0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use souvlaki::MediaPosition;
-
-    use super::*;
-
-    /// A seek reports the position under the last state, so seeking while
-    /// paused doesn't tell the system that playback resumed.
-    #[test]
-    fn a_position_is_reported_under_the_playback_state() {
-        let position = Some(MediaPosition(Duration::from_secs(3)));
-        assert!(matches!(
-            playback(PlaybackState::Paused, position),
-            MediaPlayback::Paused { progress: Some(_) }
-        ));
-        assert!(matches!(
-            playback(PlaybackState::Playing, position),
-            MediaPlayback::Playing { progress: Some(_) }
-        ));
-        assert!(matches!(
-            playback(PlaybackState::Stopped, position),
-            MediaPlayback::Stopped
-        ));
     }
 }

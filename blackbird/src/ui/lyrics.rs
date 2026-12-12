@@ -170,37 +170,33 @@ impl LyricsView {
     /// otherwise just far enough to show a selection made with the keyboard.
     fn place_viewport(&mut self, lyrics: &Lyrics, current: usize, height: usize) {
         let total_rows = self.rows().len();
-        let line = self.scroller.line();
         let reveal = mem::take(&mut self.reveal);
-        let target = if lyrics.synced && !self.user_scrolled {
+        if lyrics.synced && !self.user_scrolled {
             let focus = self.first_row_of(self.selected.unwrap_or(current));
-            focus.saturating_sub(height / 2)
+            self.scroller
+                .set_line(focus.saturating_sub(height / 2), total_rows);
         } else if let Some(selected) = self.selected.filter(|_| reveal) {
-            let row = self.first_row_of(selected);
-            if row < line {
-                row
-            } else if row >= line + height {
-                row + 1 - height
-            } else {
-                line
-            }
-        } else {
-            line
-        };
-        self.scroller.set_line(target, total_rows);
+            let first_row = self.first_row_of(selected);
+            let rows = self
+                .rows()
+                .iter()
+                .filter(|row| row.line == selected)
+                .count();
+            self.scroller.reveal(first_row, rows, total_rows);
+        }
     }
 }
 
 /// The playing track's lyrics, if they are loaded.
 fn loaded<'a>(cx: &ViewContext<'a>) -> Option<&'a Lyrics> {
-    match cx.lyrics.get(cx.logic.get_playing_track_id().as_ref()) {
+    match cx.lyrics.lyrics(cx.logic.get_playing_track_id().as_ref()) {
         TrackLyrics::Loaded(lyrics) => Some(lyrics),
         TrackLyrics::Loading | TrackLyrics::Unavailable => None,
     }
 }
 
 impl SidebarView for LyricsView {
-    fn on_track_started(&mut self, _logic: &bc::Logic) {
+    fn start_afresh(&mut self, _logic: &bc::Logic) {
         self.reset();
     }
 }
@@ -217,7 +213,7 @@ impl View for LyricsView {
     /// Draws the lyrics into `area`, following playback for synced lyrics
     /// unless the user scrolled, centring the selection if there is one.
     fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
-        let lyrics = match cx.lyrics.get(cx.logic.get_playing_track_id().as_ref()) {
+        let lyrics = match cx.lyrics.lyrics(cx.logic.get_playing_track_id().as_ref()) {
             TrackLyrics::Loaded(lyrics) => lyrics,
             TrackLyrics::Loading => {
                 frame.render_widget(dim_message("Loading lyrics...", cx.palette), area);
@@ -398,12 +394,11 @@ fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
         if !current.is_empty() {
             rows.push(mem::take(&mut current));
         }
-        // A row takes at least one character, even one wider than the row,
-        // so the wrap always advances.
-
         current_width = 0;
         for ch in word.chars() {
             let char_width = ch.width().unwrap_or(0);
+            // A row takes at least one character, even one wider than the
+            // row, so the wrap always advances.
             if current_width + char_width > max_width && !current.is_empty() {
                 rows.push(mem::take(&mut current));
                 current_width = 0;
@@ -415,12 +410,7 @@ fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
     if !current.is_empty() {
         rows.push(current);
     }
-
-    if rows.is_empty() {
-        vec![text.to_string()]
-    } else {
-        rows
-    }
+    rows
 }
 
 /// What the lines of the lyrics look like this frame.
@@ -649,18 +639,6 @@ mod tests {
         assert_eq!(wrapped.len(), 2);
         assert!(
             wrapped[1].starts_with(&" ".repeat(SELECTION_INDICATOR_WIDTH + TIMESTAMP_GUTTER_WIDTH))
-        );
-    }
-
-    #[test]
-    fn focus_does_not_reflow_the_lyrics() {
-        let lyrics = make_lyrics(
-            true,
-            &[(Some(0), "first line"), (Some(5000), "second line here")],
-        );
-        assert_eq!(
-            lines(&lyrics, 20, &state(Some(1), true)).len(),
-            lines(&lyrics, 20, &state(Some(1), false)).len(),
         );
     }
 

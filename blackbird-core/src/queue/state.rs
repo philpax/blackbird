@@ -360,14 +360,18 @@ impl QueueState {
 
     /// Works out how to get the target's pending play going: hand the target
     /// to the playback thread if its audio is cached, or download it if it
-    /// isn't being downloaded already and `can_load` (i.e. there is a
-    /// playback thread to hand it to once it arrives). A download is
-    /// registered as loading.
-    pub fn start_pending_play(&mut self, library: &Library, can_load: bool) -> TargetStart {
+    /// isn't being downloaded already. Without a playback thread there is
+    /// nothing to hand it to, so it waits. A download is registered as
+    /// loading.
+    pub fn start_pending_play(
+        &mut self,
+        library: &Library,
+        has_playback_thread: bool,
+    ) -> TargetStart {
         let (Some(track_id), Some(pending)) = (&self.current_target, &mut self.pending_play) else {
             return TargetStart::Wait;
         };
-        if pending.handed_over {
+        if pending.handed_over || !has_playback_thread {
             return TargetStart::Wait;
         }
         if let Some(data) = self.audio_cache.get(track_id) {
@@ -379,7 +383,7 @@ impl QueueState {
                 mode,
             });
         }
-        if !can_load || self.loading.contains(track_id) {
+        if self.loading.contains(track_id) {
             return TargetStart::Wait;
         }
         let track_id = track_id.clone();

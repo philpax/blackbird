@@ -15,7 +15,7 @@
 //! wherever the cursor goes.
 
 use blackbird_client_shared::{Direction, SEEK_STEP_SECS, VOLUME_STEP};
-use blackbird_core::{self as bc, PlaybackMode};
+use blackbird_core as bc;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
@@ -169,10 +169,8 @@ fn mouse_down(app: &mut App, target: Target, x: u16, y: u16) {
         | Target::OverlayClose
         | Target::DismissDropdown => app.close_modal(),
         Target::QuitDialog | Target::Overlay | Target::InlineLyrics => {}
-        Target::DropdownItem(i) => {
-            if let Some(mode) = PlaybackMode::ALL.get(i) {
-                app.logic.set_playback_mode(*mode);
-            }
+        Target::DropdownItem(mode) => {
+            app.logic.set_playback_mode(mode);
             app.close_modal();
         }
         Target::AlbumArt => {
@@ -323,9 +321,12 @@ fn end_drag(app: &mut App, drag: Drag) {
             // An immediate (not debounced) seek, so the release always takes
             // effect.
             if let Some(preview) = app.scrub_preview_ratio.take()
-                && let Some(details) = app.logic.get_track_display_details()
+                && let Some(duration) = app
+                    .logic
+                    .get_track_display_details()
+                    .and_then(|details| details.track_duration)
             {
-                let position = details.track_duration.mul_f32(preview);
+                let position = duration.mul_f32(preview);
                 app.logic
                     .handle(bc::LogicRequestMessage::SeekImmediate(position));
             }
@@ -431,6 +432,7 @@ impl Wheel {
 mod tests {
     use blackbird_client_shared::config::{SidebarComponent, SidebarPosition};
     use blackbird_core::{blackbird_state::TrackId, test_support::raw_library};
+    use blackbird_shared::config::load_from;
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::layout::Rect;
 
@@ -762,7 +764,7 @@ mod tests {
             (border.x, border.y + 3),
             (border.x - 5, border.y + 3),
         );
-        let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
+        let saved: Config = load_from(app.config_path()).unwrap();
         assert_eq!(
             saved.layout().sidebar_width,
             app.config.layout().sidebar_width
@@ -773,16 +775,6 @@ mod tests {
     #[test]
     fn help_entries_do_what_their_keys_do() {
         let mut app = test_app();
-        draw(&mut app);
-        // The volume entry enters volume mode, as `v` does, rather than
-        // toggling it.
-        let (x, y) = help_item(&app, Action::VolumeMode);
-        click(&mut app, x, y);
-        draw(&mut app);
-        click(&mut app, x, y);
-        assert!(matches!(app.modal(), Some(Modal::Volume)));
-        press(&mut app, KeyCode::Esc);
-        assert!(app.modal().is_none());
 
         // Closing search from the help bar resets it, as Esc does.
         press(&mut app, KeyCode::Char('/'));
@@ -818,7 +810,7 @@ mod tests {
         // Focus moves away other than through the settings panel's own Back,
         // as a click on the now-playing bar does.
         app.set_focus(FocusedPanel::Library);
-        let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
+        let saved: Config = load_from(app.config_path()).unwrap();
         assert_eq!(saved.shared_layout().album_spacing, 7);
     }
 

@@ -4,6 +4,7 @@
 //! [`frame_layout`](super::frame_layout).
 
 use blackbird_client_shared::config::SidebarPosition;
+use crossterm::terminal::window_size;
 use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 
 use crate::cover_art::THUMBNAIL_GRID_SIZE;
@@ -79,9 +80,14 @@ pub const SIDEBAR_DRAG_TOLERANCE: u16 = 2;
 pub struct ContentLayout {
     /// The main content area (library, search, queue, etc.).
     pub main: Rect,
-    pub sidebar: Option<Rect>,
+    pub sidebar: Option<SidebarSplit>,
+}
+
+/// The sidebar's part of the content area.
+pub struct SidebarSplit {
+    pub area: Rect,
     /// The 1-column border between sidebar and main content, for drag hit-testing.
-    pub border: Option<Rect>,
+    pub border: Rect,
 }
 
 /// Clamps a configured sidebar width to what fits in a content area
@@ -124,7 +130,6 @@ pub fn split_content_with_sidebar(
         return ContentLayout {
             main: content,
             sidebar: None,
-            border: None,
         };
     }
 
@@ -145,8 +150,10 @@ pub fn split_content_with_sidebar(
             );
             ContentLayout {
                 main,
-                sidebar: Some(sidebar),
-                border: Some(border),
+                sidebar: Some(SidebarSplit {
+                    area: sidebar,
+                    border,
+                }),
             }
         }
         SidebarPosition::Right => {
@@ -166,8 +173,10 @@ pub fn split_content_with_sidebar(
             );
             ContentLayout {
                 main,
-                sidebar: Some(sidebar),
-                border: Some(border),
+                sidebar: Some(SidebarSplit {
+                    area: sidebar,
+                    border,
+                }),
             }
         }
     }
@@ -223,7 +232,7 @@ impl Default for CellMetrics {
 impl CellMetrics {
     /// Measures the terminal's cells from its reported window size.
     pub fn measure() -> Self {
-        let Some(ws) = crossterm::terminal::window_size()
+        let Some(ws) = window_size()
             .ok()
             .filter(|ws| ws.width != 0 && ws.height != 0 && ws.columns != 0 && ws.rows != 0)
         else {
@@ -367,8 +376,10 @@ mod tests {
     fn split_right_carves_sidebar_from_right() {
         let content = Rect::new(0, 0, 80, 24);
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 30);
-        let sidebar = layout.sidebar.expect("sidebar should exist");
-        let border = layout.border.expect("border should exist");
+        let SidebarSplit {
+            area: sidebar,
+            border,
+        } = layout.sidebar.expect("sidebar should exist");
         // The sidebar and its border take 31 columns, leaving 49 for the
         // main content.
         assert_eq!(sidebar.x, 50);
@@ -384,8 +395,10 @@ mod tests {
     fn split_left_carves_sidebar_from_left() {
         let content = Rect::new(0, 0, 80, 24);
         let layout = split_content_with_sidebar(content, SidebarPosition::Left, 20);
-        let sidebar = layout.sidebar.expect("sidebar should exist");
-        let border = layout.border.expect("border should exist");
+        let SidebarSplit {
+            area: sidebar,
+            border,
+        } = layout.sidebar.expect("sidebar should exist");
         assert_eq!(sidebar.x, 0);
         assert_eq!(sidebar.width, 20);
         assert_eq!(border.x, 20);
@@ -399,11 +412,11 @@ mod tests {
         let content = Rect::new(0, 0, 80, 24);
         // More than half clamps to half the content width.
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 100);
-        let sidebar = layout.sidebar.expect("sidebar should exist");
+        let sidebar = layout.sidebar.expect("sidebar should exist").area;
         assert_eq!(sidebar.width, 40);
         // Less than the minimum clamps to the minimum.
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 3);
-        let sidebar = layout.sidebar.expect("sidebar should exist");
+        let sidebar = layout.sidebar.expect("sidebar should exist").area;
         assert_eq!(sidebar.width, SIDEBAR_MIN_WIDTH);
     }
 
@@ -416,8 +429,9 @@ mod tests {
             for x in [20_u16, 30, 50, 60] {
                 let width = sidebar_width_from_drag(content, position, x);
                 let border = split_content_with_sidebar(content, position, width)
-                    .border
-                    .expect("border should exist");
+                    .sidebar
+                    .expect("sidebar should exist")
+                    .border;
                 if width > SIDEBAR_MIN_WIDTH && width < content.width / 2 {
                     assert_eq!(border.x, x, "{position:?} dragged to {x}");
                 }
@@ -440,7 +454,6 @@ mod tests {
         let layout = split_content_with_sidebar(content, SidebarPosition::Right, 30);
         // Not enough room for sidebar + border + at least 1 column of main.
         assert!(layout.sidebar.is_none());
-        assert!(layout.border.is_none());
         assert_eq!(layout.main, content);
     }
 }

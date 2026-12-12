@@ -2,7 +2,6 @@
 
 use std::ops::{Deref, DerefMut};
 
-use blackbird_client_shared::cover_art_cache;
 use blackbird_core as bc;
 use blackbird_test_support::{MockServer, TestDir};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
@@ -70,7 +69,7 @@ pub(crate) fn test_app() -> TestApp {
         dir.join("config.toml"),
         logic,
         receivers,
-        Some(cover_art_cache::create_disk_cache_dir(dir.join("album-art-cache")).unwrap()),
+        Some(dir.join("album-art-cache")),
         LogBuffer::new(),
     );
     app.logic.set_library_loaded(true);

@@ -17,12 +17,14 @@ use std::{
     fmt::{self, Display, Formatter},
     fs,
     io::{self, Cursor},
+    mem,
     path::{Path, PathBuf},
     sync::{Arc, mpsc::Receiver},
     time::{Duration, Instant},
 };
 
 use blackbird_core::{CoverArt, Logic, blackbird_state::CoverArtId};
+use blackbird_shared::fs::write_atomic;
 use image::{
     ImageFormat,
     imageops::{self, FilterType},
@@ -131,8 +133,10 @@ impl DiskCacheDir {
     }
 }
 
-/// Creates `path` (normally [`blackbird_shared::paths::album_art_cache_dir`])
-/// for the cache's on-disk thumbnails.
+/// Creates `path` for the cache's on-disk thumbnails. As a server's ids name
+/// its own art, each server needs its own directory, normally
+/// [`blackbird_shared::paths::server_dir`] in
+/// [`blackbird_shared::paths::album_art_cache_dir`].
 pub fn create_disk_cache_dir(path: PathBuf) -> Result<DiskCacheDir, CacheDirError> {
     match fs::create_dir_all(&path) {
         Ok(()) => Ok(DiskCacheDir(path)),
@@ -156,6 +160,32 @@ pub enum Resolution {
     Library = 1,
     /// Full resolution — on-demand for overlay viewing.
     Full = 2,
+}
+
+/// A set of resolutions, indexed by [`Resolution`] discriminant.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionSet([bool; 3]);
+
+impl ResolutionSet {
+    /// Adds `resolution`, returning whether it wasn't in the set already.
+    pub fn insert(&mut self, resolution: Resolution) -> bool {
+        !mem::replace(&mut self.0[resolution as usize], true)
+    }
+
+    pub fn remove(&mut self, resolution: Resolution) {
+        self.0[resolution as usize] = false;
+    }
+
+    pub fn contains(&self, resolution: Resolution) -> bool {
+        self.0[resolution as usize]
+    }
+
+    /// The highest resolution in the set.
+    pub fn max(&self) -> Option<Resolution> {
+        [Resolution::Full, Resolution::Library, Resolution::Low]
+            .into_iter()
+            .find(|resolution| self.contains(*resolution))
+    }
 }
 
 /// A resolution tier that is fetched from the server. The low tier is never
@@ -285,32 +315,11 @@ pub enum CachePriority {
     Visible,
 }
 
-/// The set of resolutions demanded for one id within a frame, indexed by
-/// [`Resolution`] discriminant.
-#[derive(Debug, Default, Clone, Copy)]
-struct DemandedResolutions([bool; 3]);
-
-impl DemandedResolutions {
-    fn insert(&mut self, resolution: Resolution) {
-        self.0[resolution as usize] = true;
-    }
-
-    fn contains(&self, resolution: Resolution) -> bool {
-        self.0[resolution as usize]
-    }
-
-    fn max(&self) -> Option<Resolution> {
-        [Resolution::Full, Resolution::Library, Resolution::Low]
-            .into_iter()
-            .find(|resolution| self.contains(*resolution))
-    }
-}
-
 /// One id's accumulated demand: which resolutions are wanted, at what
 /// priority.
 #[derive(Debug, Clone, Copy)]
 struct Demand {
-    resolutions: DemandedResolutions,
+    resolutions: ResolutionSet,
     priority: CachePriority,
 }
 
@@ -323,7 +332,7 @@ fn add_demand(
     priority: CachePriority,
 ) {
     let demand = demands.entry(id).or_insert(Demand {
-        resolutions: DemandedResolutions::default(),
+        resolutions: ResolutionSet::default(),
         priority,
     });
     demand.resolutions.insert(resolution);
@@ -377,7 +386,7 @@ struct CacheEntry<T> {
     library_res: Option<ImageData<T>>,
     full_res: Option<ImageData<T>>,
     /// Resolutions currently being loaded from the network.
-    loading: HashSet<Resolution>,
+    loading: ResolutionSet,
     /// Resolutions whose most recent fetch failed, with when each may be
     /// fetched again. Cleared for a resolution once its fetch succeeds.
     backoff: HashMap<Resolution, FetchBackoff>,
@@ -396,7 +405,7 @@ impl<T> CacheEntry<T> {
             low_res: None,
             library_res: None,
             full_res: None,
-            loading: HashSet::new(),
+            loading: ResolutionSet::default(),
             backoff: HashMap::new(),
             first_demanded: now,
             last_demanded: now,
@@ -511,16 +520,16 @@ impl<T: ClientData> CoverArtCache<T> {
 
     /// Forgets every cached entry, the responses that have arrived but not
     /// been processed, and the background prefetch queue, for when the
-    /// server changes and the same ids may name different art. The current
-    /// frame's demand is kept, so the next update refetches what is on
-    /// screen, and the disk cache is left alone.
-    ///
-    /// A fetch still in flight from before the call can deliver its response
-    /// after an entry for its id has been recreated, and is then accepted.
-    pub fn clear(&mut self) {
+    /// server changes and the same ids may name different art, and keeps the
+    /// on-disk thumbnails in the new server's `cache_dir` from then on. The
+    /// current frame's demand is kept, so the next update refetches what is
+    /// on screen.
+    pub fn switch_server(&mut self, cache_dir: Option<DiskCacheDir>) {
         self.cache.clear();
         self.cover_art_loaded_rx.try_iter().for_each(drop);
         self.prefetcher = BackgroundPrefetcher::new();
+        self.cache_dir = cache_dir;
+        self.disk_writes_issued.clear();
     }
 
     /// Record demand for an id at a resolution and priority without
@@ -597,7 +606,7 @@ impl<T: ClientData> CoverArtCache<T> {
                 continue;
             };
             let resolution = fetched.resolution();
-            entry.loading.remove(&resolution);
+            entry.loading.remove(resolution);
 
             let Some(cover_art) = cover_art else {
                 let backoff =
@@ -917,7 +926,7 @@ fn save_to_disk_cache(cache_path: &Path, image_data: &[u8]) {
         return;
     }
 
-    if let Err(e) = fs::write(cache_path, buffer.into_inner()) {
+    if let Err(e) = write_atomic(cache_path, &buffer.into_inner()) {
         tracing::warn!(
             "Failed to save low-res cover art for {} to disk: {}",
             cache_path.display(),
@@ -1487,10 +1496,10 @@ mod tests {
         assert_eq!(retry_delay(u32::MAX), FETCH_RETRY_MAX_DELAY);
     }
 
-    /// Clearing the cache forgets its entries and the responses waiting to be
+    /// Switching servers forgets the entries and the responses waiting to be
     /// processed, and the still-demanded art is requested again.
     #[test]
-    fn test_clear_forgets_entries_and_pending_responses() {
+    fn test_switching_server_forgets_entries_and_pending_responses() {
         let now = Instant::now();
         let (mut cache, tx, _dir) = test_cache(10, LONG);
         let source = MockSource::default();
@@ -1504,7 +1513,7 @@ mod tests {
         assert!(is_loaded(&cache, &a, Resolution::Library));
 
         tx.send(response(&a, None)).unwrap();
-        cache.clear();
+        cache.switch_server(None);
         assert!(cache.best_up_to(&a, Resolution::Full).is_none());
 
         cache.update_at(&source, now);
@@ -1514,5 +1523,25 @@ mod tests {
             "the response that arrived before the clear is dropped"
         );
         assert_eq!(source.requests.borrow().len(), 2);
+    }
+
+    /// After a server switch, thumbnails come from the new server's
+    /// directory, not the old one's, whose same ids may name other art.
+    #[test]
+    fn test_switching_server_reads_thumbnails_from_its_directory() {
+        let now = Instant::now();
+        let (mut cache, _tx, dir) = test_cache(10, LONG);
+        let source = MockSource::default();
+        let a = id("a");
+        let old_dir = create_disk_cache_dir(dir.to_path_buf()).unwrap();
+        fs::write(old_dir.thumbnail_path(&a), [9, 9, 9]).unwrap();
+        let new_dir = TestDir::new();
+
+        cache.switch_server(Some(create_disk_cache_dir(new_dir.to_path_buf()).unwrap()));
+        cache.begin_frame();
+        cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
+        let result = cache.update_at(&source, now);
+
+        assert!(!result.upgraded.contains(&(a.clone(), Resolution::Low)));
     }
 }

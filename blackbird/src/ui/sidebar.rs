@@ -18,6 +18,7 @@ use crate::app::App;
 use super::{
     dim_message, draw_view,
     lyrics::LyricsView,
+    palette::Palette,
     queue::QueueView,
     similar_songs::SimilarSongsView,
     view::{View, ViewId},
@@ -25,8 +26,9 @@ use super::{
 
 /// A view that can be a sidebar component.
 pub(crate) trait SidebarView: View {
-    /// Resets the view for a newly started track.
-    fn on_track_started(&mut self, logic: &bc::Logic);
+    /// Returns the view to how it starts: for a newly started track, and when
+    /// the sidebar opens as the full panel.
+    fn start_afresh(&mut self, logic: &bc::Logic);
 }
 
 /// The sidebar components' views, and which of them has focus.
@@ -113,10 +115,10 @@ pub(crate) const EMPTY_SIDEBAR_MESSAGE: &str = "No sidebar components enabled.";
 
 /// Draws the message of a sidebar with no components on the first row
 /// inside `area`: the sidebar column, or the main panel over the library.
-pub fn draw_empty(frame: &mut Frame, app: &App, area: Rect) {
+pub fn draw_empty(frame: &mut Frame, palette: &Palette, area: Rect) {
     let inner = Block::bordered().inner(area);
     frame.render_widget(
-        dim_message(EMPTY_SIDEBAR_MESSAGE, &app.palette),
+        dim_message(EMPTY_SIDEBAR_MESSAGE, palette),
         Rect {
             height: inner.height.min(1),
             ..inner

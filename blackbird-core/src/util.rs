@@ -1,3 +1,4 @@
+//! Formatting helpers shared by frontends.
 /// Formats a number of seconds as "H:MM:SS", or "M:SS" when it is under an
 /// hour. With `pad_first`, the first segment is zero-padded to two digits as
 /// well (e.g. "01:01:01" or "01:01").

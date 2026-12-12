@@ -10,7 +10,10 @@ use std::{
     },
 };
 
-use blackbird_client_shared::{cover_art_cache::Resolution, thread_pool::ThreadPool};
+use blackbird_client_shared::{
+    cover_art_cache::{Resolution, ResolutionSet},
+    thread_pool::ThreadPool,
+};
 
 /// A cache of artifacts derived from encoded cover art bytes in background
 /// threads, keyed by `K`.
@@ -51,7 +54,7 @@ struct DerivedEntry<V> {
     /// best available source clears the way for a retry. Tracked per
     /// resolution, so that a failed low-resolution seed and a failed
     /// higher-resolution compute can't take turns clearing each other.
-    failed: FailedResolutions,
+    failed: ResolutionSet,
 }
 
 impl<V> Default for DerivedEntry<V> {
@@ -59,23 +62,8 @@ impl<V> Default for DerivedEntry<V> {
         Self {
             value: None,
             computing: None,
-            failed: FailedResolutions::default(),
+            failed: ResolutionSet::default(),
         }
-    }
-}
-
-/// A set of source resolutions whose computes have failed, indexed by
-/// [`Resolution`] discriminant.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct FailedResolutions([bool; 3]);
-
-impl FailedResolutions {
-    fn insert(&mut self, resolution: Resolution) {
-        self.0[resolution as usize] = true;
-    }
-
-    fn contains(&self, resolution: Resolution) -> bool {
-        self.0[resolution as usize]
     }
 }
 

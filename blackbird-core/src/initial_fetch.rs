@@ -16,7 +16,7 @@
 //! replaced, and the stale run stops touching the shared state.
 use std::{sync::mpsc::Sender, time::Duration};
 
-use blackbird_state::{FetchAllOutput, RawLibrary, TrackId};
+use blackbird_state::{BuiltLibrary, RawLibrary, TrackId};
 use blackbird_subsonic as bs;
 
 use crate::{
@@ -185,7 +185,7 @@ impl InitialFetch {
 
     /// Replaces the library with `fetched`, rebuilding the queue around the
     /// current track. Returns `false` if this run is stale.
-    async fn apply(&self, fetched: FetchAllOutput) -> bool {
+    async fn apply(&self, fetched: BuiltLibrary) -> bool {
         // Build the library without holding the lock, as it takes a while;
         // only carrying over the old library's state (including a sort order
         // changed meanwhile) has to happen under it.
@@ -270,7 +270,7 @@ fn rebuild_if_changed(
     raw: RawLibrary,
     cached_encoded: Option<Vec<u8>>,
     cache: Option<LibraryCache>,
-) -> Option<FetchAllOutput> {
+) -> Option<BuiltLibrary> {
     let encoded = library_cache::encode(&raw);
     if cached_encoded.as_deref() == Some(encoded.as_slice()) {
         return None;
@@ -284,7 +284,7 @@ fn rebuild_if_changed(
 }
 
 /// Logs the tracks that `build` dropped for lacking a known album.
-fn log_orphans(fetched: &FetchAllOutput, source: &str) {
+fn log_orphans(fetched: &BuiltLibrary, source: &str) {
     const SHOWN: usize = 10;
     let orphans = &fetched.orphaned_track_ids;
     if !orphans.is_empty() {
@@ -616,7 +616,7 @@ mod tests {
     }
 
     /// Builds the output of a fetch of the given tracks, all on one album.
-    fn fetched(track_ids: &[&str]) -> FetchAllOutput {
+    fn fetched(track_ids: &[&str]) -> BuiltLibrary {
         raw_library(&[("a1", track_ids)]).build()
     }
 

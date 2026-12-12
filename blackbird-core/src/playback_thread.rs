@@ -1,3 +1,6 @@
+//! The playback thread, which plays tracks on the audio device, and the
+//! messages exchanged with it: requests from the logic, and the events it
+//! broadcasts back.
 use std::{
     sync::{
         Arc,
@@ -114,6 +117,9 @@ pub enum PlaybackToLogicMessage {
     TrackStarted(TrackAndPosition),
     PlaybackStateChanged(PlaybackState),
     PositionChanged(TrackAndPosition),
+    /// The track was seeked to the position. Positions reported before it
+    /// are from before the seek.
+    Seeked(TrackAndPosition),
     TrackEnded,
     FailedToPlayTrack(TrackId, String),
     /// The track staged for gapless playback couldn't be decoded. The
@@ -261,7 +267,7 @@ fn run(
     let seek = |position: Duration| {
         controller.seek(position);
         if let Some(snapshot) = controller.current_position() {
-            let _ = logic_tx.send(PTLM::PositionChanged(TrackAndPosition {
+            let _ = logic_tx.send(PTLM::Seeked(TrackAndPosition {
                 track_id: snapshot.track_id,
                 position,
             }));

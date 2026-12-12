@@ -19,7 +19,7 @@ use crate::keys;
 
 use super::{dim_message, palette::Palette};
 
-/// Bird glyph: modifier letter voiceless (U+02EC), a soft bird-like silhouette.
+/// Bird glyph: modifier letter voicing (U+02EC), a soft bird-like silhouette.
 const BIRD: char = '\u{02EC}';
 
 /// Base positions of each bird in the flock, as (x, y) offsets from center.
@@ -67,8 +67,10 @@ pub fn draw(
 ) {
     let index = frame_index(elapsed);
 
+    // Too small for the animation: the status alone.
     if area.width < 4 || area.height < TOTAL_HEIGHT {
-        draw_minimal(frame, palette, track_count, index, area);
+        let text = loading_status_text(track_count, index);
+        frame.render_widget(dim_message(text, palette), area);
         return;
     }
 
@@ -183,10 +185,4 @@ fn loading_status_text(track_count: usize, index: u64) -> String {
     } else {
         format!("loading{dots}{pad}")
     }
-}
-
-/// Minimal fallback when the area is too small for the full animation.
-fn draw_minimal(frame: &mut Frame, palette: &Palette, track_count: usize, index: u64, area: Rect) {
-    let text = loading_status_text(track_count, index);
-    frame.render_widget(dim_message(text, palette), area);
 }

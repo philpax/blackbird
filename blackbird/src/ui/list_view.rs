@@ -11,6 +11,8 @@
 //! [`FrameLayout`](super::frame_layout::FrameLayout), and its mouse handlers
 //! are given the same rect, so a click lands on the row that was drawn there.
 
+use std::mem;
+
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -153,15 +155,13 @@ impl ListView {
         if height == 0 || self.reveal == Reveal::None {
             return;
         }
-        let line = self.viewport.line();
-        let target = match self.reveal {
-            Reveal::Center => self.selected.saturating_sub(height / 2),
-            Reveal::Visible if self.selected < line => self.selected,
-            Reveal::Visible if self.selected >= line + height => self.selected + 1 - height,
-            Reveal::Visible | Reveal::None => line,
-        };
-        self.viewport.set_line(target, len);
-        self.reveal = Reveal::None;
+        match mem::take(&mut self.reveal) {
+            Reveal::Center => self
+                .viewport
+                .set_line(self.selected.saturating_sub(height / 2), len),
+            Reveal::Visible => self.viewport.reveal(self.selected, 1, len),
+            Reveal::None => {}
+        }
     }
 
     /// Handles a press at `(x, y)` on the list drawn in `area`: the

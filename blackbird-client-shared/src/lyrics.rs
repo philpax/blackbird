@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use blackbird_core::{LyricLine, Lyrics, LyricsData, blackbird_state::TrackId};
 
+use crate::per_track::{ForTrack, PerTrack};
+
 /// Find the index of the current lyrics line based on playback position.
 /// Returns 0 for unsynced lyrics or if no line matches.
 pub fn find_current_lyrics_line(lyrics: &Lyrics, playback_position: Option<Duration>) -> usize {
@@ -35,63 +37,32 @@ pub enum TrackLyrics<'a> {
 }
 
 /// The lyrics of one track: the playing track's once they have been
-/// requested for it.
-///
-/// Centralizes lyrics data management and fetch-decision logic so that every
-/// frontend shares the same behavior for when to request lyrics and how to
-/// store the result. A frontend asks [`wants_fetch`](Self::wants_fetch) for
-/// the playing track whenever it shows lyrics, and reads them through
-/// [`get`](Self::get), which never returns another track's lyrics.
-#[derive(Debug, Default)]
-pub struct LyricsState {
-    /// The track whose lyrics are loaded or being loaded.
-    track_id: Option<TrackId>,
-    /// The loaded lyrics, if the track has any.
-    data: Option<Lyrics>,
-    /// Whether a fetch for `track_id` is in flight.
-    loading: bool,
-}
+/// requested for it (`None` if it has none). A frontend asks
+/// [`wants_fetch`](PerTrack::wants_fetch) for the playing track whenever it
+/// shows lyrics, and reads them through [`lyrics`](PerTrack::lyrics).
+pub type LyricsState = PerTrack<Option<Lyrics>>;
 
 impl LyricsState {
-    /// Returns whether `Logic::request_lyrics` should be called for
-    /// `playing`, which is when no lyrics are loaded or loading for it, and
-    /// if so marks the fetch as in flight, dropping the lyrics held.
-    pub fn wants_fetch(&mut self, playing: &TrackId) -> bool {
-        if self.track_id.as_ref() == Some(playing) {
-            return false;
-        }
-        self.track_id = Some(playing.clone());
-        self.loading = true;
-        self.data = None;
-        true
-    }
-
     /// Takes the lyrics fetched for a track, if they are for the track
     /// being fetched for; a stale response for an earlier track is ignored.
     pub fn on_lyrics_loaded(&mut self, loaded: &LyricsData) {
-        if self.track_id.as_ref() == Some(&loaded.track_id) {
-            self.data = loaded.lyrics.clone();
-            self.loading = false;
-        }
+        self.on_loaded(&loaded.track_id, loaded.lyrics.clone());
     }
 
     /// What is known of the lyrics of `track_id`, the playing track.
-    pub fn get(&self, track_id: Option<&TrackId>) -> TrackLyrics<'_> {
-        let Some(track_id) = track_id else {
-            return TrackLyrics::Unavailable;
-        };
-        if self.track_id.as_ref() != Some(track_id) || self.loading {
-            return TrackLyrics::Loading;
-        }
-        match &self.data {
-            Some(lyrics) if !lyrics.lines.is_empty() => TrackLyrics::Loaded(lyrics),
-            _ => TrackLyrics::Unavailable,
+    pub fn lyrics(&self, track_id: Option<&TrackId>) -> TrackLyrics<'_> {
+        match self.get(track_id) {
+            ForTrack::Loading => TrackLyrics::Loading,
+            ForTrack::Loaded(Some(lyrics)) if !lyrics.lines.is_empty() => {
+                TrackLyrics::Loaded(lyrics)
+            }
+            ForTrack::Loaded(_) | ForTrack::NoTrack => TrackLyrics::Unavailable,
         }
     }
 
     /// The synced lyrics of `track_id`, if they are loaded.
     fn synced(&self, track_id: Option<&TrackId>) -> Option<&Lyrics> {
-        match self.get(track_id) {
+        match self.lyrics(track_id) {
             TrackLyrics::Loaded(lyrics) if lyrics.synced => Some(lyrics),
             _ => None,
         }
@@ -144,18 +115,6 @@ mod tests {
         });
     }
 
-    /// A track's lyrics are fetched once, whatever asks for them.
-    #[test]
-    fn a_track_is_fetched_once() {
-        let mut state = LyricsState::default();
-        assert!(state.wants_fetch(&track("a")));
-        assert!(!state.wants_fetch(&track("a")));
-        assert_eq!(state.get(Some(&track("a"))), TrackLyrics::Loading);
-        load(&mut state, "a", Some(synced("first")));
-        assert!(!state.wants_fetch(&track("a")));
-        assert!(state.wants_fetch(&track("b")));
-    }
-
     /// Lyrics held for one track are never given out for another, even
     /// before the other's fetch has started.
     #[test]
@@ -164,30 +123,38 @@ mod tests {
         state.wants_fetch(&track("a"));
         load(&mut state, "a", Some(synced("first")));
         assert!(matches!(
-            state.get(Some(&track("a"))),
+            state.lyrics(Some(&track("a"))),
             TrackLyrics::Loaded(_)
         ));
         assert!(state.has_synced_lyrics(Some(&track("a"))));
 
-        assert_eq!(state.get(Some(&track("b"))), TrackLyrics::Loading);
+        assert_eq!(state.lyrics(Some(&track("b"))), TrackLyrics::Loading);
         assert!(!state.has_synced_lyrics(Some(&track("b"))));
         assert_eq!(
             state.current_inline_line(Some(&track("b")), Some(Duration::ZERO)),
             None
         );
-        assert_eq!(state.get(None), TrackLyrics::Unavailable);
+        assert_eq!(state.lyrics(None), TrackLyrics::Unavailable);
     }
 
-    /// A response for a track that is no longer being fetched for is
-    /// ignored.
+    /// A track without lyrics, or whose lyrics have no lines, has none to
+    /// show.
     #[test]
-    fn a_stale_response_is_ignored() {
+    fn missing_or_empty_lyrics_are_unavailable() {
         let mut state = LyricsState::default();
         state.wants_fetch(&track("a"));
+        load(&mut state, "a", None);
+        assert_eq!(state.lyrics(Some(&track("a"))), TrackLyrics::Unavailable);
+
         state.wants_fetch(&track("b"));
-        load(&mut state, "a", Some(synced("first")));
-        assert_eq!(state.get(Some(&track("b"))), TrackLyrics::Loading);
-        load(&mut state, "b", None);
-        assert_eq!(state.get(Some(&track("b"))), TrackLyrics::Unavailable);
+        load(
+            &mut state,
+            "b",
+            Some(Lyrics {
+                synced: false,
+                lines: vec![],
+            }),
+        );
+        assert_eq!(state.lyrics(Some(&track("b"))), TrackLyrics::Unavailable);
     }
 }

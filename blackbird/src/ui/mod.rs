@@ -159,13 +159,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     }
     match app.layout.content {
         MainContent::Loading => draw_loading(frame, app, panel),
-        MainContent::EmptySidebar => sidebar::draw_empty(frame, app, panel),
+        MainContent::EmptySidebar => sidebar::draw_empty(frame, &app.palette, panel),
         MainContent::Sidebar => sidebar::draw_components(frame, app, true),
-        MainContent::Library { .. }
-        | MainContent::LibraryPreview { .. }
-        | MainContent::Search
-        | MainContent::Queue
-        | MainContent::Logs => {}
+        MainContent::View => {}
     }
 
     if let Some(settings) = app.layout.settings {
@@ -179,7 +175,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(column) = app.layout.sidebar {
         if column.empty {
-            sidebar::draw_empty(frame, app, column.area);
+            sidebar::draw_empty(frame, &app.palette, column.area);
         } else {
             let focused = app.focus() == FocusedPanel::Sidebar;
             sidebar::draw_components(frame, app, focused);

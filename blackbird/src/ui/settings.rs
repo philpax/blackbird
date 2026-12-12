@@ -302,15 +302,6 @@ impl Field {
                 .set_components(DEFAULTS.sidebar().components().to_vec()),
         }
     }
-
-    /// The value as typed text, for the fields that are typed.
-    fn typed_text(&self, config: &Config) -> Option<String> {
-        match &self.kind {
-            Kind::Text { access, .. } => Some(access.get(config).clone()),
-            Kind::Number(number) => Some(number.text(config)),
-            Kind::Toggle(_) | Kind::Choice(_) | Kind::Color(_) | Kind::Components => None,
-        }
-    }
 }
 
 struct Section {
@@ -918,8 +909,12 @@ fn activate(state: &mut SettingsState, config: &mut Config) -> SettingsOutcome {
             choice.cycle(config);
             return SettingsOutcome::Open;
         }
-        Kind::Text { .. } | Kind::Number(_) => Editing::Text {
-            input: TextInput::new(field.typed_text(config).unwrap_or_default()),
+        Kind::Text { access, .. } => Editing::Text {
+            input: TextInput::new(access.get(config).clone()),
+            error: None,
+        },
+        Kind::Number(number) => Editing::Text {
+            input: TextInput::new(number.text(config)),
             error: None,
         },
         Kind::Color(_) => Editing::Color {
@@ -1094,9 +1089,6 @@ fn handle_mouse_click(state: &mut SettingsState, config: &mut Config, y: u16) {
     let Some((clicked_index, line)) = state.drawn.item_at(y) else {
         return;
     };
-    if clicked_index >= state.rows.len() {
-        return;
-    }
 
     // While the component list is being edited, its row lists the
     // components below its header; only the header line activates it.
@@ -1124,6 +1116,7 @@ pub fn scroll_selection(state: &mut SettingsState, delta: i32) {
 
 #[cfg(test)]
 mod tests {
+    use blackbird_shared::config::load_from;
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -1462,7 +1455,7 @@ mod tests {
         }
         assert!(!app.logic.is_library_loaded());
         // The new server is saved at once.
-        let saved: Config = blackbird_shared::config::load_from(app.config_path()).unwrap();
+        let saved: Config = load_from(app.config_path()).unwrap();
         assert_eq!(
             saved.shared.server.username,
             app.config.shared.server.username

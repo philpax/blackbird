@@ -1,6 +1,7 @@
 //! The frontend-agnostic layer shared by blackbird frontends: configuration,
-//! styles, the cover art byte cache, lyrics state, the layout of virtualised
-//! lists, media controls, and the small helpers every frontend needs.
+//! styles, the cover art byte cache, the data fetched for the playing track
+//! (lyrics and the like), the layout of virtualised lists, media controls,
+//! and the small helpers every frontend needs.
 
 /// How much one volume step changes the volume by, as a fraction of full
 /// volume.
@@ -14,6 +15,7 @@ pub mod cover_art_cache;
 pub mod group_layout;
 pub mod library_scroll;
 pub mod lyrics;
+pub mod per_track;
 pub mod style;
 pub mod thread_pool;
 

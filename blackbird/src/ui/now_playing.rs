@@ -2,7 +2,7 @@
 //! controls with the playback mode. While a requested track takes a while to
 //! load, the bar says so.
 
-use std::time::Duration;
+use std::{array, time::Duration};
 
 use blackbird_client_shared::style::HeartState;
 use blackbird_core::{PlaybackMode, PlaybackState, blackbird_state::CoverArtId};
@@ -108,7 +108,7 @@ impl NowPlayingLayout {
         let gaps = TRANSPORT_GAP.width() as u16 * (TRANSPORT_BUTTONS.len() as u16 - 1);
         let total = widths.iter().sum::<u16>() + gaps;
         let mut x = transport.right().saturating_sub(total).max(transport.x);
-        let buttons = std::array::from_fn(|i| {
+        let buttons = array::from_fn(|i| {
             if i > 0 {
                 x += TRANSPORT_GAP.width() as u16;
             }
@@ -156,11 +156,14 @@ impl Dropdown {
         }
     }
 
-    /// The row of each mode that fits, in [`PlaybackMode::ALL`] order.
-    pub fn rows(self) -> impl Iterator<Item = (usize, Rect)> {
+    /// Each mode, in [`PlaybackMode::ALL`] order, with its row, for the
+    /// modes that fit.
+    pub fn rows(self) -> impl Iterator<Item = (PlaybackMode, Rect)> {
         let inner = Block::bordered().inner(self.rect);
-        (0..PlaybackMode::ALL.len().min(usize::from(inner.height)))
-            .map(move |i| (i, Rect::new(inner.x, inner.y + i as u16, inner.width, 1)))
+        PlaybackMode::ALL
+            .into_iter()
+            .zip(inner.y..inner.bottom())
+            .map(move |(mode, y)| (mode, Rect::new(inner.x, y, inner.width, 1)))
     }
 }
 
@@ -254,12 +257,12 @@ fn loading_indicator(app: &App) -> Option<Span<'static>> {
     ))
 }
 
-/// Draws the bar while nothing is loaded: the name, the library's status,
-/// and the loading indicator while the first track loads.
+/// Draws the bar while nothing is loaded: the name, the size of the library
+/// (which has loaded, as the bar is only drawn then), and the loading
+/// indicator while the first track loads.
 fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'static>>) {
     let colors = &app.palette.colors;
     let track_count = app.logic.library().track_count();
-    let has_loaded = app.logic.is_library_loaded();
 
     let mut title = vec![Span::styled(
         " blackbird",
@@ -271,19 +274,13 @@ fn draw_idle(frame: &mut Frame, app: &App, area: Rect, loading: Option<Span<'sta
         title.push(Span::raw("  "));
         title.push(loading);
     }
-    let mut lines = vec![Line::from(title)];
-
-    if has_loaded {
-        lines.push(Line::from(Span::styled(
+    let lines = vec![
+        Line::from(title),
+        Line::from(Span::styled(
             format!(" {track_count} tracks loaded"),
             Style::default().fg(colors.general.dim),
-        )));
-    } else if track_count > 0 {
-        lines.push(Line::from(Span::styled(
-            format!(" {track_count} tracks loaded, scanning..."),
-            Style::default().fg(colors.general.dim),
-        )));
-    }
+        )),
+    ];
     let paragraph = Paragraph::new(lines);
     frame.render_widget(paragraph, area);
 }
@@ -363,8 +360,7 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, dropdown: Dropd
     let block = Block::bordered().style(Style::default().fg(colors.general.text).bg(background));
     frame.render_widget(block, rect);
 
-    for (i, row_rect) in dropdown.rows() {
-        let mode = PlaybackMode::ALL[i];
+    for (mode, row_rect) in dropdown.rows() {
         let is_current = mode == current_mode;
         let marker = if is_current {
             DROPDOWN_MARKER_CURRENT
@@ -373,7 +369,7 @@ pub fn draw_playback_mode_dropdown(frame: &mut Frame, app: &App, dropdown: Dropd
         };
         let label = format!("{marker}{}", mode.as_str());
 
-        let hovered = hovered_target == Some(Target::DropdownItem(i));
+        let hovered = hovered_target == Some(Target::DropdownItem(mode));
 
         let fg = if is_current {
             colors.general.accent

@@ -1,3 +1,5 @@
+//! The state shared between the logic and its tasks, and the user-facing
+//! settings it holds (the sort order and the playback mode).
 use std::time::Duration;
 
 use blackbird_state::TrackId;

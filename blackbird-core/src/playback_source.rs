@@ -184,8 +184,7 @@ impl PlaybackController {
         Ok(())
     }
 
-    /// Drops the staged gapless next track, if any. Used when the playback
-    /// mode changes and the next-track selection is no longer valid.
+    /// Drops the staged gapless next track, if any.
     pub fn clear_next(&self) {
         let mut state = self.state.lock().unwrap();
         state.next = None;
@@ -566,7 +565,6 @@ mod tests {
         assert_eq!(src.next(), Some(2.0));
         assert_eq!(src.next(), Some(3.0));
         assert_eq!(src.next(), Some(4.0));
-        // Both exhausted: silence forever.
         assert_eq!(src.next(), Some(0.0));
         assert_eq!(src.next(), Some(0.0));
     }
@@ -598,10 +596,8 @@ mod tests {
             state.next = Some(loaded("b", vec![2.0], 96000));
         }
         assert_eq!(src.sample_rate().get(), 44100);
-        // Drain the only sample from `current`, advancing into `next`.
         let _ = src.next();
         let _ = src.next();
-        // Now `current` is `b`; metadata should reflect that.
         assert_eq!(src.sample_rate().get(), 96000);
     }
 
@@ -616,7 +612,6 @@ mod tests {
         }
         ctrl.clear_next();
         assert_eq!(src.next(), Some(1.0));
-        // `next` was cleared, so we get silence after `current` exhausts.
         assert_eq!(src.next(), Some(0.0));
     }
 

@@ -5,14 +5,21 @@ use std::{
 };
 
 use blackbird_client_shared::{
-    Direction, config::SidebarComponent, cover_art_cache::DiskCacheDir, lyrics::LyricsState,
+    Direction,
+    config::SidebarComponent,
+    cover_art_cache::{self, DiskCacheDir},
+    cycle,
+    lyrics::LyricsState,
 };
 use blackbird_core::{
     self as bc, PlaybackToLogicMessage,
     blackbird_state::{AlbumId, TrackId},
     util,
 };
-use blackbird_shared::config::{self as shared_config, Server};
+use blackbird_shared::{
+    config::{self as shared_config, Server},
+    paths,
+};
 use ratatui::Frame;
 use smallvec::SmallVec;
 
@@ -160,6 +167,9 @@ pub struct App {
     /// The server the logic was last given, which a changed config is
     /// compared with to tell whether the library must be reloaded.
     logic_server: Server,
+    /// The directory holding each server's directory of cover art
+    /// thumbnails, or `None` to cache art in memory only.
+    cover_art_cache_root: Option<PathBuf>,
     pub cover_art_cache: CoverArtCache,
     channels: Channels,
 
@@ -201,14 +211,14 @@ pub struct App {
 
 impl App {
     /// Builds the app around `logic`, receiving its deliveries on
-    /// `receivers` and caching cover art in `cover_art_cache_dir` (in memory
-    /// only without one).
+    /// `receivers` and caching each server's cover art in its directory in
+    /// `cover_art_cache_root` (in memory only without one).
     pub fn new(
         config: Config,
         config_path: PathBuf,
         logic: bc::Logic,
         receivers: bc::LogicReceivers,
-        cover_art_cache_dir: Option<DiskCacheDir>,
+        cover_art_cache_root: Option<PathBuf>,
         log_buffer: LogBuffer,
     ) -> Self {
         let bc::LogicReceivers {
@@ -225,6 +235,8 @@ impl App {
             library_populated_rx,
             error_rx,
         };
+        let cover_art_cache_dir =
+            server_cover_art_dir(cover_art_cache_root.as_deref(), &config.shared.server);
         Self {
             palette: Palette::new(&config),
             logic_server: config.shared.server.clone(),
@@ -232,6 +244,7 @@ impl App {
             config,
             config_path,
             cover_art_cache: CoverArtCache::new(cover_art_loaded_rx, cover_art_cache_dir),
+            cover_art_cache_root,
             channels,
 
             last_config_check: Instant::now(),
@@ -430,7 +443,7 @@ impl App {
     fn on_track_started(&mut self, track_id: &TrackId) {
         self.logic.set_scroll_target(track_id);
         for view in self.sidebar.views_mut() {
-            view.on_track_started(&self.logic);
+            view.start_afresh(&self.logic);
         }
         if self.focused_panel == FocusedPanel::Queue {
             self.queue.reset(&self.logic);
@@ -456,8 +469,7 @@ impl App {
             self.logic.request_lyrics(&track_id);
             fetched = true;
         }
-        if similar_shown && self.sidebar.similar_songs.track_id() != Some(&track_id) {
-            self.sidebar.similar_songs.on_fetch_started(&track_id);
+        if similar_shown && self.sidebar.similar_songs.wants_fetch(&track_id) {
             self.logic
                 .request_similar_songs(&track_id, self.config.sidebar().similar_songs_count);
             fetched = true;
@@ -574,8 +586,10 @@ impl App {
         if server_changed {
             self.logic_server = self.config.shared.server.clone();
             self.logic.reload_library(self.logic_server.clone());
-            // Another server's cover art IDs may name different art.
-            self.cover_art_cache.clear();
+            self.cover_art_cache.switch_server(server_cover_art_dir(
+                self.cover_art_cache_root.as_deref(),
+                &self.logic_server,
+            ));
         }
         self.sidebar
             .clamp_focus(self.config.sidebar().components().len());
@@ -656,12 +670,14 @@ impl App {
         }
     }
 
-    /// The enter hook of the sidebar. The sidebar column keeps the lyrics'
-    /// scroll position, as the user may be reading at a scrolled position;
+    /// The enter hook of the sidebar. The sidebar column keeps its views'
+    /// scroll positions, as the user may be reading at a scrolled position;
     /// the full panel starts afresh.
     fn on_sidebar_focused(&mut self) {
         if !self.config.sidebar().enabled {
-            self.sidebar.lyrics.reset();
+            for view in self.sidebar.views_mut() {
+                view.start_afresh(&self.logic);
+            }
         }
     }
 
@@ -697,7 +713,7 @@ impl App {
     }
 
     pub fn cycle_playback_mode(&mut self, direction: Direction) {
-        let next = blackbird_client_shared::cycle(
+        let next = cycle(
             &bc::PlaybackMode::ALL,
             self.logic.get_playback_mode(),
             direction,
@@ -708,11 +724,7 @@ impl App {
     /// Cycles the library's sort order. The library view keeps the selected
     /// track selected, on the same row.
     pub fn cycle_sort_order(&mut self, direction: Direction) {
-        let next = blackbird_client_shared::cycle(
-            &bc::SortOrder::ALL,
-            self.logic.get_sort_order(),
-            direction,
-        );
+        let next = cycle(&bc::SortOrder::ALL, self.logic.get_sort_order(), direction);
         self.logic.set_sort_order(next);
     }
 
@@ -757,13 +769,27 @@ impl App {
         };
         let paused = self.logic.get_playback_state() == bc::PlaybackState::Paused;
         let pos = util::seconds_to_hms_string(details.track_position.as_secs() as u32, false);
-        let dur = util::seconds_to_hms_string(details.track_duration.as_secs() as u32, false);
-        let mut title = format!("blackbird: {details} [{pos}/{dur}]");
+        let mut title = match details.track_duration {
+            Some(duration) => {
+                let dur = util::seconds_to_hms_string(duration.as_secs() as u32, false);
+                format!("blackbird: {details} [{pos}/{dur}]")
+            }
+            None => format!("blackbird: {details} [{pos}]"),
+        };
         if paused {
             title.push_str(" (paused)");
         }
         title
     }
+}
+
+/// Creates the directory in `root` for `server`'s cover art thumbnails. The
+/// art is cached in memory only without a root, or if the directory can't
+/// be created.
+fn server_cover_art_dir(root: Option<&Path>, server: &Server) -> Option<DiskCacheDir> {
+    cover_art_cache::create_disk_cache_dir(paths::server_dir(root?, &server.base_url))
+        .map_err(|e| tracing::error!("failed to {e}; cover art isn't cached on disk"))
+        .ok()
 }
 
 /// Stars `target`, or unstars it if it is starred.
@@ -811,7 +837,9 @@ mod tests {
     use tracing::{Level, subscriber};
     use tracing_subscriber::{layer::SubscriberExt as _, registry};
 
-    use super::{App, ERROR_LOG_TARGET, MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL, shared_config};
+    use super::{
+        App, ERROR_LOG_TARGET, MIN_FRAME_INTERVAL, SMOOTH_FRAME_INTERVAL, paths, shared_config,
+    };
     use crate::{
         config::Config,
         log_buffer::LogBufferLayer,
@@ -953,6 +981,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
+    /// Another server's ids may name other art, so its thumbnails are cached
+    /// in a directory of its own.
+    #[test]
+    fn a_changed_server_caches_cover_art_in_its_own_directory() {
+        let mut app = test_app();
+        let root = app.config_path().parent().unwrap().join("album-art-cache");
+        app.config.shared.server.base_url = "http://other.example".into();
+
+        assert!(app.apply_config_changes());
+
+        assert!(paths::server_dir(&root, "http://other.example").is_dir());
+    }
+
     /// A volume edited in the file is applied, rather than overwritten by
     /// the live volume at the next save; an unedited one leaves the live
     /// volume alone.
@@ -1003,8 +1044,8 @@ mod tests {
     }
 
     /// Whether a lyrics fetch for `track` is loaded or in flight.
-    fn lyrics_requested(app: &mut App, track: &str) -> bool {
-        !app.lyrics.wants_fetch(&TrackId(track.into()))
+    fn lyrics_requested(app: &App, track: &str) -> bool {
+        app.lyrics.track_id() == Some(&TrackId(track.into()))
     }
 
     /// The playing track's lyrics and similar songs are fetched once they
@@ -1023,7 +1064,7 @@ mod tests {
             app.sidebar.similar_songs.track_id(),
             Some(&TrackId("t1".into()))
         );
-        assert!(lyrics_requested(&mut app, "t1"));
+        assert!(lyrics_requested(&app, "t1"));
     }
 
     /// Inline lyrics fetch the playing track's lyrics without the sidebar.
@@ -1032,7 +1073,7 @@ mod tests {
         let mut app = playing_with_the_sidebar_hidden("t1");
         app.config.layout_mut().show_inline_lyrics = true;
         app.tick();
-        assert!(lyrics_requested(&mut app, "t1"));
+        assert!(lyrics_requested(&app, "t1"));
         assert_eq!(app.sidebar.similar_songs.track_id(), None);
     }
 
@@ -1066,7 +1107,7 @@ mod tests {
         assert!(!screen.contains("No track is playing."), "{screen}");
 
         app.tick();
-        assert!(lyrics_requested(&mut app, "t2"));
+        assert!(lyrics_requested(&app, "t2"));
         assert_eq!(
             app.sidebar.similar_songs.track_id(),
             Some(&TrackId("t2".into()))

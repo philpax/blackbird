@@ -1,3 +1,8 @@
+//! The frontend-agnostic core of blackbird: the [`Logic`] that frontends
+//! drive. It connects to a Subsonic server, loads the library (from a cache
+//! first), keeps the playback queue, plays tracks on a playback thread, and
+//! fetches what frontends show on request (cover art, lyrics, and similar
+//! songs), delivering results and errors over channels.
 pub mod util;
 
 pub use blackbird_state;
@@ -55,8 +60,7 @@ use scrobble::ScrobbleState;
 
 mod session;
 use session::{
-    Connection, Internal, LYRICS_EXTENSION, SONIC_SIMILARITY_EXTENSION, ServerExtensions, Session,
-    TaskContext,
+    Connection, Internal, LYRICS_EXTENSION, SONIC_SIMILARITY_EXTENSION, Session, TaskContext,
 };
 
 /// How to reach a server.
@@ -186,10 +190,6 @@ pub struct SimilarSongsData {
     pub similar: Vec<Track>,
 }
 
-/// The duration shown for a track whose duration the server didn't give.
-/// Not zero, so that frontends can divide positions by it.
-const UNKNOWN_TRACK_DURATION: Duration = Duration::from_secs(1);
-
 /// What frontends show about a track. Its [`Display`](std::fmt::Display)
 /// output is the line identifying it: "artist - title", followed by the album
 /// artist in parentheses if it differs from the track artist.
@@ -202,7 +202,8 @@ pub struct TrackDisplayDetails {
     pub track_id: TrackId,
     pub track_title: SmolStr,
     pub track_artist: Option<SmolStr>,
-    pub track_duration: Duration,
+    /// `None` if the server didn't give the track's duration.
+    pub track_duration: Option<Duration>,
     pub track_position: Duration,
     pub starred: bool,
     pub play_count: Option<u64>,
@@ -222,9 +223,7 @@ impl TrackDisplayDetails {
             track_id: track.id.clone(),
             track_title: track.title.clone(),
             track_artist: track.artist.clone(),
-            track_duration: track.duration.map_or(UNKNOWN_TRACK_DURATION, |secs| {
-                Duration::from_secs(secs.into())
-            }),
+            track_duration: track.duration.map(|secs| Duration::from_secs(secs.into())),
             track_position: track_and_position.position,
             starred: track.starred,
             play_count: track.play_count,
@@ -436,8 +435,10 @@ impl Logic {
                         Named::track(&track_and_position.track_id, &st.library)
                     );
                     st.queue.track_started(&track_and_position.track_id);
-                    st.scrobble_state =
-                        ScrobbleState::for_track(track_and_position.track_id.clone());
+                    st.scrobble_state = ScrobbleState::for_track(
+                        track_and_position.track_id.clone(),
+                        track_and_position.position,
+                    );
                     st.current_track_and_position = Some(track_and_position);
                 }
                 self.ensure_cache_window();
@@ -446,13 +447,25 @@ impl Logic {
                 self.write_state().current_track_and_position = Some(track_and_position.clone());
                 self.update_scrobble_state(&track_and_position);
             }
+            PlaybackToLogicMessage::Seeked(track_and_position) => {
+                let mut st = self.write_state();
+                st.scrobble_state
+                    .seeked(&track_and_position.track_id, track_and_position.position);
+                st.current_track_and_position = Some(track_and_position);
+            }
             PlaybackToLogicMessage::TrackEnded => {
+                if self.target_was_picked_since_playing() {
+                    tracing::debug!("TrackEnded: waiting for the picked track to load");
+                    return;
+                }
                 tracing::debug!("TrackEnded: scheduling advance to next track");
                 self.schedule_next_track();
             }
             PlaybackToLogicMessage::FailedToPlayTrack(track_id, error) => {
                 self.report_decode_failure(&track_id, error);
-                self.schedule_next_track();
+                if self.read_state().queue.current_target() == Some(&track_id) {
+                    self.schedule_next_track();
+                }
             }
             PlaybackToLogicMessage::FailedToQueueNextTrack(track_id, error) => {
                 self.report_decode_failure(&track_id, error);
@@ -465,6 +478,18 @@ impl Logic {
                 self.write_state().playback_state = s;
             }
         }
+    }
+
+    /// Whether another track was picked while the playing one kept playing
+    /// as it loads. The end of the playing track then mustn't advance the
+    /// queue, which is positioned at the pick: the pick starts once it has
+    /// loaded.
+    fn target_was_picked_since_playing(&self) -> bool {
+        let st = self.read_state();
+        let playing = st.current_track_and_position.as_ref().map(|t| &t.track_id);
+        st.queue
+            .current_target()
+            .is_some_and(|target| Some(target) != playing)
     }
 
     fn report_decode_failure(&self, track_id: &TrackId, error: String) {
@@ -543,21 +568,12 @@ impl Logic {
 
     /// Optimistically updates the displayed position so the UI reflects the
     /// seek target immediately, even if the playback thread's debounce delays
-    /// the actual hardware seek.
-    ///
-    /// A seek back to the very start is treated as a restart of the track,
-    /// which begins a new listening session for scrobbling purposes. Without
-    /// this, a rewound track that had already scrobbled would never scrobble
-    /// again, as the seek does not go through `TrackStarted`.
+    /// the actual hardware seek. The scrobble state learns of the seek from
+    /// the playback thread's [`PlaybackToLogicMessage::Seeked`] instead, which
+    /// arrives in order with the positions reported before it.
     fn apply_seek_to_state(&self, position: Duration) {
-        let mut st = self.write_state();
-        let Some(tap) = &mut st.current_track_and_position else {
-            return;
-        };
-        tap.position = position;
-        let track_id = tap.track_id.clone();
-        if position == Duration::ZERO {
-            st.scrobble_state = ScrobbleState::for_track(track_id);
+        if let Some(tap) = &mut self.write_state().current_track_and_position {
+            tap.position = position;
         }
     }
 
@@ -596,16 +612,22 @@ impl Logic {
     /// Fetches the cover art `cover_art_id` at `size` (or full resolution),
     /// delivering it on `cover_art_loaded_rx`. A failed fetch is reported as
     /// a [`LogicError`], and delivered without an image.
+    ///
+    /// Art that arrives after the server changed is dropped, as the new
+    /// server's same id may name different art.
     pub fn request_cover_art(&self, cover_art_id: &CoverArtId, size: Option<usize>) {
         let tasks = self.session.tasks.clone();
         let cover_art_id = cover_art_id.clone();
         let cover_art_loaded_tx = self.cover_art_loaded_tx.clone();
         self.spawn(async move {
-            let cover_art = match tasks
+            let response = tasks
                 .client
                 .get_cover_art(cover_art_id.0.as_str(), size)
-                .await
-            {
+                .await;
+            if tasks.is_retired() {
+                return;
+            }
+            let cover_art = match response {
                 Ok(cover_art) => Some(cover_art),
                 Err(e) => {
                     tasks.errors.report(LogicError::CoverArtFetchFailed {
@@ -747,19 +769,15 @@ impl Logic {
         let similar_songs_loaded_tx = self.similar_songs_loaded_tx.clone();
 
         self.spawn(async move {
-            let endpoint = similar_endpoint_for(&tasks.extensions);
             let client = &tasks.client;
-            let result = match endpoint {
-                SimilarEndpoint::SonicSimilarTracks => {
-                    client
-                        .get_sonic_similar_tracks(track_id.0.as_str(), Some(count))
-                        .await
-                }
-                SimilarEndpoint::SimilarSongs => {
-                    client
-                        .get_similar_songs(track_id.0.as_str(), Some(count))
-                        .await
-                }
+            let result = if tasks.extensions.supports(SONIC_SIMILARITY_EXTENSION) {
+                client
+                    .get_sonic_similar_tracks(track_id.0.as_str(), Some(count))
+                    .await
+            } else {
+                client
+                    .get_similar_songs(track_id.0.as_str(), Some(count))
+                    .await
             };
 
             let similar = match result {
@@ -839,28 +857,6 @@ impl StarItem {
             StarItem::Track(track_id) => StarredItem::Track(Named::track(track_id, library)),
             StarItem::Album(album_id) => StarredItem::Album(Named::album(album_id, library)),
         }
-    }
-}
-
-/// Which server endpoint similar songs are fetched from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SimilarEndpoint {
-    /// The OpenSubsonic `getSonicSimilarTracks` extension endpoint, preferred
-    /// when the server advertises `sonicSimilarity`.
-    SonicSimilarTracks,
-    /// The classic `getSimilarSongs` endpoint, which takes a song ID (unlike
-    /// `getSimilarSongs2`, which takes an artist ID).
-    SimilarSongs,
-}
-
-/// Selects the similar-songs endpoint based on the server's advertised
-/// OpenSubsonic extensions: `getSonicSimilarTracks` when `sonicSimilarity` is
-/// known to be advertised, `getSimilarSongs` otherwise.
-pub(crate) fn similar_endpoint_for(extensions: &ServerExtensions) -> SimilarEndpoint {
-    if extensions.supports(SONIC_SIMILARITY_EXTENSION) {
-        SimilarEndpoint::SonicSimilarTracks
-    } else {
-        SimilarEndpoint::SimilarSongs
     }
 }
 
@@ -1471,7 +1467,7 @@ mod tests {
     }
 
     /// Builds a `Logic` against a mock server that answers only `endpoint`,
-    /// with `fields`, and injects the given extensions into its state. The
+    /// with `fields`, and injects the given extensions into its session. The
     /// initial fetch fails at `ping`, which isn't stubbed, so it never
     /// overwrites the injected extensions.
     fn logic_with_extensions(
@@ -1494,7 +1490,7 @@ mod tests {
     fn similar_songs_come_from_sonic_similarity_when_the_server_advertises_it() {
         let (logic, rx, _server) = logic_with_extensions(
             vec![
-                extension("songLyrics"),
+                extension(LYRICS_EXTENSION),
                 extension(SONIC_SIMILARITY_EXTENSION),
             ],
             "getSonicSimilarTracks",
@@ -1512,7 +1508,7 @@ mod tests {
     fn similar_songs_fall_back_to_get_similar_songs_without_sonic_similarity() {
         // `getSimilarSongs` takes the song's ID, rather than the artist's.
         let (logic, rx, server) = logic_with_extensions(
-            vec![extension("songLyrics")],
+            vec![extension(LYRICS_EXTENSION)],
             "getSimilarSongs",
             r#""similarSongs":{"song":[{"id":"song","isDir":false,"title":"Song"},{"id":"dir","isDir":true,"title":"Folder"}]}"#,
         );
@@ -1676,6 +1672,47 @@ mod tests {
         assert_eq!(st.queue.current_target(), Some(&track_id));
         assert_ne!(st.queue.target_request_id(), Some(request_id));
         assert!(st.queue.is_loading(&track_id));
+    }
+
+    /// A track picked near the end of the playing one keeps loading while
+    /// the playing one finishes; its end mustn't advance past the pick.
+    #[test]
+    fn the_end_of_the_playing_track_does_not_skip_a_loading_pick() {
+        let (mut logic, _quiet, _) = logic_playing(&TrackId("t1".into()), PlaybackState::Playing);
+        logic.replace_library(raw_library(&[("a1", &["t1", "t2", "t3"])]));
+        let pick = TrackId("t2".into());
+        logic.request_play_track(&pick, PlayPick::Navigate);
+        logic
+            .playback_event_tx
+            .send(PlaybackToLogicMessage::TrackEnded)
+            .unwrap();
+
+        logic.update();
+
+        assert_eq!(logic.read_state().queue.current_target(), Some(&pick));
+    }
+
+    #[test]
+    fn a_decode_failure_of_a_track_no_longer_the_target_does_not_skip() {
+        let (mut logic, quiet, _) = logic_playing(&TrackId("t1".into()), PlaybackState::Playing);
+        logic.replace_library(raw_library(&[("a1", &["t1", "t2", "t3"])]));
+        let pick = TrackId("t2".into());
+        logic.request_play_track(&pick, PlayPick::Navigate);
+        logic
+            .playback_event_tx
+            .send(PlaybackToLogicMessage::FailedToPlayTrack(
+                TrackId("t1".into()),
+                "bad data".into(),
+            ))
+            .unwrap();
+
+        logic.update();
+
+        assert_eq!(logic.read_state().queue.current_target(), Some(&pick));
+        assert!(matches!(
+            quiet.errors().as_slice(),
+            [LogicError::DecodeTrackFailed { track, .. }] if track.id.0 == "t1"
+        ));
     }
 
     /// Picking a track whose audio is already being fetched (e.g. by the

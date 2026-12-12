@@ -40,6 +40,9 @@ macro_rules! id_type {
 mod album;
 pub use album::{Album, AlbumId};
 
+/// The artist shown for an album or track whose artist the server omits.
+pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
+
 id_type! {
     /// An artist ID.
     ArtistId
@@ -168,8 +171,8 @@ pub struct RawLibrary {
     pub artist_sort_names: BTreeMap<ArtistId, SmolStr>,
 }
 
-/// The output of [`fetch_all`] and [`RawLibrary::build`].
-pub struct FetchAllOutput {
+/// The library built from a [`RawLibrary`] by [`RawLibrary::build`].
+pub struct BuiltLibrary {
     /// The albums that were fetched.
     pub albums: FxHashMap<AlbumId, Album>,
     /// The tracks that were fetched.
@@ -181,17 +184,6 @@ pub struct FetchAllOutput {
     /// Tracks that were dropped because they have no album, or their album
     /// wasn't fetched (e.g. because a server scan ran during the fetch).
     pub orphaned_track_ids: Vec<TrackId>,
-}
-
-/// Fetches all albums and tracks from the server, and constructs groups.
-///
-/// `on_tracks_fetched` is called with the number of tracks that were just fetched,
-/// as well as the total number of tracks fetched so far.
-pub async fn fetch_all(
-    client: &bs::Client,
-    on_tracks_fetched: impl Fn(u32, u32),
-) -> bs::ClientResult<FetchAllOutput> {
-    Ok(fetch_raw(client, on_tracks_fetched).await?.build())
 }
 
 /// Fetches all albums, tracks, and artists from the server, without building
@@ -216,9 +208,10 @@ pub async fn fetch_raw(
 }
 
 impl RawLibrary {
-    /// Groups the tracks into albums. Tracks without a fetched album are left
-    /// out of the groups and listed in [`FetchAllOutput::orphaned_track_ids`].
-    pub fn build(self) -> FetchAllOutput {
+    /// Groups the tracks into albums, ordering the tracks within each group.
+    /// Tracks without a fetched album are left out of the groups and listed in
+    /// [`BuiltLibrary::orphaned_track_ids`].
+    pub fn build(self) -> BuiltLibrary {
         let RawLibrary {
             albums,
             tracks,
@@ -241,93 +234,83 @@ impl RawLibrary {
             })
             .collect();
 
-        build_library(albums, tracks, &artist_sort_names, orphaned_track_ids)
-    }
-}
+        let album_sort_artists: FxHashMap<&AlbumId, SmolStr> = albums
+            .iter()
+            .map(|(id, album)| (id, normalized_artist_sort_name(album, &artist_sort_names)))
+            .collect();
+        let album_of = |track: &Track| {
+            let album_id = track
+                .album_id
+                .as_ref()
+                .unwrap_or_else(|| panic!("Album ID not found in track: {track:?}"));
+            let album = albums
+                .get(album_id)
+                .unwrap_or_else(|| panic!("Album not found in album map: {album_id:?}"));
+            (album, &album_sort_artists[album_id])
+        };
 
-/// Groups `tracks` into albums, ordering the tracks within each group. Every
-/// track must have an album in `albums`.
-fn build_library(
-    albums: FxHashMap<AlbumId, Album>,
-    tracks: FxHashMap<TrackId, Track>,
-    artists: &BTreeMap<ArtistId, SmolStr>,
-    orphaned_track_ids: Vec<TrackId>,
-) -> FetchAllOutput {
-    let album_sort_artists: FxHashMap<&AlbumId, SmolStr> = albums
-        .iter()
-        .map(|(id, album)| (id, normalized_artist_sort_name(album, artists)))
-        .collect();
-    let album_of = |track: &Track| {
-        let album_id = track
-            .album_id
-            .as_ref()
-            .unwrap_or_else(|| panic!("Album ID not found in track: {track:?}"));
-        let album = albums
-            .get(album_id)
-            .unwrap_or_else(|| panic!("Album not found in album map: {album_id:?}"));
-        (album, &album_sort_artists[album_id])
-    };
+        // Albums that share an artist, a name, and a year (e.g. a release split
+        // across several album entries on the server) form a single group.
+        let mut group_indices: FxHashMap<(&str, &str, Option<i32>), usize> = FxHashMap::default();
+        let mut group_members: Vec<Vec<&TrackId>> = vec![];
+        for (track_id, track) in &tracks {
+            let (album, sort_artist) = album_of(track);
+            let index = *group_indices
+                .entry((sort_artist.as_str(), album.name.as_str(), album.year))
+                .or_insert_with(|| {
+                    group_members.push(vec![]);
+                    group_members.len() - 1
+                });
+            group_members[index].push(track_id);
+        }
 
-    // Albums that share an artist, a name, and a year (e.g. a release split
-    // across several album entries on the server) form a single group.
-    let mut group_indices: FxHashMap<(&str, &str, Option<i32>), usize> = FxHashMap::default();
-    let mut group_members: Vec<Vec<&TrackId>> = vec![];
-    for (track_id, track) in &tracks {
-        let (album, sort_artist) = album_of(track);
-        let index = *group_indices
-            .entry((sort_artist.as_str(), album.name.as_str(), album.year))
-            .or_insert_with(|| {
-                group_members.push(vec![]);
-                group_members.len() - 1
-            });
-        group_members[index].push(track_id);
-    }
+        let collator = create_collator();
+        let groups: Vec<Arc<Group>> = group_members
+            .into_iter()
+            .map(|mut members| {
+                // Tracks that are otherwise equal are ordered by ID, so that the
+                // order doesn't depend on `HashMap` iteration order.
+                members.sort_unstable_by(|a, b| {
+                    let (track_a, track_b) = (&tracks[*a], &tracks[*b]);
+                    (track_a.disc_number.unwrap_or_default())
+                        .cmp(&track_b.disc_number.unwrap_or_default())
+                        .then_with(|| {
+                            (track_a.track.unwrap_or_default())
+                                .cmp(&track_b.track.unwrap_or_default())
+                        })
+                        .then_with(|| collator.compare(&track_a.title, &track_b.title))
+                        .then_with(|| a.cmp(b))
+                });
 
-    let collator = create_collator();
-    let groups: Vec<Arc<Group>> = group_members
-        .into_iter()
-        .map(|mut members| {
-            // Tracks that are otherwise equal are ordered by ID, so that the
-            // order doesn't depend on `HashMap` iteration order.
-            members.sort_unstable_by(|a, b| {
-                let (track_a, track_b) = (&tracks[*a], &tracks[*b]);
-                (track_a.disc_number.unwrap_or_default())
-                    .cmp(&track_b.disc_number.unwrap_or_default())
-                    .then_with(|| {
-                        (track_a.track.unwrap_or_default()).cmp(&track_b.track.unwrap_or_default())
-                    })
-                    .then_with(|| collator.compare(&track_a.title, &track_b.title))
-                    .then_with(|| a.cmp(b))
-            });
+                let mut album_ids: Vec<&AlbumId> = members
+                    .iter()
+                    .filter_map(|id| tracks[*id].album_id.as_ref())
+                    .collect();
+                album_ids.sort_unstable();
+                album_ids.dedup();
+                let duration = album_ids.iter().map(|id| albums[*id].duration).sum();
 
-            let mut album_ids: Vec<&AlbumId> = members
-                .iter()
-                .filter_map(|id| tracks[*id].album_id.as_ref())
-                .collect();
-            album_ids.sort_unstable();
-            album_ids.dedup();
-            let duration = album_ids.iter().map(|id| albums[*id].duration).sum();
-
-            let (album, sort_artist) = album_of(&tracks[members[0]]);
-            Arc::new(Group {
-                artist: album.artist.clone(),
-                sort_artist: sort_artist.clone(),
-                album: album.name.clone(),
-                year: album.year,
-                duration,
-                tracks: members.into_iter().cloned().collect(),
-                cover_art_id: album.cover_art_id.clone(),
-                album_id: album.id.clone(),
-                starred: album.starred,
+                let (album, sort_artist) = album_of(&tracks[members[0]]);
+                Arc::new(Group {
+                    artist: album.artist.clone(),
+                    sort_artist: sort_artist.clone(),
+                    album: album.name.clone(),
+                    year: album.year,
+                    duration,
+                    tracks: members.into_iter().cloned().collect(),
+                    cover_art_id: album.cover_art_id.clone(),
+                    album_id: album.id.clone(),
+                    starred: album.starred,
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    FetchAllOutput {
-        albums,
-        track_map: tracks,
-        groups,
-        orphaned_track_ids,
+        BuiltLibrary {
+            albums,
+            track_map: tracks,
+            groups,
+            orphaned_track_ids,
+        }
     }
 }
 

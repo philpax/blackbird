@@ -101,6 +101,28 @@ impl Scroller {
         self.line + self.visible_height / 2
     }
 
+    /// Scrolls just far enough to show the `rows` lines from `first_line`,
+    /// in the viewport of the last [`Self::layout`]: up to them if they start
+    /// above it, down until they end on its bottom row if they end below it
+    /// (or until they start on its top row, if they don't fit), and not at
+    /// all if they are on screen. Keyboard navigation reveals the selection
+    /// this way everywhere, so a step past the edge scrolls by a step.
+    pub fn reveal(&mut self, first_line: usize, rows: usize, total_lines: usize) {
+        let height = self.visible_height;
+        if height == 0 {
+            return;
+        }
+        let end = first_line + rows.max(1);
+        let target = if first_line < self.line {
+            first_line
+        } else if end > self.line + height {
+            (end - height).min(first_line)
+        } else {
+            self.line
+        };
+        self.set_line(target, total_lines);
+    }
+
     /// Lays the viewport out `height` rows tall over `total_lines` of
     /// content, keeping `line` valid.
     pub fn layout(&mut self, height: usize, total_lines: usize) {
@@ -353,19 +375,19 @@ impl Scroller {
 
 /// The colours of a scrollbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScrollbarColors {
-    pub track: Color,
-    pub thumb: Color,
+struct ScrollbarColors {
+    track: Color,
+    thumb: Color,
     /// The labels beside the scrollbar.
-    pub label: Color,
+    label: Color,
     /// The marker, and the label on the marker's row.
-    pub marker: Color,
+    marker: Color,
     /// The background, which a label on the thumb is drawn in.
-    pub background: Color,
+    background: Color,
 }
 
 impl ScrollbarColors {
-    pub fn new(palette: &Palette) -> Self {
+    fn new(palette: &Palette) -> Self {
         let colors = &palette.colors;
         Self {
             track: colors.general.dim,
@@ -382,12 +404,12 @@ impl ScrollbarColors {
 /// track).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScrollbarLook<'a> {
-    pub colors: ScrollbarColors,
+    colors: ScrollbarColors,
     /// Labels, each with the row it is on, drawn right-aligned in place of
     /// the scrollbar on their rows.
-    pub labels: &'a [(String, usize)],
+    labels: &'a [(String, usize)],
     /// The marked row, while there is a scrollbar.
-    pub marker: Option<u16>,
+    marker: Option<u16>,
 }
 
 impl<'a> ScrollbarLook<'a> {
@@ -397,6 +419,15 @@ impl<'a> ScrollbarLook<'a> {
             colors: ScrollbarColors::new(palette),
             labels: &[],
             marker: None,
+        }
+    }
+
+    /// The same scrollbar with `labels` beside it and `marker` marked.
+    pub fn with_labels(self, labels: &'a [(String, usize)], marker: Option<u16>) -> Self {
+        Self {
+            labels,
+            marker,
+            ..self
         }
     }
 }
@@ -409,7 +440,7 @@ const MARKER: char = '\u{25C6}';
 /// is no thumb (the content fits). A label is drawn right-aligned in place
 /// of the scrollbar on its row: inverted on the thumb, and in the marker
 /// colour on the marked row.
-pub(crate) fn render_scrollbar(
+fn render_scrollbar(
     frame: &mut Frame,
     area: Rect,
     thumb: Option<(u16, u16)>,
@@ -470,13 +501,10 @@ mod tests {
     /// inverted.
     #[test]
     fn the_scrollbar_draws_its_marker_and_labels() {
-        let colors = ScrollbarColors::new(&Palette::default());
+        let palette = Palette::default();
+        let colors = ScrollbarColors::new(&palette);
         let labels = [("A".to_string(), 1)];
-        let look = ScrollbarLook {
-            colors,
-            labels: &labels,
-            marker: Some(7),
-        };
+        let look = ScrollbarLook::new(&palette).with_labels(&labels, Some(7));
         let mut terminal = Terminal::new(TestBackend::new(10, 10)).unwrap();
         terminal
             .draw(|frame| render_scrollbar(frame, frame.area(), Some((0, 2)), &look))

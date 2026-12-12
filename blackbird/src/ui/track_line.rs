@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use blackbird_core::{
     self as bc,
-    blackbird_state::{Track, TrackId},
+    blackbird_state::{Track, TrackId, UNKNOWN_ARTIST},
     util::seconds_to_hms_string,
 };
 use ratatui::{
@@ -191,7 +191,7 @@ impl RowDetails {
             artist: details.artist().into(),
             title: details.track_title,
             play_count: details.play_count,
-            duration: Some(details.track_duration),
+            duration: details.track_duration,
         })
     }
 
@@ -207,9 +207,6 @@ impl RowDetails {
         }
     }
 }
-
-/// The artist shown for a track from outside the library without one.
-const UNKNOWN_ARTIST: &str = "Unknown artist";
 
 /// Tracks drawn as the rows of a [`ListView`](super::list_view::ListView):
 /// the indicator, the artist, the title, and the play count, with the

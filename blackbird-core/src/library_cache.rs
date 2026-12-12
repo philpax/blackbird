@@ -11,7 +11,7 @@
 //! fails to decode is treated as a cache miss.
 use std::path::{Path, PathBuf};
 
-use blackbird_shared::fs::write_atomic;
+use blackbird_shared::{fs::write_atomic, hash::stable_hash};
 use blackbird_state::RawLibrary;
 
 /// The version of the cache format. Bump this whenever [`RawLibrary`] or any
@@ -88,18 +88,7 @@ pub(crate) fn encode(library: &RawLibrary) -> Vec<u8> {
 /// name is always a valid file name. This is not meant to hide which servers
 /// have been used; the hash is unsalted, and the contents aren't encrypted.
 fn file_name(base_url: &str, username: &str) -> String {
-    // FNV-1a, as its output is stable across Rust versions and platforms
-    // (unlike `DefaultHasher`), which the file name needs to be.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in base_url
-        .as_bytes()
-        .iter()
-        .chain(&[0])
-        .chain(username.as_bytes())
-    {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
+    let hash = stable_hash(base_url.bytes().chain([0]).chain(username.bytes()));
     format!("library-v{FORMAT_VERSION}-{hash:016x}.json")
 }
 

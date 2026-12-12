@@ -1,22 +1,49 @@
-//! The library's scroll indicator labels.
-//!
-//! This module computes where the scroll indicator labels go based on the
-//! current sort order. For alphabetical sorting, it shows letters (A-Z). For
-//! year-based sorting (newest first or recently added), it shows full years
-//! (e.g., "2024").
+//! The library's scroll indicator labels: what each group's label is in the
+//! current sort order ([`label`]), and where the labels go on an indicator
+//! of a given height ([`compute_positions`]).
 
-use std::borrow::Cow;
+use blackbird_core::SortOrder;
+
+/// The scroll indicator label of a group in `sort_order`: its artist's
+/// initial for alphabetical sorting, its year for newest first, or the year
+/// it was added (from `added`, a date in ISO 8601 form) for recently added.
+/// A group without what the order needs is labelled "?"; most played has no
+/// labels, so its labels are empty.
+///
+/// The label is uppercased, so frontends measure it as it is drawn (the
+/// uppercase of an initial can be wider, e.g. "ß" becomes "SS").
+pub fn label(
+    sort_order: SortOrder,
+    artist: &str,
+    year: Option<i32>,
+    added: Option<&str>,
+) -> String {
+    match sort_order {
+        SortOrder::Alphabetical => artist
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .collect(),
+        SortOrder::NewestFirst => year.map_or_else(|| "?".to_string(), |y| y.to_string()),
+        SortOrder::RecentlyAdded => added
+            .map(|added| added.chars().take(4).collect::<String>())
+            .filter(|year| !year.is_empty())
+            .unwrap_or_else(|| "?".to_string()),
+        SortOrder::MostPlayed => String::new(),
+    }
+}
 
 /// Computes the scroll indicator labels for an indicator `visible_height`
 /// rows (or pixels) tall.
 ///
-/// Takes an iterator of (label, line_count) pairs for each group/entry, and
-/// returns a list of (label, row) pairs, where `row` is the indicator row at
-/// which the label's section starts. Labels closer together than one row
-/// are merged, keeping the label with the most entries. Entries with an empty
-/// label take up rows but get no label.
+/// Takes an iterator of (label, line_count) pairs for each group, with the
+/// labels from [`label`], and returns a list of (label, row) pairs, where
+/// `row` is the indicator row at which the label's section starts. Labels
+/// closer together than one row are merged, keeping the label with the most
+/// entries. Entries with an empty label take up rows but get no label.
 pub fn compute_positions<'a>(
-    entries: impl Iterator<Item = (Cow<'a, str>, usize)>,
+    entries: impl Iterator<Item = (&'a str, usize)>,
     visible_height: usize,
 ) -> Vec<(String, usize)> {
     if visible_height == 0 {
@@ -24,7 +51,7 @@ pub fn compute_positions<'a>(
     }
     let mut label_positions: Vec<(String, f32, usize)> = Vec::new();
     let mut current_line = 0usize;
-    let mut last_label: Option<String> = None;
+    let mut last_label: Option<&str> = None;
 
     let entries: Vec<_> = entries.collect();
     let total_lines: usize = entries.iter().map(|(_, lines)| lines).sum();
@@ -39,12 +66,10 @@ pub fn compute_positions<'a>(
             continue;
         }
 
-        let label_upper = label.to_uppercase();
-
-        if last_label.as_ref() != Some(&label_upper) {
+        if last_label != Some(label) {
             let fraction = current_line as f32 / total_lines as f32;
-            label_positions.push((label_upper.clone(), fraction, 1));
-            last_label = Some(label_upper);
+            label_positions.push((label.to_string(), fraction, 1));
+            last_label = Some(label);
         } else if let Some(last) = label_positions.last_mut() {
             last.2 += 1;
         }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::{ArtistId, CoverArtId, bs};
+use crate::{ArtistId, CoverArtId, UNKNOWN_ARTIST, bs};
 
 /// The number of albums requested per `getAlbumList2` page, which is the
 /// maximum the endpoint allows.
@@ -21,7 +21,7 @@ pub struct Album {
     pub id: AlbumId,
     /// The album name.
     pub name: SmolStr,
-    /// The album artist name, or "Unknown Artist" if the server omits it.
+    /// The album artist name, or [`UNKNOWN_ARTIST`] if the server omits it.
     pub artist: SmolStr,
     /// The ID of the album artist, if the server provides one.
     pub artist_id: Option<ArtistId>,
@@ -45,10 +45,7 @@ impl From<bs::AlbumID3> for Album {
         Album {
             id: AlbumId(album.id.into()),
             name: album.name.into(),
-            artist: album
-                .artist
-                .unwrap_or_else(|| "Unknown Artist".to_string())
-                .into(),
+            artist: album.artist.map_or(UNKNOWN_ARTIST.into(), SmolStr::from),
             artist_id: album.artist_id.map(|id| ArtistId(id.into())),
             cover_art_id: album.cover_art.map(|id| CoverArtId(id.into())),
             track_count: album.song_count,

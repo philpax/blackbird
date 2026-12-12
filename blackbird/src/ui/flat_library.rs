@@ -8,7 +8,7 @@
 //! [`GroupLayout`](blackbird_client_shared::group_layout::GroupLayout)), so
 //! that mapping between entries and lines doesn't walk the library.
 
-use std::{borrow::Cow, collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range};
 
 use blackbird_client_shared::{
     config::{AlbumArtStyle, Layout},
@@ -243,8 +243,14 @@ impl FlatLibrary {
         let mut scroll_labels: Vec<(String, usize)> = Vec::new();
         for entry in &entries {
             match entry {
-                LibraryEntry::GroupHeader { .. } => {
-                    scroll_labels.push((scroll_label(entry, sort_order), entry.height()));
+                LibraryEntry::GroupHeader {
+                    artist,
+                    year,
+                    added,
+                    ..
+                } => {
+                    let label = library_scroll::label(sort_order, artist, *year, added.as_deref());
+                    scroll_labels.push((label, entry.height()));
                 }
                 LibraryEntry::Track { .. }
                 | LibraryEntry::GroupSpacer { .. }
@@ -377,7 +383,7 @@ impl FlatLibrary {
         library_scroll::compute_positions(
             self.scroll_labels
                 .iter()
-                .map(|(label, lines)| (Cow::Borrowed(label.as_str()), *lines)),
+                .map(|(label, lines)| (label.as_str(), *lines)),
             height,
         )
     }
@@ -391,30 +397,6 @@ impl FlatLibrary {
     /// `None` if it isn't in the library.
     pub fn track_position(&self, track_id: &TrackId) -> Option<f32> {
         self.lines.fraction_of(self.find_track(track_id)?)
-    }
-}
-
-/// The scroll indicator label of the group headed by `header` in
-/// `sort_order`: its artist's initial, its year, or the year it was added.
-fn scroll_label(header: &LibraryEntry, sort_order: SortOrder) -> String {
-    let LibraryEntry::GroupHeader {
-        artist,
-        year,
-        added,
-        ..
-    } = header
-    else {
-        return String::new();
-    };
-    match sort_order {
-        SortOrder::Alphabetical => artist.chars().next().unwrap_or('?').to_string(),
-        SortOrder::NewestFirst => year.map_or_else(|| "?".to_string(), |y| y.to_string()),
-        SortOrder::RecentlyAdded => added
-            .as_ref()
-            .map(|c| c.chars().take(4).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "?".to_string()),
-        SortOrder::MostPlayed => String::new(),
     }
 }
 
@@ -521,6 +503,16 @@ pub(crate) mod tests {
         app.logic
             .replace_library(raw_library(&[("A", &["a1", "a2"])]));
         assert!(!flat.is_current(BuildKey::of(&app.logic, &layout)));
+    }
+
+    /// The indicator fits its labels as drawn, uppercased; "ß" becomes "SS".
+    #[test]
+    fn the_indicator_fits_the_uppercased_labels() {
+        let mut header = header("a");
+        if let LibraryEntry::GroupHeader { artist, .. } = &mut header {
+            *artist = "ßand".into();
+        }
+        assert_eq!(flat(vec![header, track("a1")]).indicator_width(), 2);
     }
 
     #[test]

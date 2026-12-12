@@ -108,7 +108,7 @@ fn shown_position(app: &App) -> (f32, SmolStr) {
         .map(|d| {
             (
                 d.track_position.as_secs_f32(),
-                d.track_duration.as_secs_f32(),
+                d.track_duration.map_or(0.0, |d| d.as_secs_f32()),
             )
         })
         .unwrap_or((0.0, 0.0));

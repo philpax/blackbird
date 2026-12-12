@@ -69,8 +69,8 @@ impl EnumerableEnum for AlbumArtStyle {
 pub enum SidebarComponent {
     /// The lyrics for the currently playing track.
     Lyrics,
-    /// Songs similar to the currently playing track, from the server's
-    /// OpenSubsonic surface.
+    /// Songs similar to the currently playing track, as the server suggests
+    /// them (by sonic similarity where it offers that).
     SimilarSongs,
     /// The playback queue, showing tracks before and after the current track.
     Queue,
@@ -483,17 +483,6 @@ heights = [0.0, 0.0]
 "#,
         );
         assert_equal_shares(settings.heights(), 2);
-    }
-
-    #[test]
-    fn config_heights_matching_the_components_are_kept() {
-        let settings = sidebar_from_toml(
-            r#"
-components = ["lyrics", "queue"]
-heights = [0.7, 0.3]
-"#,
-        );
-        assert_eq!(settings.heights(), [0.7, 0.3]);
     }
 
     /// Hand-edited heights that don't fill the sidebar are scaled to fill

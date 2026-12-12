@@ -12,7 +12,7 @@
 //! the playback mode dropdown) precedence over everything beneath them.
 
 use blackbird_client_shared::config::{SidebarComponent, SidebarPosition};
-use blackbird_core::PlaybackState;
+use blackbird_core::{PlaybackMode, PlaybackState};
 use ratatui::{
     layout::{Position, Rect},
     widgets::Block,
@@ -35,23 +35,15 @@ use super::{
     view::ViewId,
 };
 
-/// What the main panel shows.
+/// What the main panel shows besides its view, if it has one (see
+/// [`FrameLayout::main_view`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MainContent {
-    /// The library; framed when the sidebar column is beside it.
-    Library {
-        framed: bool,
-    },
-    /// The library as a display-only preview beside the settings panel.
-    LibraryPreview {
-        framed: bool,
-    },
+    /// The view alone.
+    View,
     /// The library, with a hint that the sidebar has no components; shown
     /// when the sidebar has focus as a panel but has nothing to show.
     EmptySidebar,
-    Search,
-    Queue,
-    Logs,
     /// The sidebar components as a full panel, when the sidebar column is
     /// hidden.
     Sidebar,
@@ -59,16 +51,6 @@ pub(crate) enum MainContent {
     /// has loaded.
     #[default]
     Loading,
-}
-
-impl MainContent {
-    /// Whether the main panel shows the library (as itself or a preview).
-    pub fn shows_library(self) -> bool {
-        matches!(
-            self,
-            MainContent::Library { .. } | MainContent::LibraryPreview { .. }
-        )
-    }
 }
 
 /// The sidebar column beside the main panel.
@@ -141,8 +123,8 @@ pub(crate) enum Target {
     HelpItem(Action),
     /// Anywhere outside the open playback mode dropdown.
     DismissDropdown,
-    /// The dropdown row for the `i`th playback mode.
-    DropdownItem(usize),
+    /// The dropdown row for a playback mode.
+    DropdownItem(PlaybackMode),
     /// Anywhere outside the album art overlay.
     DismissOverlay,
     Overlay,
@@ -225,19 +207,15 @@ impl FrameLayout {
             ContentLayout {
                 main: main.content,
                 sidebar: None,
-                border: None,
             }
         };
-        let sidebar = split
-            .sidebar
-            .zip(split.border)
-            .map(|(area, border)| SidebarColumn {
-                area,
-                border,
-                position: sidebar_settings.position,
-                content: main.content,
-                empty: empty_sidebar,
-            });
+        let sidebar = split.sidebar.as_ref().map(|split| SidebarColumn {
+            area: split.area,
+            border: split.border,
+            position: sidebar_settings.position,
+            content: main.content,
+            empty: empty_sidebar,
+        });
 
         let settings = (focus == FocusedPanel::Settings).then(|| SettingsColumn {
             rect: Rect {
@@ -258,31 +236,35 @@ impl FrameLayout {
             None => split.main,
         };
 
+        // The view the main panel shows: its id, whether it is framed, and
+        // whether it takes input (the library preview beside the settings
+        // panel is display-only).
         let framed = sidebar.is_some();
-        let content = match focus {
-            FocusedPanel::Library => MainContent::Library { framed },
-            FocusedPanel::Settings => MainContent::LibraryPreview { framed },
-            FocusedPanel::Sidebar if framed => MainContent::Library { framed },
-            FocusedPanel::Sidebar if empty_sidebar => MainContent::EmptySidebar,
-            FocusedPanel::Sidebar => MainContent::Sidebar,
-            FocusedPanel::Search => MainContent::Search,
-            FocusedPanel::Queue => MainContent::Queue,
-            FocusedPanel::Logs => MainContent::Logs,
-        };
-        let content = match content {
-            MainContent::Library { .. }
-            | MainContent::LibraryPreview { .. }
-            | MainContent::EmptySidebar
-                if is_loading =>
-            {
-                MainContent::Loading
+        let (content, view) = match focus {
+            FocusedPanel::Library => (MainContent::View, Some((ViewId::Library, framed, true))),
+            FocusedPanel::Settings => (MainContent::View, Some((ViewId::Library, framed, false))),
+            FocusedPanel::Sidebar if framed => {
+                (MainContent::View, Some((ViewId::Library, framed, true)))
             }
-            content => content,
+            FocusedPanel::Sidebar if empty_sidebar => (
+                MainContent::EmptySidebar,
+                Some((ViewId::Library, false, true)),
+            ),
+            FocusedPanel::Sidebar => (MainContent::Sidebar, None),
+            FocusedPanel::Search => (MainContent::View, Some((ViewId::Search, true, true))),
+            FocusedPanel::Queue => (MainContent::View, Some((ViewId::Queue, true, true))),
+            FocusedPanel::Logs => (MainContent::View, Some((ViewId::Logs, true, true))),
+        };
+        let shows_library = view.is_some_and(|(id, ..)| id == ViewId::Library);
+        let (content, view) = if is_loading && shows_library {
+            (MainContent::Loading, None)
+        } else {
+            (content, view)
         };
 
         let mut inline_lyrics = None;
-        if !is_loading
-            && content.shows_library()
+        if shows_library
+            && !is_loading
             && app.config.layout().show_inline_lyrics
             && app
                 .lyrics
@@ -294,28 +276,19 @@ impl FrameLayout {
         }
 
         let framed_inner = Block::bordered().inner(panel);
-        let view = |id, framed, interactive| {
-            Some(MainView {
+        let main_view = view.map(|(id, framed, interactive)| {
+            let inner = if framed { framed_inner } else { panel };
+            MainView {
                 id,
                 framed,
-                inner: if framed { framed_inner } else { panel },
+                inner: if id == ViewId::Search {
+                    search::results_area(inner)
+                } else {
+                    inner
+                },
                 interactive,
-            })
-        };
-        let main_view = match content {
-            MainContent::Library { framed } => view(ViewId::Library, framed, true),
-            MainContent::EmptySidebar => view(ViewId::Library, false, true),
-            MainContent::LibraryPreview { framed } => view(ViewId::Library, framed, false),
-            MainContent::Search => view(ViewId::Search, true, true).map(|view| MainView {
-                inner: search::results_area(view.inner),
-                ..view
-            }),
-            MainContent::Queue => view(ViewId::Queue, true, true),
-            MainContent::Logs => view(ViewId::Logs, true, true),
-            // The loading screen hides the library, and the sidebar panel's
-            // components are views of their own.
-            MainContent::Loading | MainContent::Sidebar => None,
-        };
+            }
+        });
         let panel_inner = match main_view {
             Some(MainView {
                 id: ViewId::Library,
@@ -467,8 +440,8 @@ impl FrameLayout {
 
         if let Some(dropdown) = self.dropdown {
             regions.push((self.size, Target::DismissDropdown));
-            for (i, row) in dropdown.rows() {
-                regions.push((row, Target::DropdownItem(i)));
+            for (mode, row) in dropdown.rows() {
+                regions.push((row, Target::DropdownItem(mode)));
             }
         }
         if let Some(rect) = self.overlay {
@@ -533,6 +506,14 @@ mod tests {
 
     const SIZE: Rect = Rect::new(0, 0, 120, 30);
 
+    /// The main panel's view, whether it is framed, and whether it takes
+    /// input.
+    fn view_kind(layout: &FrameLayout) -> Option<(ViewId, bool, bool)> {
+        layout
+            .main_view
+            .map(|view| (view.id, view.framed, view.interactive))
+    }
+
     /// Plays `track_id` with synced lyrics loaded, so inline lyrics can
     /// show.
     fn inject_synced_lyrics(app: &mut App, track_id: &str) {
@@ -565,10 +546,7 @@ mod tests {
         assert_eq!(settings.x, 0);
         assert_eq!(settings.right(), layout.panel.x);
         assert_eq!(layout.panel.width, layout.main.content.width - 40);
-        assert_eq!(
-            layout.content,
-            MainContent::LibraryPreview { framed: false }
-        );
+        assert_eq!(view_kind(&layout), Some((ViewId::Library, false, false)));
         assert_eq!(layout.panel_inner, layout.panel);
     }
 
@@ -586,7 +564,7 @@ mod tests {
         assert_eq!(column.border.x, column.area.right());
         assert_eq!(settings.x, column.border.right());
         assert_eq!(layout.panel.x, settings.right());
-        assert_eq!(layout.content, MainContent::LibraryPreview { framed: true });
+        assert_eq!(view_kind(&layout), Some((ViewId::Library, true, false)));
     }
 
     #[test]
@@ -667,7 +645,7 @@ mod tests {
         let dropdown = layout.dropdown.expect("dropdown should be open").rect;
         assert_eq!(
             layout.hit(dropdown.x + 1, dropdown.y + 2),
-            Some(Target::DropdownItem(1))
+            Some(Target::DropdownItem(PlaybackMode::ALL[1]))
         );
         // Its border and everything outside it dismiss it.
         assert_eq!(
@@ -735,7 +713,7 @@ mod tests {
             layout.hit(column.border.x, column.area.y + 2),
             Some(Target::SidebarBorder)
         );
-        assert_eq!(layout.content, MainContent::Library { framed: true });
+        assert_eq!(view_kind(&layout), Some((ViewId::Library, true, true)));
         // The library's frame is not part of its interactive area.
         assert_eq!(layout.hit(layout.panel.x, layout.panel.y), None);
     }

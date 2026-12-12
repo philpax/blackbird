@@ -209,9 +209,9 @@ impl CoverArtCache {
     /// Forgets all cached art and everything derived from it, queueing
     /// deletions of the protocols' terminal images, for when the server
     /// changes and the same ids may name different art. See
-    /// [`cover_art_cache::CoverArtCache::clear`].
-    pub fn clear(&mut self) {
-        self.inner.clear();
+    /// [`cover_art_cache::CoverArtCache::switch_server`].
+    pub fn switch_server(&mut self, cache_dir: Option<DiskCacheDir>) {
+        self.inner.switch_server(cache_dir);
         self.grids.evict_matching(|_| true);
         let is_tmux = self.protocol_picker.as_ref().is_some_and(Picker::is_tmux);
         self.fixed.clear(&mut self.pending_deletes, is_tmux);
@@ -693,23 +693,23 @@ mod tests {
             let (kept, dropped) = (CoverArtId("kept".into()), CoverArtId("dropped".into()));
             draw_frame(&mut cache, &logic, &[&kept, &dropped]);
             draw_frame(&mut cache, &logic, &[&kept]);
-            cache.clear();
+            cache.switch_server(None);
             assert_eq!(cache.take_pending_deletes(), None, "{protocol_type:?}");
         }
     }
 
-    /// Clearing the cache deletes the kitty images of its protocols.
+    /// Switching servers deletes the kitty images of the protocols.
     #[test]
-    fn clearing_deletes_the_protocol_images() {
+    fn switching_server_deletes_the_protocol_images() {
         let server = MockServer::never_responding();
         let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         let (mut cache, _tx) = inline_cache(None);
         cache.set_picker(Some(picker(ProtocolType::Kitty)));
         draw_frame(&mut cache, &logic, &[&CoverArtId("art".into())]);
 
-        cache.clear();
+        cache.switch_server(None);
         assert_eq!(cache.take_pending_deletes(), Some(deletes(&[1, 2])));
-        cache.clear();
+        cache.switch_server(None);
         assert_eq!(cache.take_pending_deletes(), None);
     }
 

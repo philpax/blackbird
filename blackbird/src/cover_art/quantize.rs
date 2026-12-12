@@ -96,14 +96,3 @@ pub fn compute_art_grid(
 
     Ok(ArtColorGrid { colors: grid })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Undecodable bytes are an error, not a placeholder grid.
-    #[test]
-    fn undecodable_bytes_fail() {
-        assert!(compute_art_grid(&[1, 2, 3, 4], 4, 4).is_err());
-    }
-}

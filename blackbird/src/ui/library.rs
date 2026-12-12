@@ -523,14 +523,6 @@ impl LibraryState {
             .set_line(line.saturating_sub(half_height), self.flat.total_lines());
     }
 
-    /// Centres the viewport on the selection only if the selection is off
-    /// screen, avoiding jarring snaps during keyboard navigation.
-    fn reveal_selection(&mut self) {
-        if !self.is_index_visible(self.selected_index) {
-            self.center_on_selection();
-        }
-    }
-
     /// Whether any line of entry `index` is on screen.
     fn is_index_visible(&self, index: usize) -> bool {
         let start = self.flat.line_of(index);
@@ -539,19 +531,27 @@ impl LibraryState {
         end > top && start < top + self.viewport.visible_height()
     }
 
-    /// Selects entry `index`, bringing it on screen.
+    /// Selects entry `index` with the keyboard, scrolling just far enough to
+    /// show it, as lists do.
     fn select(&mut self, index: usize) {
         self.selected_index = index;
-        self.reveal_selection();
+        let first_line = self.flat.line_of(index);
+        let rows = self.flat.line_of(index + 1) - first_line;
+        self.viewport
+            .reveal(first_line, rows, self.flat.total_lines());
     }
 
-    /// Selects `track_id` and brings it on screen. Returns whether the track
-    /// is in the library.
+    /// Selects `track_id`, centring it if it is off screen: a jump, unlike a
+    /// keyboard step, can land anywhere. Returns whether the track is in the
+    /// library.
     pub fn select_track(&mut self, track_id: &TrackId) -> bool {
         let Some(index) = self.flat.find_track(track_id) else {
             return false;
         };
-        self.select(index);
+        self.selected_index = index;
+        if !self.is_index_visible(index) {
+            self.center_on_selection();
+        }
         true
     }
 
@@ -753,11 +753,8 @@ impl View for LibraryState {
             frame,
             scrollbar,
             total_lines,
-            &ScrollbarLook {
-                labels: &self.flat.scroll_label_rows(visible_height),
-                marker,
-                ..ScrollbarLook::new(cx.palette)
-            },
+            &ScrollbarLook::new(cx.palette)
+                .with_labels(&self.flat.scroll_label_rows(visible_height), marker),
         );
     }
 
@@ -918,7 +915,11 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     use super::*;
-    use crate::{app::App, test_support::test_app, ui::flat_library::tests::flat};
+    use crate::{
+        app::App,
+        test_support::test_app,
+        ui::{flat_library::tests::flat, view::ViewId},
+    };
 
     static PALETTE: LazyLock<Palette> = LazyLock::new(Palette::default);
 
@@ -967,6 +968,34 @@ mod tests {
 
         assert_eq!(selected(app).as_deref(), Some("b20"));
         assert_eq!(selected_row(app), row);
+    }
+
+    /// A keyboard step past the bottom row scrolls by a step, as lists do,
+    /// rather than re-centring.
+    #[test]
+    fn a_keyboard_step_past_the_bottom_scrolls_one_row() {
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        let ids: Vec<String> = (1..=40).map(|i| format!("a{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        set_library(app, &[("A", &ids)]);
+        select_track(app, "a1");
+        let total = app.library.flat.total_lines();
+        app.library.viewport.layout(10, total);
+        app.library.viewport.set_line(0, total);
+        while selected_row(app) < 9 {
+            app.with_view(ViewId::Library, |view, cx| {
+                view.handle_action(cx, Action::MoveDown)
+            });
+        }
+        let line = app.library.viewport.line();
+
+        app.with_view(ViewId::Library, |view, cx| {
+            view.handle_action(cx, Action::MoveDown)
+        });
+
+        assert_eq!(selected_row(app), 9);
+        assert_eq!(app.library.viewport.line(), line + 1);
     }
 
     #[test]
@@ -1052,7 +1081,7 @@ mod tests {
             added: None,
             duration: 0,
             starred: false,
-            album_id: blackbird_core::blackbird_state::AlbumId(id.into()),
+            album_id: AlbumId(id.into()),
             cover_art_id: Some(CoverArtId(id.into())),
         }
     }

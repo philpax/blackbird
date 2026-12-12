@@ -26,16 +26,33 @@ pub(crate) struct ScrobbleState {
     /// How long the track has been heard for, not counting pauses or the
     /// stretches skipped by seeking.
     listening_time: Duration,
-    /// The position last observed, to tell playback from backward seeks.
+    /// The position last observed, from which the next one has played.
     last_position: Duration,
 }
 
 impl ScrobbleState {
-    /// The start of a new listening session of `track_id`.
-    pub fn for_track(track_id: TrackId) -> Self {
+    /// The start of a new listening session of `track_id`, which starts at
+    /// `start_position` (e.g. a restored track resuming where it was left).
+    pub fn for_track(track_id: TrackId, start_position: Duration) -> Self {
         Self {
             track_id: Some(track_id),
+            last_position: start_position,
             ..Self::default()
+        }
+    }
+
+    /// Observes that `track_id` was seeked to `position`; the stretch skipped
+    /// isn't heard.
+    ///
+    /// A seek back to the very start is a restart of the track, which begins
+    /// a new listening session. Without this, a rewound track that had
+    /// already scrobbled would never scrobble again, as the seek does not
+    /// start the track anew.
+    pub fn seeked(&mut self, track_id: &TrackId, position: Duration) {
+        if position == Duration::ZERO {
+            *self = Self::for_track(track_id.clone(), Duration::ZERO);
+        } else if self.track_id.as_ref() == Some(track_id) {
+            self.last_position = position;
         }
     }
 
@@ -47,8 +64,7 @@ impl ScrobbleState {
         if self.track_id.as_ref() != Some(track_id) || self.has_scrobbled {
             return false;
         }
-        // Moving backwards is a seek, which adds nothing; anything else
-        // counts as listening.
+        // Moving backwards (e.g. a stop rewinding to the start) adds nothing.
         if position >= self.last_position {
             self.listening_time += position - self.last_position;
         }
@@ -118,66 +134,112 @@ impl Logic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Event::{At, SeekTo};
 
     fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
     }
 
-    /// Observes `positions` of a track lasting `duration`, returning the
-    /// observation at which it was scrobbled, if any.
-    fn scrobbled_at(duration: u64, positions: &[u64]) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum Event {
+        At(u64),
+        SeekTo(u64),
+    }
+
+    /// A named case: a track's duration, its start position, the events it
+    /// goes through, and the event at which it scrobbles.
+    type Case = (&'static str, u64, u64, &'static [Event], Option<usize>);
+
+    /// Plays a track lasting `duration` from `start` through `events`,
+    /// returning the index of the event at which it was scrobbled, if any.
+    fn scrobbled_at(duration: u64, start: u64, events: &[Event]) -> Option<usize> {
         let track_id = TrackId("t".into());
-        let mut state = ScrobbleState::for_track(track_id.clone());
-        positions
-            .iter()
-            .position(|&position| state.observe(&track_id, secs(position), secs(duration)))
+        let mut state = ScrobbleState::for_track(track_id.clone(), secs(start));
+        events.iter().position(|&event| match event {
+            At(position) => state.observe(&track_id, secs(position), secs(duration)),
+            SeekTo(position) => {
+                state.seeked(&track_id, secs(position));
+                false
+            }
+        })
     }
 
     #[test]
     fn scrobbles_after_enough_listening() {
-        let cases: [(&str, u64, &[u64], Option<usize>); 5] = [
+        let cases: [Case; 8] = [
             (
                 "long tracks scrobble at 30 seconds",
                 300,
-                &[10, 20, 29, 30, 40],
+                0,
+                &[At(10), At(20), At(29), At(30), At(40)],
                 Some(3),
             ),
             (
                 "short tracks scrobble at half their duration",
                 40,
-                &[10, 19, 20, 30],
+                0,
+                &[At(10), At(19), At(20), At(30)],
                 Some(2),
             ),
             (
                 "very short tracks need 10 seconds",
                 12,
-                &[5, 6, 9, 10],
+                0,
+                &[At(5), At(6), At(9), At(10)],
                 Some(3),
             ),
-            ("backward seeks add nothing", 300, &[20, 5, 10, 14], None),
+            (
+                "backward seeks add nothing",
+                300,
+                0,
+                &[At(20), SeekTo(5), At(5), At(10), At(14)],
+                None,
+            ),
             (
                 "listening resumes after a backward seek",
                 300,
-                &[20, 5, 10, 15],
-                Some(3),
+                0,
+                &[At(20), SeekTo(5), At(5), At(10), At(15)],
+                Some(4),
+            ),
+            (
+                "a forward seek adds nothing",
+                300,
+                0,
+                &[At(5), SeekTo(180), At(181), At(190)],
+                None,
+            ),
+            (
+                "a restored track counts from its start position",
+                300,
+                120,
+                &[At(121), At(149), At(150)],
+                Some(2),
+            ),
+            (
+                "a seek to the start begins a new session",
+                300,
+                0,
+                &[At(30), SeekTo(0), At(10), At(30)],
+                Some(0),
             ),
         ];
-        for (name, duration, positions, expected) in cases {
-            assert_eq!(scrobbled_at(duration, positions), expected, "{name}");
+        for (name, duration, start, events, expected) in cases {
+            assert_eq!(scrobbled_at(duration, start, events), expected, "{name}");
         }
     }
 
     #[test]
     fn a_track_scrobbles_once_per_session() {
         let track_id = TrackId("t".into());
-        let mut state = ScrobbleState::for_track(track_id.clone());
+        let mut state = ScrobbleState::for_track(track_id.clone(), Duration::ZERO);
         assert!(state.observe(&track_id, secs(30), secs(300)));
         assert!(!state.observe(&track_id, secs(60), secs(300)));
     }
 
     #[test]
     fn other_tracks_are_ignored() {
-        let mut state = ScrobbleState::for_track(TrackId("t".into()));
+        let mut state = ScrobbleState::for_track(TrackId("t".into()), Duration::ZERO);
         assert!(!state.observe(&TrackId("other".into()), secs(60), secs(300)));
     }
 }

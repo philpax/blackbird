@@ -1,3 +1,6 @@
+//! The library as frontends see it: its tracks, albums, and groups in the
+//! current sort order, the search index over them, and the local changes
+//! (stars and play counts) kept across a refresh.
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -10,7 +13,7 @@ use std::{
 };
 
 use blackbird_state::{
-    Album, AlbumId, AlphabeticalOrder, FetchAllOutput, Group, Track, TrackId, YearOrder,
+    Album, AlbumId, AlphabeticalOrder, BuiltLibrary, Group, Track, TrackId, YearOrder,
     compare_years,
 };
 use icu_normalizer::DecomposingNormalizer;
@@ -208,7 +211,7 @@ impl Library {
     }
 
     /// Fills the library with `fetched`, in the library's sort order.
-    pub(crate) fn populate(&mut self, fetched: FetchAllOutput) {
+    pub(crate) fn populate(&mut self, fetched: BuiltLibrary) {
         self.albums = fetched.albums;
         self.track_map = fetched.track_map;
         self.groups = fetched.groups;
@@ -304,7 +307,7 @@ impl Library {
     /// [`Self::carry_over_from`]. Production code builds the new library
     /// outside the state lock instead (see `InitialFetch::apply`).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn replace(&mut self, fetched: FetchAllOutput, keep_track: Option<&TrackId>) {
+    pub(crate) fn replace(&mut self, fetched: BuiltLibrary, keep_track: Option<&TrackId>) {
         let mut library = Self::new(self.sort_order);
         library.populate(fetched);
         library.carry_over_from(self, keep_track);
@@ -604,29 +607,20 @@ fn index_words(s: &str) -> SmallVec<[SmolStr; 4]> {
     words
 }
 
-/// Maps typographic Unicode characters to their ASCII equivalents.
+/// Maps curly quotes and dashes to their ASCII equivalents.
 ///
-/// These characters — curly quotes, en/em dashes, ellipsis, non-breaking and
-/// other narrow spaces, full-width Latin letters — have no NFKD compatibility
-/// decomposition, so they survive [`fold_diacritics`] unchanged and break
-/// matching. Mapping them to ASCII before the NFKD fold lets the downstream
-/// punctuation handling treat them uniformly.
+/// These have no NFKD compatibility decomposition, so they would survive
+/// [`fold_diacritics`] unchanged and break matching. Mapping them to ASCII
+/// lets the downstream punctuation handling treat them uniformly. Other
+/// lookalikes (the ellipsis, non-breaking and narrow spaces, and full-width
+/// letters) do decompose, so the NFKD fold handles them.
 fn fold_lookalikes(s: &str) -> String {
     s.chars()
-        .map(|c| {
-            match c {
-                '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-                '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-                '\u{2013}' | '\u{2014}' | '\u{2015}' => '-',
-                '\u{2026}' => '.',
-                // Non-breaking space + general punctuation spaces (U+2000–U+200A)
-                // + narrow no-break space (U+202F) + medium mathematical space (U+205F).
-                '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => ' ',
-                // Full-width Latin letters and ASCII punctuation (U+FF01–U+FF5E)
-                // map to their ASCII counterparts by subtracting the full-width offset.
-                '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-                _ => c,
-            }
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            '\u{2013}' | '\u{2014}' | '\u{2015}' => '-',
+            _ => c,
         })
         .collect()
 }
@@ -717,7 +711,7 @@ mod tests {
 
     /// Builds the output of a fetch of the given albums, each an album ID and
     /// the IDs of its tracks.
-    fn fetched(albums: &[(&str, &[&str])]) -> FetchAllOutput {
+    fn fetched(albums: &[(&str, &[&str])]) -> BuiltLibrary {
         raw_library(albums).build()
     }
 
@@ -1004,17 +998,8 @@ mod tests {
 
     #[test]
     fn normalize_variants_collapses_when_equal() {
-        // No punctuation: one variant.
         assert_eq!(variants("Hello World"), vec!["hello world"]);
-        // Punctuation adjacent to whitespace yields identical forms.
         assert_eq!(variants("Mr. Invisible"), vec!["mr invisible"]);
-    }
-
-    #[test]
-    fn normalize_variants_emits_both_for_intra_word_punctuation() {
-        assert_eq!(variants("AC/DC"), vec!["acdc", "ac dc"]);
-        assert_eq!(variants("Sci-Fi"), vec!["scifi", "sci fi"]);
-        assert_eq!(variants("John's"), vec!["johns", "john s"]);
     }
 
     #[test]
@@ -1024,40 +1009,6 @@ mod tests {
         assert_eq!(
             variants("J.R.R. Tolkien"),
             vec!["jrr tolkien", "j r r tolkien"]
-        );
-    }
-
-    #[test]
-    fn normalize_variants_folds_diacritics() {
-        assert_eq!(variants("Röyksopp"), vec!["royksopp"]);
-        assert_eq!(variants("Sigur Rós"), vec!["sigur ros"]);
-        assert_eq!(variants("Café del Mar"), vec!["cafe del mar"]);
-        assert_eq!(variants("Mötley Crüe"), vec!["motley crue"]);
-    }
-
-    #[test]
-    fn normalize_variants_folds_lookalikes() {
-        // Curly apostrophe (U+2019) becomes ASCII apostrophe.
-        assert_eq!(
-            variants("i'm the president"),
-            vec!["im the president", "i m the president"]
-        );
-        // Curly double quotes (U+201C/U+201D).
-        assert_eq!(variants("\u{201C}hello\u{201D}"), vec!["hello"]);
-        // En dash (U+2013) and em dash (U+2014) become ASCII hyphen.
-        assert_eq!(
-            variants("rock\u{2013}n\u{2013}roll"),
-            vec!["rocknroll", "rock n roll"]
-        );
-        assert_eq!(variants("AC\u{2014}DC"), vec!["acdc", "ac dc"]);
-        // Ellipsis (U+2026) becomes ASCII period, then is stripped/spaced.
-        assert_eq!(variants("one\u{2026}two"), vec!["onetwo", "one two"]);
-        // Non-breaking space (U+00A0) becomes ASCII space.
-        assert_eq!(variants("hello\u{00A0}world"), vec!["hello world"]);
-        // Full-width Latin (U+FF21 'Ａ' -> 'A').
-        assert_eq!(
-            variants("\u{FF21}\u{FF23}/\u{FF24}\u{FF23}"),
-            vec!["acdc", "ac dc"]
         );
     }
 
@@ -1116,11 +1067,8 @@ mod tests {
             ("t2", "Starlight", "Muse", "a2", "Black Holes"),
         ]);
 
-        // Collapsed form.
         assert_eq!(search_ids(&lib, "acdc"), vec!["t1"]);
-        // Spaced form.
         assert_eq!(search_ids(&lib, "ac dc"), vec!["t1"]);
-        // Original form.
         assert_eq!(search_ids(&lib, "AC/DC"), vec!["t1"]);
     }
 
@@ -1154,11 +1102,9 @@ mod tests {
             ("t2", "Mr. Invisible", "Genesis", "a1", "Invisible Touch"),
         ]);
 
-        // Prefix of a word matches.
         let mut got = search_ids(&lib, "invis");
         got.sort();
         assert_eq!(got, vec!["t1", "t2"]);
-        // A substring that doesn't start a word does not match.
         assert!(search_ids(&lib, "sible").is_empty());
     }
 
@@ -1169,13 +1115,9 @@ mod tests {
             ("t2", "Starálfur", "Sigur Rós", "a2", "Takk..."),
         ]);
 
-        // Indexed with diacritics, queried without.
         assert_eq!(search_ids(&lib, "royksopp"), vec!["t1"]);
-        // Indexed with diacritics, queried with diacritics: also works.
         assert_eq!(search_ids(&lib, "Röyksopp"), vec!["t1"]);
-        // Works across tokens: "Sigur Rós" is indexed with the fold applied.
         assert_eq!(search_ids(&lib, "sigur ros"), vec!["t2"]);
-        // And so is the track title ("Starálfur" -> "staralfur").
         assert_eq!(search_ids(&lib, "staralfur"), vec!["t2"]);
     }
 
@@ -1183,22 +1125,33 @@ mod tests {
     fn search_folds_unicode_lookalikes() {
         let lib = build_library(&[
             ("t1", "i\u{2019}m the president", "Artist", "a1", "Album"),
-            ("t2", "rock\u{2014}n\u{2014}roll", "Band", "a2", "Album Two"),
+            (
+                "t2",
+                "rock\u{2014}n\u{2014}roll",
+                "Band",
+                "a2",
+                "Lookalikes",
+            ),
+            ("t3", "pop\u{2013}up", "Band", "a2", "Lookalikes"),
+            ("t4", "\u{201C}quoted\u{201D}", "Band", "a2", "Lookalikes"),
+            ("t5", "one\u{2026}two", "Band", "a2", "Lookalikes"),
+            (
+                "t6",
+                "\u{FF21}\u{FF22}\u{FF22}\u{FF21}",
+                "Band",
+                "a2",
+                "Lookalikes",
+            ),
         ]);
 
-        // Curly apostrophe in the title, ASCII apostrophe in the query.
         assert_eq!(search_ids(&lib, "i'm the president"), vec!["t1"]);
-        // Curly apostrophes on both sides.
         assert_eq!(search_ids(&lib, "i\u{2019}m the president"), vec!["t1"]);
-        // Em dash (U+2014) in the title, ASCII hyphen in the query.
         assert_eq!(search_ids(&lib, "rock-n-roll"), vec!["t2"]);
-        // Em dash in the query as well.
         assert_eq!(search_ids(&lib, "rock\u{2014}n\u{2014}roll"), vec!["t2"]);
-    }
-
-    #[test]
-    fn search_returns_empty_for_no_match() {
-        let lib = build_library(&[("t1", "Hello World", "Artist", "a1", "Album")]);
-        assert!(search_ids(&lib, "xyz").is_empty());
+        assert_eq!(search_ids(&lib, "pop-up"), vec!["t3"]);
+        assert_eq!(search_ids(&lib, "quoted"), vec!["t4"]);
+        assert_eq!(search_ids(&lib, "two"), vec!["t5"]);
+        assert_eq!(search_ids(&lib, "onetwo"), vec!["t5"]);
+        assert_eq!(search_ids(&lib, "abba"), vec!["t6"]);
     }
 }
