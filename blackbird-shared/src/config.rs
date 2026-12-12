@@ -43,7 +43,8 @@ pub fn load_from<T: Default + DeserializeOwned>(path: &Path) -> Result<T, Config
         }
         Err(e) => return Err(ConfigError::new(path, ConfigErrorKind::Read(e))),
     };
-    toml::from_str(&contents).map_err(|e| ConfigError::new(path, ConfigErrorKind::Parse(e)))
+    toml::from_str(&contents)
+        .map_err(|e| ConfigError::new(path, ConfigErrorKind::Parse(Box::new(e))))
 }
 
 /// Serializes `config` to TOML and writes it to [`path()`], creating the
@@ -122,7 +123,7 @@ impl std::error::Error for ConfigError {
             ConfigErrorKind::Read(e)
             | ConfigErrorKind::CreateDir(e)
             | ConfigErrorKind::Write(e) => Some(e),
-            ConfigErrorKind::Parse(e) => Some(e),
+            ConfigErrorKind::Parse(e) => Some(e.as_ref()),
             ConfigErrorKind::Serialize(e) => Some(e),
         }
     }
@@ -134,7 +135,8 @@ pub enum ConfigErrorKind {
     /// The file exists, but couldn't be read.
     Read(std::io::Error),
     /// The file isn't valid TOML, or doesn't match the expected structure.
-    Parse(toml::de::Error),
+    /// Boxed because it is several times larger than the other variants.
+    Parse(Box<toml::de::Error>),
     /// The config couldn't be serialized to TOML.
     Serialize(toml::ser::Error),
     /// The directory containing the file couldn't be created.
