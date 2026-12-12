@@ -680,217 +680,150 @@ fn shuffle_with_seed<T>(slice: &mut [T], seed: u64) {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use blackbird_state::{FetchAllOutput, Group, Track, TrackId};
-    use rustc_hash::FxHashMap;
-    use smol_str::SmolStr;
+    use blackbird_state::TrackId;
 
-    use super::{state::next_seed, *};
-    use crate::{Library, test_support};
+    use super::*;
+    use crate::{Library, test_support::raw_library};
 
-    fn make_track(idx: usize) -> Track {
-        Track {
-            title: SmolStr::new(format!("Track {idx}")),
-            starred: idx.is_multiple_of(3),
-            ..test_support::track(&format!("t{idx}"))
-        }
-    }
-
-    fn make_group(g: usize, track_ids: Vec<TrackId>) -> Arc<Group> {
-        Arc::new(Group {
-            album: SmolStr::new(format!("Album {g}")),
-            artist: SmolStr::new(format!("Artist {g}")),
-            sort_artist: SmolStr::new(format!("Artist {g}")),
-            tracks: track_ids,
-            starred: g.is_multiple_of(2),
-            ..test_support::group(&format!("album{g}"))
-        })
-    }
-
-    /// Creates a minimal library with `n` tracks spread across `group_count` groups.
-    fn make_library(n: usize, group_count: usize) -> Library {
-        let mut library = Library::default();
-        let mut track_map = FxHashMap::default();
-        let mut groups = Vec::new();
-
-        let tracks_per_group = n / group_count.max(1);
-        let mut track_idx = 0;
-
-        for g in 0..group_count {
-            let mut group_tracks = Vec::new();
-            let count = if g == group_count - 1 {
-                n - track_idx
-            } else {
-                tracks_per_group
-            };
-            for _ in 0..count {
-                let track = make_track(track_idx);
-                let tid = track.id.clone();
-                track_map.insert(tid.clone(), track);
-                group_tracks.push(tid);
-                track_idx += 1;
-            }
-            groups.push(make_group(g, group_tracks));
-        }
-
-        library.populate(FetchAllOutput {
-            albums: FxHashMap::default(),
-            track_map,
-            groups,
-            orphaned_track_ids: vec![],
-        });
-        library
-    }
+    /// Three albums by the same artist, so that the library lists them, and
+    /// their tracks, in this order.
+    const ALBUMS: &[(&str, &[&str])] = &[
+        ("a1", &["t1", "t2", "t3"]),
+        ("a2", &["t4", "t5"]),
+        ("a3", &["t6", "t7", "t8"]),
+    ];
 
     const SEEDS: ShuffleSeeds = ShuffleSeeds {
         tracks: 42,
         groups: 99,
     };
 
-    fn make_queue() -> QueueState {
-        let mut q = QueueState::new();
-        q.set_seeds(SEEDS);
-        q
+    /// Builds a library of `albums`, with the tracks and albums whose IDs are
+    /// in `starred` starred.
+    fn library(albums: &[(&str, &[&str])], starred: &[&str]) -> Library {
+        let mut raw = raw_library(albums);
+        for track in raw.tracks.values_mut() {
+            track.starred = starred.contains(&track.id.0.as_str());
+        }
+        for album in raw.albums.values_mut() {
+            album.starred = starred.contains(&album.id.0.as_str());
+        }
+        let mut library = Library::default();
+        library.replace(raw.build(), None);
+        library
     }
 
     fn ids(names: &[&str]) -> Vec<TrackId> {
         names.iter().map(|name| TrackId((*name).into())).collect()
     }
 
+    fn sorted(mut tracks: Vec<TrackId>) -> Vec<TrackId> {
+        tracks.sort();
+        tracks
+    }
+
+    /// Asserts that `ordering` plays whole groups of `library`, each in its
+    /// own track order, and returns the groups in the order they play.
+    fn played_groups(library: &Library, ordering: &[TrackId]) -> Vec<usize> {
+        let mut groups = vec![];
+        let mut rest = ordering;
+        while let Some(first) = rest.first() {
+            let group_index = library.group_index_of(first).unwrap();
+            let tracks = &library.groups[group_index].tracks;
+            assert!(
+                rest.starts_with(tracks),
+                "group {group_index} is not played whole in {ordering:?}"
+            );
+            groups.push(group_index);
+            rest = &rest[tracks.len()..];
+        }
+        groups
+    }
+
     fn queue_of(names: &[&str], current_index: usize) -> QueueState {
-        let mut queue = make_queue();
+        let mut queue = QueueState::new();
         queue.set_order(ids(names), current_index);
         queue
     }
 
     #[test]
-    fn sequential_ordering_matches_library_order() {
-        let library = make_library(5, 1);
-        let queue = make_queue();
-        let ordering =
-            compute_full_ordering(&library, PlaybackMode::Sequential, queue.seeds(), None);
-        assert_eq!(ordering, library.track_ids);
-    }
-
-    #[test]
     fn repeat_one_single_track() {
-        let library = make_library(5, 1);
-        let queue = make_queue();
-        let current = library.track_ids[2].clone();
-        let ordering = compute_full_ordering(
-            &library,
-            PlaybackMode::RepeatOne,
-            queue.seeds(),
-            Some(&current),
-        );
+        let library = library(ALBUMS, &[]);
+        let current = TrackId("t3".into());
+        let ordering =
+            compute_full_ordering(&library, PlaybackMode::RepeatOne, SEEDS, Some(&current));
         assert_eq!(ordering, vec![current]);
     }
 
     #[test]
     fn repeat_one_no_current_track() {
-        let library = make_library(5, 1);
-        let queue = make_queue();
-        let ordering =
-            compute_full_ordering(&library, PlaybackMode::RepeatOne, queue.seeds(), None);
+        let library = library(ALBUMS, &[]);
+        let ordering = compute_full_ordering(&library, PlaybackMode::RepeatOne, SEEDS, None);
         assert!(ordering.is_empty());
+    }
+
+    #[test]
+    fn sequential_plays_the_library_in_order() {
+        let library = library(ALBUMS, &[]);
+        let ordering = compute_full_ordering(&library, PlaybackMode::Sequential, SEEDS, None);
+        assert_eq!(
+            ordering,
+            ids(&["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"])
+        );
     }
 
     #[test]
     fn group_repeat_scoped_to_group() {
-        let library = make_library(6, 2);
-        let queue = make_queue();
-        // Pick a track from the second group.
-        let current = library.track_ids[4].clone();
-        let ordering = compute_full_ordering(
-            &library,
-            PlaybackMode::GroupRepeat,
-            queue.seeds(),
-            Some(&current),
-        );
-        let group_idx = library.group_index_of(&current).unwrap();
-        assert_eq!(ordering, library.groups[group_idx].tracks);
-    }
-
-    #[test]
-    fn shuffle_deterministic_with_same_seed() {
-        let library = make_library(10, 2);
-        let queue = make_queue();
-        let ord1 = compute_full_ordering(&library, PlaybackMode::Shuffle, queue.seeds(), None);
-        let ord2 = compute_full_ordering(&library, PlaybackMode::Shuffle, queue.seeds(), None);
-        assert_eq!(ord1, ord2);
+        let library = library(ALBUMS, &[]);
+        let current = TrackId("t5".into());
+        let ordering =
+            compute_full_ordering(&library, PlaybackMode::GroupRepeat, SEEDS, Some(&current));
+        assert_eq!(ordering, ids(&["t4", "t5"]));
     }
 
     #[test]
     fn shuffle_contains_all_tracks() {
-        let library = make_library(10, 2);
-        let queue = make_queue();
-        let ordering = compute_full_ordering(&library, PlaybackMode::Shuffle, queue.seeds(), None);
-        assert_eq!(ordering.len(), library.track_ids.len());
-        for tid in &library.track_ids {
-            assert!(ordering.contains(tid));
-        }
+        let library = library(ALBUMS, &[]);
+        let ordering = compute_full_ordering(&library, PlaybackMode::Shuffle, SEEDS, None);
+        assert_eq!(sorted(ordering), sorted(library.track_ids.clone()));
     }
 
     #[test]
-    fn liked_shuffle_filters_to_starred() {
-        let library = make_library(10, 2);
-        let queue = make_queue();
-        let ordering =
-            compute_full_ordering(&library, PlaybackMode::LikedShuffle, queue.seeds(), None);
-        for tid in &ordering {
-            assert!(library.track_map[tid].starred);
-        }
-        let expected_count = library
-            .track_ids
-            .iter()
-            .filter(|tid| library.track_map[tid].starred)
-            .count();
-        assert_eq!(ordering.len(), expected_count);
+    fn liked_shuffle_plays_only_liked_tracks() {
+        let library = library(ALBUMS, &["t2", "t5", "t7", "a1"]);
+        let ordering = compute_full_ordering(&library, PlaybackMode::LikedShuffle, SEEDS, None);
+        assert_eq!(sorted(ordering), ids(&["t2", "t5", "t7"]));
     }
 
     #[test]
     fn liked_shuffle_empty_when_none_liked() {
-        let mut library = make_library(5, 1);
-        for track in library.track_map.values_mut() {
-            track.starred = false;
-        }
-        let queue = make_queue();
-        let ordering =
-            compute_full_ordering(&library, PlaybackMode::LikedShuffle, queue.seeds(), None);
+        let library = library(ALBUMS, &["a1"]);
+        let ordering = compute_full_ordering(&library, PlaybackMode::LikedShuffle, SEEDS, None);
         assert!(ordering.is_empty());
     }
 
     #[test]
-    fn group_shuffle_contains_all_tracks() {
-        let library = make_library(10, 3);
-        let queue = make_queue();
-        let ordering =
-            compute_full_ordering(&library, PlaybackMode::GroupShuffle, queue.seeds(), None);
-        assert_eq!(ordering.len(), library.track_ids.len());
-        for tid in &library.track_ids {
-            assert!(ordering.contains(tid));
-        }
+    fn group_shuffle_plays_every_group_whole() {
+        let library = library(ALBUMS, &[]);
+        let ordering = compute_full_ordering(&library, PlaybackMode::GroupShuffle, SEEDS, None);
+        let mut groups = played_groups(&library, &ordering);
+        groups.sort();
+        assert_eq!(groups, [0, 1, 2]);
     }
 
     #[test]
-    fn liked_group_shuffle_filters_to_starred_groups() {
-        let library = make_library(10, 4);
-        let queue = make_queue();
-        let ordering = compute_full_ordering(
-            &library,
-            PlaybackMode::LikedGroupShuffle,
-            queue.seeds(),
-            None,
-        );
-        for tid in &ordering {
-            let group_idx = library.group_index_of(tid).unwrap();
-            assert!(library.groups[group_idx].starred);
-        }
+    fn liked_group_shuffle_plays_only_liked_groups_whole() {
+        let library = library(ALBUMS, &["a1", "a3", "t4"]);
+        let ordering =
+            compute_full_ordering(&library, PlaybackMode::LikedGroupShuffle, SEEDS, None);
+        let mut groups = played_groups(&library, &ordering);
+        groups.sort();
+        assert_eq!(groups, [0, 2]);
     }
 
     #[test]
     fn empty_library_produces_empty_ordering() {
         let library = Library::default();
-        let queue = make_queue();
         for mode in [
             PlaybackMode::Sequential,
             PlaybackMode::Shuffle,
@@ -898,7 +831,7 @@ mod tests {
             PlaybackMode::LikedShuffle,
             PlaybackMode::LikedGroupShuffle,
         ] {
-            let ordering = compute_full_ordering(&library, mode, queue.seeds(), None);
+            let ordering = compute_full_ordering(&library, mode, SEEDS, None);
             assert!(
                 ordering.is_empty(),
                 "mode {mode:?} should produce empty ordering"
@@ -908,18 +841,16 @@ mod tests {
 
     #[test]
     fn single_track_library() {
-        let library = make_library(1, 1);
-        let queue = make_queue();
-        let current = library.track_ids[0].clone();
+        let library = library(&[("a1", &["t1"])], &[]);
+        let current = TrackId("t1".into());
         for mode in [
             PlaybackMode::Sequential,
             PlaybackMode::RepeatOne,
             PlaybackMode::GroupRepeat,
             PlaybackMode::Shuffle,
         ] {
-            let ordering = compute_full_ordering(&library, mode, queue.seeds(), Some(&current));
-            assert_eq!(ordering.len(), 1, "mode {mode:?} with single track");
-            assert_eq!(ordering[0], current);
+            let ordering = compute_full_ordering(&library, mode, SEEDS, Some(&current));
+            assert_eq!(ordering, std::slice::from_ref(&current), "mode {mode:?}");
         }
     }
 
@@ -933,21 +864,19 @@ mod tests {
         assert_eq!(first.previous_index(), Some(2));
         assert!(!first.advance_wraps());
 
-        let empty = make_queue();
+        let empty = QueueState::new();
         assert_eq!(empty.next_index(), None);
         assert_eq!(empty.previous_index(), None);
     }
 
     #[test]
     fn recompute_queue_sets_current_index() {
-        let library = make_library(5, 1);
         let mut st = AppState {
-            library,
+            library: library(ALBUMS, &[]),
             ..AppState::default()
         };
-        st.queue.set_seeds(SEEDS);
+        let target = TrackId("t4".into());
 
-        let target = st.library.track_ids[3].clone();
         recompute_queue_on_state(&mut st, Some(&target));
 
         assert_eq!(st.queue.current(), Some(&target));
@@ -955,24 +884,15 @@ mod tests {
 
     #[test]
     fn out_of_mode_track_prepended_to_queue() {
-        let library = make_library(6, 2);
         let mut st = AppState {
-            library,
+            library: library(ALBUMS, &[]),
             playback_mode: PlaybackMode::LikedGroupShuffle,
             ..AppState::default()
         };
-        st.queue.set_seeds(SEEDS);
+        let playing = TrackId("t1".into());
 
-        // Unstar all groups so LikedGroupShuffle produces an empty ordering.
-        for group in &mut st.library.groups {
-            Arc::make_mut(group).starred = false;
-        }
-
-        // Pretend we're playing a track that won't appear in the filtered ordering.
-        let playing = st.library.track_ids[0].clone();
         recompute_queue_on_state(&mut st, Some(&playing));
 
-        // The playing track should be prepended as the sole entry.
         assert_eq!(st.queue.ordered_tracks(), [playing]);
         assert_eq!(st.queue.current_index(), 0);
     }
@@ -1004,7 +924,7 @@ mod tests {
 
     #[test]
     fn window_of_an_empty_queue_is_empty() {
-        let window = make_queue().window(2);
+        let window = QueueState::new().window(2);
         assert!(window.is_empty());
         assert_eq!(window.current_index(), None);
         assert_eq!(window.current(), None);
@@ -1030,85 +950,10 @@ mod tests {
     }
 
     #[test]
-    fn each_claim_gets_a_fresh_request_id() {
-        let mut queue = make_queue();
-        let first = queue.claim_target(TrackId("a".into()));
-        let second = queue.claim_target(TrackId("a".into()));
-        assert_ne!(first, second);
-        assert!(queue.holds(&TrackId("a".into()), second));
-        assert!(!queue.holds(&TrackId("a".into()), first));
-    }
-
-    #[test]
     fn group_navigation_on_an_empty_queue_finds_nothing() {
         let st = AppState::default();
         assert_eq!(find_next_group_start(&st), None);
         assert_eq!(find_previous_group_start(&st), None);
-    }
-
-    #[test]
-    fn shuffle_changes_with_different_seed() {
-        let library = make_library(20, 3);
-        let mut queue = make_queue();
-        let ord1 = compute_full_ordering(&library, PlaybackMode::Shuffle, queue.seeds(), None);
-        let seeds = queue.seeds();
-        queue.set_seeds(ShuffleSeeds {
-            tracks: next_seed(seeds.tracks),
-            ..seeds
-        });
-        let ord2 = compute_full_ordering(&library, PlaybackMode::Shuffle, queue.seeds(), None);
-        assert_ne!(ord1, ord2);
-    }
-
-    #[test]
-    fn group_shuffle_changes_with_different_seed() {
-        let library = make_library(20, 5);
-        let mut queue = make_queue();
-        let ord1 = compute_full_ordering(&library, PlaybackMode::GroupShuffle, queue.seeds(), None);
-        let seeds = queue.seeds();
-        queue.set_seeds(ShuffleSeeds {
-            groups: next_seed(seeds.groups),
-            ..seeds
-        });
-        let ord2 = compute_full_ordering(&library, PlaybackMode::GroupShuffle, queue.seeds(), None);
-        assert_ne!(ord1, ord2);
-    }
-
-    #[test]
-    fn bump_shuffle_seed_for_mode_rotates_track_seed_for_track_shuffles() {
-        for mode in [PlaybackMode::Shuffle, PlaybackMode::LikedShuffle] {
-            let mut queue = make_queue();
-            let before = queue.seeds();
-            queue.bump_shuffle_seed_for_mode(mode);
-            assert_ne!(queue.seeds().tracks, before.tracks, "mode {mode:?}");
-            assert_eq!(queue.seeds().groups, before.groups, "mode {mode:?}");
-        }
-    }
-
-    #[test]
-    fn bump_shuffle_seed_for_mode_rotates_group_seed_for_group_shuffles() {
-        for mode in [PlaybackMode::GroupShuffle, PlaybackMode::LikedGroupShuffle] {
-            let mut queue = make_queue();
-            let before = queue.seeds();
-            queue.bump_shuffle_seed_for_mode(mode);
-            assert_eq!(queue.seeds().tracks, before.tracks, "mode {mode:?}");
-            assert_ne!(queue.seeds().groups, before.groups, "mode {mode:?}");
-        }
-    }
-
-    #[test]
-    fn bump_shuffle_seed_for_mode_is_noop_for_non_shuffle_modes() {
-        for mode in [
-            PlaybackMode::Sequential,
-            PlaybackMode::RepeatOne,
-            PlaybackMode::GroupRepeat,
-        ] {
-            let mut queue = make_queue();
-            let before = queue.seeds();
-            queue.bump_shuffle_seed_for_mode(mode);
-            assert_eq!(queue.seeds().tracks, before.tracks, "mode {mode:?}");
-            assert_eq!(queue.seeds().groups, before.groups, "mode {mode:?}");
-        }
     }
 
     /// Sets up a state where `track_id` is the current target, being loaded

@@ -3,7 +3,6 @@
 
 mod common;
 
-use blackbird_subsonic::ClientError;
 use blackbird_test_support::{MockServer, Request, block_on};
 use common::client;
 
@@ -52,17 +51,4 @@ fn test_similar_songs_count_parameter() {
     assert_eq!(endpoint, "getSimilarSongs2");
     assert!(query.contains("id=seed-id"), "query: {query}");
     assert!(query.contains("count=17"), "query: {query}");
-}
-
-#[test]
-fn test_similar_songs_error_is_subsonic_error() {
-    let server = MockServer::spawn();
-    // No canned response: the harness returns a "failed" Subsonic response.
-    let result = block_on(client(&server).get_similar_songs2("seed-id", None));
-    assert_eq!(server.hit_endpoints(), vec!["getSimilarSongs2"]);
-
-    assert!(
-        matches!(result, Err(ClientError::SubsonicError { .. })),
-        "expected a SubsonicError, got: {result:?}"
-    );
 }

@@ -48,6 +48,26 @@ fn a_subsonic_error_with_an_http_error_status_is_reported_as_the_subsonic_error(
     );
 }
 
+/// A failed response is reported as the Subsonic error it carries, rather
+/// than as the endpoint's fields missing from it.
+#[test]
+fn a_subsonic_error_is_reported_for_a_json_endpoint() {
+    let server = MockServer::spawn();
+    server.respond_raw(
+        "getSimilarSongs2",
+        "200 OK",
+        "application/json",
+        envelope::error(70, "Song not found").as_bytes(),
+    );
+
+    let error = block_on(client(&server).get_similar_songs2("seed-id", None)).unwrap_err();
+
+    assert!(
+        matches!(&error, ClientError::SubsonicError { code: 70, message: Some(message) } if message == "Song not found"),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn binary_data_is_returned_as_is() {
     let server = MockServer::spawn();

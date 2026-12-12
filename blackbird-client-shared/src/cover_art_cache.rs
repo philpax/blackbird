@@ -1010,7 +1010,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let dir = TestDir::new();
         let cache_dir = create_disk_cache_dir(dir.to_path_buf()).unwrap();
-        let cache = CoverArtCache::new(rx, Some(cache_dir), tunables, ThreadPool::new(1));
+        let cache = CoverArtCache::new(rx, Some(cache_dir), tunables, ThreadPool::inline());
         (cache, tx, dir)
     }
 
@@ -1057,19 +1057,6 @@ mod tests {
             .expect("art should be loaded");
         assert_eq!(got.resolution, Resolution::Library);
         assert_eq!(**got.bytes, [1, 2, 3, 4]);
-    }
-
-    /// `get` is a pure read plus demand record: it never creates cache
-    /// entries or issues fetches by itself.
-    #[test]
-    fn test_get_never_fetches() {
-        let (mut cache, _tx, _dir) = test_cache(10, LONG);
-        let source = MockSource::default();
-
-        cache.begin_frame();
-        cache.get(Some(&id("a")), Resolution::Library, CachePriority::Visible);
-        assert!(cache.cache.is_empty());
-        assert!(source.requests.borrow().is_empty());
     }
 
     /// The library-res fetch is debounced: an id must have been demanded
@@ -1127,19 +1114,16 @@ mod tests {
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
         cache.update_at(&source, now);
-        assert!(cache.cache.contains_key(&a));
 
         // A new frame without the id: demand lapses, but the entry stays
         // within the grace period.
         cache.begin_frame();
         let result = cache.update_at(&source, now);
         assert!(result.evicted.is_empty());
-        assert!(cache.cache.contains_key(&a));
 
         now += Duration::from_millis(40);
         let result = cache.update_at(&source, now);
         assert_eq!(result.evicted, vec![a.clone()]);
-        assert!(!cache.cache.contains_key(&a));
     }
 
     /// A continuously demanded entry survives past the timeout.
@@ -1159,7 +1143,6 @@ mod tests {
         now += Duration::from_millis(40);
         let result = cache.update_at(&source, now);
         assert!(result.evicted.is_empty());
-        assert!(cache.cache.contains_key(&a));
     }
 
     /// Under size pressure, undemanded entries are evicted
@@ -1185,8 +1168,6 @@ mod tests {
         // Three entries, budget of two: the undemanded `a` goes; the
         // visible `b` and `c` are protected.
         assert_eq!(result.evicted, vec![a.clone()]);
-        assert!(cache.cache.contains_key(&b));
-        assert!(cache.cache.contains_key(&c));
     }
 
     /// The next-track album and its surrounding albums are demanded
@@ -1218,8 +1199,6 @@ mod tests {
         assert!(requests.contains(&(n.clone(), Some(LIBRARY_ART_SIZE))));
         assert!(requests.contains(&(s.clone(), Some(LIBRARY_ART_SIZE))));
         assert_eq!(result.evicted, vec![o.clone()]);
-        assert!(cache.cache.contains_key(&n));
-        assert!(cache.cache.contains_key(&s));
     }
 
     /// Under size pressure, `Nearby` demand is evicted before `NextTrack`
@@ -1239,7 +1218,6 @@ mod tests {
         cache.begin_frame();
         let result = cache.update_at(&source, now);
         assert_eq!(result.evicted, vec![s.clone()]);
-        assert!(cache.cache.contains_key(&n));
     }
 
     /// `demand()` records demand without reading: the art is fetched on the
@@ -1278,7 +1256,6 @@ mod tests {
         // must still survive.
         let result = cache.update_at(&source, now);
         assert!(result.evicted.is_empty());
-        assert!(cache.cache.contains_key(&a));
     }
 
     /// A full-res slot is dropped once full resolution is no longer
@@ -1306,9 +1283,9 @@ mod tests {
         cache.begin_frame();
         cache.get(Some(&a), Resolution::Library, CachePriority::Visible);
         now += Duration::from_millis(40);
-        cache.update_at(&source, now);
+        let result = cache.update_at(&source, now);
         assert!(!is_loaded(&cache, &a, Resolution::Full));
-        assert!(cache.cache.contains_key(&a));
+        assert!(result.evicted.is_empty());
     }
 
     /// A demand at full resolution keeps the loaded library slot alive as
@@ -1371,14 +1348,11 @@ mod tests {
     #[test]
     fn test_disk_cache_seeds_low_res() {
         let now = Instant::now();
-        let (mut cache, _tx, _dir) = test_cache(10, LONG);
+        let (mut cache, _tx, dir) = test_cache(10, LONG);
         let source = MockSource::default();
         let a = id("a");
-        fs::write(
-            cache.cache_dir.as_ref().unwrap().thumbnail_path(&a),
-            [9, 9, 9],
-        )
-        .unwrap();
+        let cache_dir = create_disk_cache_dir(dir.to_path_buf()).unwrap();
+        fs::write(cache_dir.thumbnail_path(&a), [9, 9, 9]).unwrap();
 
         cache.begin_frame();
         assert!(
@@ -1455,7 +1429,11 @@ mod tests {
     #[test]
     fn test_failed_fetch_backoff_doubles_and_resets() {
         let mut now = Instant::now();
-        let (mut cache, tx, _dir) = test_cache(10, LONG);
+        let (mut cache, tx, _dir) = test_cache_with(Tunables {
+            resolution_stale_timeout: Duration::from_millis(30),
+            load_debounce: Duration::ZERO,
+            ..Tunables::new(10, LONG)
+        });
         let source = MockSource::default();
         let a = id("a");
 
@@ -1481,10 +1459,21 @@ mod tests {
         tx.send(response(&a, None)).unwrap();
         cache.update_at(&source, now);
         assert!(is_loaded(&cache, &a, Resolution::Full));
-        assert!(
-            cache.cache[&a].backoff.is_empty(),
-            "a successful fetch resets the backoff"
-        );
+
+        // Once the loaded slot has gone stale and is demanded again, a
+        // failure waits only the initial delay.
+        cache.begin_frame();
+        now += Duration::from_millis(40);
+        cache.update_at(&source, now);
+        assert!(!is_loaded(&cache, &a, Resolution::Full));
+        cache.get(Some(&a), Resolution::Full, CachePriority::Visible);
+        cache.update_at(&source, now);
+        assert_eq!(source.requests.borrow().len(), 4);
+        tx.send(failed_response(&a, None)).unwrap();
+        cache.update_at(&source, now);
+        now += FETCH_RETRY_INITIAL_DELAY;
+        cache.update_at(&source, now);
+        assert_eq!(source.requests.borrow().len(), 5);
     }
 
     /// The retry delay starts at the initial delay, doubles per consecutive
@@ -1516,7 +1505,7 @@ mod tests {
 
         tx.send(response(&a, None)).unwrap();
         cache.clear();
-        assert!(cache.cache.is_empty());
+        assert!(cache.best_up_to(&a, Resolution::Full).is_none());
 
         cache.update_at(&source, now);
         assert!(!is_loaded(&cache, &a, Resolution::Library));

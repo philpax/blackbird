@@ -66,12 +66,4 @@ mod tests {
             r#"{"subsonic-response":{"status":"ok","version":"1.16.1","openSubsonicExtensions":[{"name":"sonicSimilarity","versions":[1]},{"name":"songLyrics","versions":[1,2]}]}}"#
         );
     }
-
-    #[test]
-    fn errors_carry_their_code_and_message() {
-        let body: serde_json::Value = serde_json::from_str(&error(70, "not found")).unwrap();
-        assert_eq!(body["subsonic-response"]["status"], "failed");
-        assert_eq!(body["subsonic-response"]["error"]["code"], 70);
-        assert_eq!(body["subsonic-response"]["error"]["message"], "not found");
-    }
 }

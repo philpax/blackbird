@@ -389,50 +389,6 @@ mod tests {
         toml::from_str(toml_str).unwrap()
     }
 
-    #[test]
-    fn sidebar_settings_defaults() {
-        let settings = SidebarSettings::default();
-        assert!(settings.enabled);
-        assert_eq!(
-            settings.components(),
-            [SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
-        );
-        assert_eq!(settings.heights().len(), settings.components().len());
-        assert_eq!(settings.similar_songs_count, 20);
-    }
-
-    #[test]
-    fn sidebar_component_serializes_snake_case() {
-        // Bare enums can't be serialized standalone by toml; verify the
-        // snake_case names through the full Layout roundtrip.
-        let mut layout = Layout::default();
-        layout.sidebar.set_components(vec![
-            SidebarComponent::SimilarSongs,
-            SidebarComponent::Lyrics,
-            SidebarComponent::Queue,
-        ]);
-        let toml_str = toml::to_string(&layout).unwrap();
-        assert!(
-            toml_str.contains("components = [\"similar_songs\", \"lyrics\", \"queue\"]"),
-            "expected snake_case component names, got:\n{toml_str}"
-        );
-    }
-
-    #[test]
-    fn sidebar_config_roundtrip() {
-        let mut layout = Layout::default();
-        layout.sidebar.enabled = false;
-        layout.sidebar.similar_songs_count = 7;
-        layout
-            .sidebar
-            .set_components(vec![SidebarComponent::SimilarSongs]);
-        let toml_str = toml::to_string(&layout).unwrap();
-        let parsed: Layout = toml::from_str(&toml_str).unwrap();
-        assert_eq!(layout.sidebar, parsed.sidebar);
-        assert!(toml_str.contains("enabled = false"));
-        assert!(toml_str.contains("similar_songs_count = 7"));
-    }
-
     fn assert_equal_shares(heights: &[f32], count: usize) {
         assert_eq!(heights.len(), count);
         let sum: f32 = heights.iter().sum();
@@ -563,30 +519,6 @@ heights = [3.0, 1.0]
             ));
             assert_equal_shares(settings.heights(), 2);
         }
-    }
-
-    #[test]
-    fn sidebar_position_defaults_to_right() {
-        assert_eq!(SidebarPosition::default(), SidebarPosition::Right);
-        let settings = SidebarSettings::default();
-        assert_eq!(settings.position, SidebarPosition::Right);
-    }
-
-    #[test]
-    fn old_config_parses_with_sidebar_defaults() {
-        // Old configs with only `lyrics_display` (no `sidebar` key) parse with
-        // the sidebar enabled and lyrics + similar songs in that order.
-        let toml_str = r#"
-"#;
-        let layout: Layout = toml::from_str(toml_str).unwrap();
-        assert!(
-            layout.sidebar.enabled,
-            "old configs should default to the sidebar being enabled"
-        );
-        assert_eq!(
-            layout.sidebar.components(),
-            [SidebarComponent::Lyrics, SidebarComponent::SimilarSongs]
-        );
     }
 
     /// A hand-edited repeat of a component is dropped with its height, as

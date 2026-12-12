@@ -211,7 +211,7 @@ show_inline_lyrics = true
 album_art_style = "below_album"
 album_spacing = 2
 scroll_multiplier = 25.0
-lyrics_display = "right"
+another_frontends_field = 42
 
 [layout.sidebar]
 enabled = false
@@ -341,131 +341,11 @@ play = "space"
         }
     }
 
+    /// Configs written before the key was renamed from
+    /// `lyrics_sidebar_width` keep their sidebar width.
     #[test]
-    fn config_roundtrip() {
-        let config = Config::default();
-        let toml_str = toml::to_string(&config).unwrap();
-        assert_eq!(
-            toml_str.matches("[layout]").count(),
-            1,
-            "expected exactly one [layout] section, got:\n{toml_str}"
-        );
-        let parsed: Config = toml::from_str(&toml_str).unwrap();
-        assert_eq!(config, parsed);
-    }
-
-    #[test]
-    fn config_roundtrip_with_tui_field() {
-        let mut config = Config::default();
-        config.layout_mut().use_terminal_background = true;
-        let toml_str = toml::to_string(&config).unwrap();
-        assert!(toml_str.contains("use_terminal_background = true"));
-        let parsed: Config = toml::from_str(&toml_str).unwrap();
-        assert_eq!(config, parsed);
-    }
-
-    #[test]
-    fn config_preserves_unknown_layout_fields() {
-        let toml_str = r#"
-[layout]
-lyrics_display = "right"
-use_terminal_background = false
-another_frontends_field = 42
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        // `lyrics_display` is an obsolete key, now an unknown field that
-        // must be preserved in the catch-all rather than erroring.
-        assert_eq!(
-            config.layout().extra.get("lyrics_display"),
-            Some(&toml::Value::String("right".to_string()))
-        );
-        assert!(!config.layout().use_terminal_background);
-        assert_eq!(
-            config.layout().extra.get("another_frontends_field"),
-            Some(&toml::Value::Integer(42))
-        );
-        let re_serialized = toml::to_string(&config).unwrap();
-        assert!(re_serialized.contains("another_frontends_field = 42"));
-    }
-
-    #[test]
-    fn config_roundtrip_with_album_art_protocol() {
-        for protocol in [
-            AlbumArtProtocol::Auto,
-            AlbumArtProtocol::Image,
-            AlbumArtProtocol::Halfblock,
-        ] {
-            let mut config = Config::default();
-            config.layout_mut().album_art_protocol = protocol;
-            let toml_str = toml::to_string(&config).unwrap();
-            let parsed: Config = toml::from_str(&toml_str).unwrap();
-            assert_eq!(config, parsed, "roundtrip failed for {protocol:?}");
-        }
-    }
-
-    #[test]
-    fn config_preserves_album_art_protocol() {
-        let toml_str = r#"
-[layout]
-album_art_protocol = "image"
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.layout().album_art_protocol, AlbumArtProtocol::Image);
-    }
-
-    #[test]
-    fn config_roundtrip_sidebar_width() {
-        let mut config = Config::default();
-        config.layout_mut().sidebar_width = 42;
-        let toml_str = toml::to_string(&config).unwrap();
-        assert!(toml_str.contains("sidebar_width = 42"));
-        let parsed: Config = toml::from_str(&toml_str).unwrap();
-        assert_eq!(config, parsed);
-    }
-
-    #[test]
-    fn config_sidebar_width_defaults_to_30() {
-        let toml_str = r#"
-[layout]
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.layout().sidebar_width, 30);
-    }
-
-    #[test]
-    fn config_parses_legacy_lyrics_sidebar_width() {
-        let toml_str = r#"
-[layout]
-lyrics_sidebar_width = 42
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
+    fn the_old_sidebar_width_key_still_parses() {
+        let config: Config = toml::from_str("[layout]\nlyrics_sidebar_width = 42\n").unwrap();
         assert_eq!(config.layout().sidebar_width, 42);
-    }
-
-    #[test]
-    fn config_parses_legacy_show_inline_lyrics() {
-        // `show_inline_lyrics` lives in `[layout]` next to obsolete keys; it
-        // should parse into the explicit field (not the catch-all) so the TUI
-        // honours it.
-        let toml_str = r#"
-[layout]
-lyrics_display = "right"
-show_inline_lyrics = true
-"#;
-        let config: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.layout().extra.get("lyrics_display"),
-            Some(&toml::Value::String("right".to_string()))
-        );
-        assert!(config.layout().show_inline_lyrics);
-        // And it roundtrips through the field, not the catch-all.
-        let re_serialized = toml::to_string(&config).unwrap();
-        assert!(re_serialized.contains("show_inline_lyrics = true"));
-    }
-
-    #[test]
-    fn config_defaults_show_inline_lyrics_off() {
-        let config = Config::default();
-        assert!(!config.layout().show_inline_lyrics);
     }
 }

@@ -31,7 +31,8 @@ image = { workspace = true }
 signal-hook = { workspace = true }
 
 [dev-dependencies]
+blackbird-client-shared = { path = "../blackbird-client-shared", features = ["test-support"] }
 blackbird-core = { path = "../blackbird-core", default-features = false, features = ["test-support"] }
 blackbird-test-support = { path = "../blackbird-test-support" }
-pretty_assertions = { workspace = true }
+insta = { workspace = true }
 

@@ -197,7 +197,7 @@ mod tests {
 
     /// An event with only fields renders them without a leading space.
     #[test]
-    fn fields_without_a_message() {
+    fn fields_without_a_message_have_no_leading_space() {
         let entries = capture(|| tracing::info!(count = 2));
         assert_eq!(entries[0].message, "count=2");
     }

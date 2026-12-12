@@ -819,19 +819,6 @@ mod tests {
         ui::loading,
     };
 
-    /// Sets whether the library reports itself as fully loaded, which is what
-    /// selects the animated loading screen over the track list.
-    fn set_loaded(app: &mut App, loaded: bool) {
-        app.logic.set_library_loaded(loaded);
-    }
-
-    /// Renders one frame the way the event loop does, and reports whether the
-    /// frame asked to be animated again.
-    fn render_frame(app: &mut TestApp) -> Option<Duration> {
-        app.render(80, 24);
-        app.animations.from_render
-    }
-
     #[test]
     fn frame_interval_is_the_tick_rate_when_nothing_animates() {
         let mut app = test_app();
@@ -868,40 +855,39 @@ mod tests {
     #[test]
     fn each_producer_only_clears_its_own_request() {
         let mut app = test_app();
+        app.config.general.tick_rate_ms = 100;
         app.request_tick_animation(SMOOTH_FRAME_INTERVAL);
 
-        // A render leaves the tick-side request standing.
         app.render(80, 24);
-        assert_eq!(app.animations.interval(), Some(SMOOTH_FRAME_INTERVAL));
+        assert_eq!(app.frame_interval(), SMOOTH_FRAME_INTERVAL);
 
-        // A tick with nothing animating drops it.
         app.tick();
-        assert_eq!(app.animations.interval(), None);
+        assert_eq!(app.frame_interval(), Duration::from_millis(100));
     }
 
+    /// Drawing the loading screen requests the next frame, which keeps it
+    /// animating while the library loads and nothing else changes; once the
+    /// library has loaded, the request stops and the UI settles.
     #[test]
     fn the_loading_screen_sustains_its_own_animation() {
         let mut app = test_app();
-        // The test server never responds, so the initial fetch can't report
-        // an error that the library area would draw instead of the loading
-        // screen.
-        assert!(app.logic.library_load_error().is_none());
+        app.config.general.tick_rate_ms = 1000;
+        app.logic.set_library_loaded(false);
 
-        set_loaded(&mut app, false);
-
-        // Drawing the loading screen requests the next frame, which is what
-        // keeps it animating while the library loads and nothing else changes.
-        assert_eq!(render_frame(&mut app), Some(loading::FRAME_INTERVAL));
+        app.render(80, 24);
+        assert_eq!(app.frame_interval(), loading::FRAME_INTERVAL);
         assert!(app.needs_redraw);
 
-        // Once the library has loaded, the request stops and the UI settles.
-        set_loaded(&mut app, true);
-        assert_eq!(render_frame(&mut app), None);
+        app.logic.set_library_loaded(true);
+        app.render(80, 24);
+        assert_eq!(app.frame_interval(), Duration::from_secs(1));
         assert!(!app.needs_redraw);
     }
 
+    /// Errors reported by the logic are logged under the error target, as
+    /// warnings for failures of background work and as errors otherwise.
     #[test]
-    fn reported_errors_appear_in_the_log_panel() {
+    fn reported_errors_are_logged_at_their_severity() {
         let mut app = test_app();
         let (error_tx, error_rx) = mpsc::channel();
         app.channels.error_rx = error_rx;

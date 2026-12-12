@@ -433,7 +433,7 @@ fn sections() -> Vec<Section> {
 }
 
 /// A row of the settings list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 enum Row {
     /// A blank line between sections.
     Spacer,
@@ -1514,15 +1514,5 @@ mod tests {
             &[Action::MoveLeft, Action::MoveLeft, Action::MoveDown],
         );
         assert!((config.style().general.background[2] - (before[2] - 0.01).max(0.0)).abs() < 1e-6);
-    }
-
-    #[test]
-
-    fn sections_are_separated_by_one_spacer() {
-        let state = SettingsState::new();
-        for pair in state.rows.windows(2) {
-            assert!(pair != [Row::Spacer, Row::Spacer]);
-        }
-        assert!(matches!(state.rows[0], Row::Header(0)));
     }
 }

@@ -333,7 +333,7 @@ mod tests {
         ];
         let (allocs, padding) = allocate_segments(&segments, 50);
         assert_eq!(allocs, vec![10, 3, 12]);
-        assert_eq!(padding, 50 - (10 + 3 + 1 + 12));
+        assert_eq!(padding, 24);
     }
 
     #[test]

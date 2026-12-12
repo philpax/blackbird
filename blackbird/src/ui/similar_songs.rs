@@ -159,7 +159,7 @@ mod tests {
     use blackbird_core::test_support::track;
 
     use super::*;
-    use crate::test_support::{screen_text, test_app};
+    use crate::test_support::{TestApp, screen_text, test_app};
 
     fn data(track_id: &str, similar: &[&str]) -> bc::SimilarSongsData {
         bc::SimilarSongsData {
@@ -168,41 +168,67 @@ mod tests {
         }
     }
 
+    /// An app playing "current", with a wide sidebar of the similar songs
+    /// alone.
+    fn app_showing_similar_songs() -> TestApp {
+        let mut app = test_app();
+        app.logic
+            .set_playing(TrackId("current".into()), Duration::ZERO);
+        let sidebar = app.config.sidebar_mut();
+        sidebar.enabled = true;
+        sidebar.set_components(vec![SidebarComponent::SimilarSongs]);
+        app.config.layout_mut().sidebar_width = 60;
+        app
+    }
+
+    fn screen(app: &mut TestApp) -> String {
+        screen_text(&app.render(120, 20))
+    }
+
+    /// The results of a fetch are drawn only if they are for the track
+    /// fetched for, and are dropped when the next track starts.
     #[test]
     fn similar_songs_are_kept_until_the_next_track() {
-        let app = test_app();
-        let mut view = SimilarSongsView::default();
-        view.on_fetch_started(&TrackId("current".into()));
-        assert!(matches!(view.results, Results::Loading(_)));
-        // A response for an earlier track is ignored.
-        view.on_loaded(&data("earlier", &["a", "b"]));
-        assert!(matches!(view.results, Results::Loading(_)));
-        view.on_loaded(&data("current", &["a"]));
-        assert_eq!(view.track_id(), Some(&TrackId("current".into())));
-        assert_eq!(view.results.tracks().len(), 1);
+        const LOADING: &str = "Loading similar songs...";
+        let mut app = app_showing_similar_songs();
+        let current = TrackId("current".into());
+        app.sidebar.similar_songs.on_fetch_started(&current);
+        assert!(screen(&mut app).contains(LOADING));
 
-        view.on_track_started(&app.logic);
-        assert_eq!(view.track_id(), None);
-        assert!(view.results.tracks().is_empty());
+        app.sidebar
+            .similar_songs
+            .on_loaded(&data("earlier", &["stale"]));
+        assert_eq!(app.sidebar.similar_songs.track_id(), Some(&current));
+        let shown = screen(&mut app);
+        assert!(shown.contains(LOADING), "{shown}");
+        assert!(!shown.contains("Track stale"), "{shown}");
+
+        app.sidebar
+            .similar_songs
+            .on_loaded(&data("current", &["a"]));
+        let shown = screen(&mut app);
+        assert!(shown.contains("Track a"), "{shown}");
+
+        let inner = &mut *app;
+        inner.sidebar.similar_songs.on_track_started(&inner.logic);
+        let shown = screen(&mut app);
+        assert!(shown.contains(LOADING), "{shown}");
+        assert!(!shown.contains("Track a"), "{shown}");
     }
 
     /// Suggestions the library doesn't have are drawn with their own
     /// details, not their IDs.
     #[test]
     fn suggestions_outside_the_library_are_drawn() {
-        let mut app = test_app();
-        let current = TrackId("current".into());
-        app.logic.set_playing(current.clone(), Duration::ZERO);
-        let sidebar = app.config.sidebar_mut();
-        sidebar.enabled = true;
-        sidebar.set_components(vec![SidebarComponent::SimilarSongs]);
-        app.sidebar.similar_songs.on_fetch_started(&current);
+        let mut app = app_showing_similar_songs();
+        app.sidebar
+            .similar_songs
+            .on_fetch_started(&TrackId("current".into()));
         app.sidebar
             .similar_songs
             .on_loaded(&data("current", &["elsewhere"]));
 
-        app.config.layout_mut().sidebar_width = 60;
-        let screen = screen_text(&app.render(120, 20));
+        let screen = screen(&mut app);
         assert!(screen.contains("Track elsewhere"), "{screen}");
         assert!(!screen.contains("[elsewhere]"), "{screen}");
     }

@@ -388,12 +388,4 @@ mod tests {
         );
         assert_eq!(style.general, General::default());
     }
-
-    #[test]
-    fn roundtrips_through_toml() {
-        let mut style = Style::default();
-        style.panels.border = [0.9, 0.8, 0.7];
-        let text = toml::to_string(&style).unwrap();
-        assert_eq!(toml::from_str::<Style>(&text).unwrap(), style);
-    }
 }

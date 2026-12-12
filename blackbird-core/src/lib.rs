@@ -1140,26 +1140,13 @@ mod tests {
         }
     }
 
-    /// Builds a `Logic` whose initial fetch is stale from the start, so that
-    /// it never touches the state, against a server that never responds (so
-    /// that requests stay in flight). The returned `Quiet` must be kept alive
-    /// for the duration of the test.
+    /// Builds a `Logic` against a server that never responds, so that its
+    /// initial fetch never gets past `ping` to touch the state, and requests
+    /// stay in flight. The returned `Quiet` must be kept alive for the
+    /// duration of the test.
     fn quiet_logic() -> (Logic, Quiet) {
         let server = MockServer::never_responding();
-        let (mut logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
-        // A fresh session for the same server, whose initial fetch never ran.
-        logic.session = Session::new(
-            Server {
-                base_url: server.base_url().to_string(),
-                ..LogicArgs::for_test(server.base_url()).server
-            },
-            None,
-            logic.state.clone(),
-            logic.errors.clone(),
-        );
-        // Anything the initial fetch did before it went stale is undone; it
-        // can't write again once its session has been retired.
-        *logic.write_state() = AppState::default();
+        let (logic, receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         (
             logic,
             Quiet {
@@ -1483,35 +1470,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_similar_endpoint_selection_by_capability() {
-        let advertising = |names: &[&str]| {
-            let extensions = ServerExtensions::default();
-            extensions.set(names.iter().map(|name| extension(name)).collect());
-            extensions
-        };
-
-        assert_eq!(
-            similar_endpoint_for(&ServerExtensions::default()),
-            SimilarEndpoint::SimilarSongs
-        );
-
-        assert_eq!(
-            similar_endpoint_for(&advertising(&[])),
-            SimilarEndpoint::SimilarSongs
-        );
-
-        assert_eq!(
-            similar_endpoint_for(&advertising(&["lyrics", "artwork"])),
-            SimilarEndpoint::SimilarSongs
-        );
-
-        assert_eq!(
-            similar_endpoint_for(&advertising(&["lyrics", SONIC_SIMILARITY_EXTENSION])),
-            SimilarEndpoint::SonicSimilarTracks
-        );
-    }
-
     /// Builds a `Logic` against a mock server that answers only `endpoint`,
     /// with `fields`, and injects the given extensions into its state. The
     /// initial fetch fails at `ping`, which isn't stubbed, so it never
@@ -1533,35 +1491,34 @@ mod tests {
     }
 
     #[test]
-    fn test_request_similar_songs_dispatches_to_advertised_endpoint() {
-        let (logic, rx, server) = logic_with_extensions(
-            vec![extension("sonicSimilarity")],
+    fn similar_songs_come_from_sonic_similarity_when_the_server_advertises_it() {
+        let (logic, rx, _server) = logic_with_extensions(
+            vec![
+                extension("songLyrics"),
+                extension(SONIC_SIMILARITY_EXTENSION),
+            ],
             "getSonicSimilarTracks",
-            r#""sonicSimilarTracks":{"track":[]}"#,
+            r#""sonicSimilarTracks":{"track":[{"id":"sonic","isDir":false,"title":"Sonic"}]}"#,
         );
         logic.request_similar_songs(&TrackId("seed".into()), 5);
         let delivered = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(5))
             .expect("similar-songs delivery should arrive");
-        assert_eq!(delivered.similar.len(), 0);
-        let hits = server.hit_endpoints();
-        assert!(
-            hits.iter().any(|e| e == "getSonicSimilarTracks"),
-            "expected getSonicSimilarTracks to be hit, got {hits:?}"
-        );
+        let ids: Vec<&str> = delivered.similar.iter().map(|t| t.id.0.as_str()).collect();
+        assert_eq!(ids, ["sonic"]);
     }
 
     #[test]
-    fn test_request_similar_songs_falls_back_without_extension() {
+    fn similar_songs_fall_back_to_get_similar_songs_without_sonic_similarity() {
         // `getSimilarSongs` takes the song's ID, rather than the artist's.
         let (logic, rx, server) = logic_with_extensions(
-            vec![],
+            vec![extension("songLyrics")],
             "getSimilarSongs",
             r#""similarSongs":{"song":[{"id":"song","isDir":false,"title":"Song"},{"id":"dir","isDir":true,"title":"Folder"}]}"#,
         );
         logic.request_similar_songs(&TrackId("seed".into()), 5);
         let delivered = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(5))
             .expect("similar-songs delivery should arrive");
         // Directories are left out.
         let ids: Vec<&str> = delivered.similar.iter().map(|t| t.id.0.as_str()).collect();
@@ -1594,6 +1551,39 @@ mod tests {
             .try_iter()
             .any(|e| matches!(e, LogicError::SimilarSongsFetchFailed { track, .. } if track.id.0 == "seed"));
         assert!(reported);
+    }
+
+    /// Entering a shuffle mode plays a fresh permutation, rather than the one
+    /// left from the last time it was entered, while choosing the mode that is
+    /// already set keeps the order.
+    #[test]
+    fn entering_a_shuffle_mode_reshuffles_the_queue() {
+        let (logic, _quiet) = quiet_logic();
+        // Enough albums and tracks that a fresh permutation is all but
+        // certain to differ.
+        logic.replace_library(raw_library(&[
+            ("a0", &["t00", "t01"]),
+            ("a1", &["t10", "t11"]),
+            ("a2", &["t20", "t21"]),
+            ("a3", &["t30", "t31"]),
+            ("a4", &["t40", "t41"]),
+            ("a5", &["t50", "t51"]),
+            ("a6", &["t60", "t61"]),
+            ("a7", &["t70", "t71"]),
+            ("a8", &["t80", "t81"]),
+            ("a9", &["t90", "t91"]),
+        ]));
+        let order = || logic.read_state().queue.ordered_tracks().to_vec();
+
+        for mode in [PlaybackMode::Shuffle, PlaybackMode::GroupShuffle] {
+            logic.set_playback_mode(mode);
+            let first = order();
+            logic.set_playback_mode(mode);
+            assert_eq!(order(), first, "{mode:?} chosen again");
+            logic.set_playback_mode(PlaybackMode::Sequential);
+            logic.set_playback_mode(mode);
+            assert_ne!(order(), first, "{mode:?} entered again");
+        }
     }
 
     #[test]

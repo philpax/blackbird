@@ -221,6 +221,8 @@ fn create_hidden_window() -> Option<*mut std::ffi::c_void> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use souvlaki::MediaPosition;
 
     use super::*;
@@ -229,7 +231,7 @@ mod tests {
     /// paused doesn't tell the system that playback resumed.
     #[test]
     fn a_position_is_reported_under_the_playback_state() {
-        let position = Some(MediaPosition(std::time::Duration::from_secs(3)));
+        let position = Some(MediaPosition(Duration::from_secs(3)));
         assert!(matches!(
             playback(PlaybackState::Paused, position),
             MediaPlayback::Paused { progress: Some(_) }

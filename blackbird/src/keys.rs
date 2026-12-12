@@ -756,6 +756,28 @@ mod tests {
         KeyContext::QuitConfirm,
     ];
 
+    /// Fails to compile when a context is added, until it is added to
+    /// [`CONTEXTS`] too.
+    const _: fn(KeyContext) = |context| match context {
+        KeyContext::Library
+        | KeyContext::Search
+        | KeyContext::Sidebar
+        | KeyContext::Logs
+        | KeyContext::Queue
+        | KeyContext::Settings(
+            SettingsEditMode::Navigating
+            | SettingsEditMode::TextEdit
+            | SettingsEditMode::HsvEdit
+            | SettingsEditMode::ComponentList {
+                armed: false | true,
+            },
+        )
+        | KeyContext::Volume
+        | KeyContext::PlaybackModeDropdown
+        | KeyContext::AlbumArtOverlay
+        | KeyContext::QuitConfirm => {}
+    };
+
     fn press(key: Key) -> KeyEvent {
         KeyEvent::new(key.code, key.modifiers)
     }
@@ -911,12 +933,27 @@ mod tests {
         }
     }
 
+    /// A label names the modifiers to hold, except Shift on a character,
+    /// whose case already shows it.
     #[test]
-    fn derived_prompts_show_their_keys() {
-        assert_eq!(settings_key(), "i");
-        assert_eq!(quit_prompt(), "Quit? y/n");
-        assert_eq!(KEY_GOTO_SELECTED.label(), "shift+enter");
-        assert_eq!(KEY_CLEAR_LINE.label(), "ctrl+u");
-        assert_eq!(KEY_NEXT_GROUP.label(), "N");
+    fn labels_name_the_keys_to_press() {
+        let cases = [
+            (Key::char('q'), "q"),
+            (Key::char(' '), "space"),
+            (Key::new(KeyCode::PageDown), "page down"),
+            (Key::char('N').with(KeyModifiers::SHIFT), "N"),
+            (
+                Key::new(KeyCode::Enter).with(KeyModifiers::SHIFT),
+                "shift+enter",
+            ),
+            (Key::char('u').with(KeyModifiers::CONTROL), "ctrl+u"),
+            (
+                Key::new(KeyCode::Right).with(KeyModifiers::CONTROL | KeyModifiers::ALT),
+                "ctrl+alt+right",
+            ),
+        ];
+        for (key, label) in cases {
+            assert_eq!(key.label(), label, "{key:?}");
+        }
     }
 }

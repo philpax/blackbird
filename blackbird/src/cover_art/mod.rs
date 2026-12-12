@@ -127,7 +127,16 @@ impl CoverArtCache {
     /// Creates a cache that keeps its on-disk thumbnails in `cache_dir`, or
     /// only in memory without one.
     pub fn new(cover_art_loaded_rx: Receiver<CoverArt>, cache_dir: Option<DiskCacheDir>) -> Self {
-        let pool = ThreadPool::new(POOL_SIZE);
+        Self::with_pool(cover_art_loaded_rx, cache_dir, ThreadPool::new(POOL_SIZE))
+    }
+
+    /// Like [`Self::new`], running the disk writes and the artifact computes
+    /// on `pool`.
+    pub(crate) fn with_pool(
+        cover_art_loaded_rx: Receiver<CoverArt>,
+        cache_dir: Option<DiskCacheDir>,
+        pool: ThreadPool,
+    ) -> Self {
         Self {
             inner: cover_art_cache::CoverArtCache::new(
                 cover_art_loaded_rx,
@@ -598,188 +607,116 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, slice, sync::mpsc, thread, time::Instant};
+    use std::{
+        fs,
+        sync::mpsc::{self, Sender},
+    };
 
     use blackbird_core::LogicArgs;
     use blackbird_test_support::{MockServer, TestDir};
 
     use super::{test_support::red_png, *};
 
-    fn key(name: &str) -> ProtocolKey {
-        (CoverArtId(name.into()), 4, 4)
+    /// A cache that computes its artifacts inline, with the sender of its
+    /// incoming art.
+    fn inline_cache(cache_dir: Option<DiskCacheDir>) -> (CoverArtCache, Sender<CoverArt>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            CoverArtCache::with_pool(rx, cache_dir, ThreadPool::inline()),
+            tx,
+        )
     }
 
-    /// Ids are allocated once per key, are stable across repeated lookups,
-    /// start at 1 (never 0), and increase monotonically for new keys.
-    #[test]
-    fn test_alloc_id_stable_and_monotonic() {
-        let mut ids = HashMap::new();
-        let mut next = 0;
-        let (a, b) = (key("a"), key("b"));
-
-        assert_eq!(alloc_id(&mut ids, &mut next, &a), 1);
-        assert_eq!(alloc_id(&mut ids, &mut next, &b), 2);
-        // The same key keeps its id and allocates nothing new.
-        assert_eq!(alloc_id(&mut ids, &mut next, &a), 1);
-        assert_eq!(next, 2);
-    }
-
-    /// Forgetting a protocol queues a delete for its image id, removes the
-    /// id from the map, and skips keys that were never assigned an id.
-    #[test]
-    fn test_forget_protocol_images() {
-        let mut ids = HashMap::new();
-        let mut next = 0;
-        let k = key("a");
-        let image_id = alloc_id(&mut ids, &mut next, &k);
-
-        let mut pending = String::new();
-        forget_protocol_images(&mut pending, &mut ids, false, slice::from_ref(&k));
-        assert!(pending.contains(&format!("i={image_id}")));
-        assert!(pending.contains("a=d,d=I"));
-        assert!(!ids.contains_key(&k), "the id is released on delete");
-
-        // A key with no assigned id produces no delete sequence.
-        let mut pending = String::new();
-        forget_protocol_images(&mut pending, &mut ids, false, &[key("never-rendered")]);
-        assert!(pending.is_empty());
-    }
-
-    /// A picker for kitty, the protocol whose terminal images are managed.
-    fn kitty_picker() -> Picker {
+    /// A picker for `protocol_type`.
+    fn picker(protocol_type: ProtocolType) -> Picker {
         let mut picker = Picker::halfblocks();
-        picker.set_protocol_type(ProtocolType::Kitty);
+        picker.set_protocol_type(protocol_type);
         picker
     }
 
-    /// Looks up `keys` in `set` through `picker`, with no source data.
-    fn draw_keys<P: ProtocolKind>(
-        set: &mut ProtocolSet<P>,
-        picker: &Picker,
-        next_image_id: &mut u32,
-        keys: &[&ProtocolKey],
-    ) {
-        let pool = ThreadPool::new(1);
-        for key in keys {
-            set.get(
-                &pool,
-                picker.clone(),
-                next_image_id,
-                (*key).clone(),
-                Resolution::Library,
-                None,
-            );
+    /// Draws a frame of the fixed-size and sliced protocols of `ids`, then
+    /// updates the cache as the event loop does after a frame.
+    fn draw_frame(cache: &mut CoverArtCache, logic: &Logic, ids: &[&CoverArtId]) {
+        cache.begin_frame();
+        for id in ids {
+            cache.protocol(Some(id), Resolution::Library, Size::new(2, 2));
+            cache.sliced_protocol(Some(id), Size::new(2, 2));
         }
+        cache.update(logic);
     }
 
-    /// A protocol drawn in the most recent frame survives
-    /// [`ProtocolSet::evict_undrawn`]; one that wasn't drawn is evicted and
-    /// its terminal image deleted. Evicting the art deletes the rest.
+    fn deletes(image_ids: &[u32]) -> String {
+        image_ids
+            .iter()
+            .map(|image_id| delete_image_sequence(*image_id, false))
+            .collect()
+    }
+
+    /// Protocols drawn in the most recent frame keep their kitty images; the
+    /// images of those that weren't are deleted, once each. Ids start at 1,
+    /// as kitty doesn't accept 0, and a protocol keeps its id from frame to
+    /// frame.
     #[test]
-    fn test_protocol_set_evicts_undrawn_protocols() {
-        let picker = kitty_picker();
-        let mut set = ProtocolSet::<Protocol>::new("test protocol");
-        let mut next_image_id = 0;
-        let (drawn, undrawn) = (key("drawn"), key("undrawn"));
-        draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn, &undrawn]);
-        let undrawn_id = set.ids[&undrawn];
+    fn undrawn_protocols_delete_their_kitty_images() {
+        let server = MockServer::never_responding();
+        let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
+        let (mut cache, _tx) = inline_cache(None);
+        cache.set_picker(Some(picker(ProtocolType::Kitty)));
+        let (kept, dropped) = (CoverArtId("kept".into()), CoverArtId("dropped".into()));
 
-        set.begin_frame();
-        draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn]);
-        let mut pending = String::new();
-        set.evict_undrawn(&mut pending, false);
-        assert!(pending.contains(&format!("i={undrawn_id}")));
-        assert!(!set.ids.contains_key(&undrawn));
+        draw_frame(&mut cache, &logic, &[&kept, &dropped]);
+        draw_frame(&mut cache, &logic, &[&kept, &dropped]);
+        assert_eq!(cache.take_pending_deletes(), None);
 
-        let drawn_id = set.ids[&drawn];
-        let mut pending = String::new();
-        set.evict_art(&drawn.0, &mut pending, false);
-        assert!(pending.contains(&format!("i={drawn_id}")));
-        assert!(set.ids.is_empty());
+        draw_frame(&mut cache, &logic, &[&kept]);
+        assert_eq!(cache.take_pending_deletes(), Some(deletes(&[3, 4])));
+
+        draw_frame(&mut cache, &logic, &[]);
+        assert_eq!(cache.take_pending_deletes(), Some(deletes(&[1, 2])));
+        draw_frame(&mut cache, &logic, &[]);
+        assert_eq!(cache.take_pending_deletes(), None);
     }
 
-    /// Protocols other than kitty are assigned no image ids, so evicting them
+    /// Protocols other than kitty keep no terminal images, so dropping them
     /// writes no kitty deletions to a terminal that doesn't speak kitty.
     #[test]
-    fn test_non_kitty_protocols_queue_no_deletes() {
+    fn non_kitty_protocols_queue_no_deletes() {
+        let server = MockServer::never_responding();
+        let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         for protocol_type in [
             ProtocolType::Halfblocks,
             ProtocolType::Sixel,
             ProtocolType::Iterm2,
         ] {
-            let mut picker = Picker::halfblocks();
-            picker.set_protocol_type(protocol_type);
-            let mut set = ProtocolSet::<SlicedProtocol>::new("test protocol");
-            let mut next_image_id = 0;
-            let (drawn, undrawn) = (key("drawn"), key("undrawn"));
-            draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn, &undrawn]);
-            assert!(set.ids.is_empty(), "{protocol_type:?} has no image ids");
-            assert_eq!(next_image_id, 0);
-
-            set.begin_frame();
-            draw_keys(&mut set, &picker, &mut next_image_id, &[&drawn]);
-            let mut pending = String::new();
-            set.evict_undrawn(&mut pending, false);
-            set.evict_art(&drawn.0, &mut pending, false);
-            set.clear(&mut pending, false);
-            assert!(pending.is_empty(), "{protocol_type:?} queued {pending:?}");
+            let (mut cache, _tx) = inline_cache(None);
+            cache.set_picker(Some(picker(protocol_type)));
+            let (kept, dropped) = (CoverArtId("kept".into()), CoverArtId("dropped".into()));
+            draw_frame(&mut cache, &logic, &[&kept, &dropped]);
+            draw_frame(&mut cache, &logic, &[&kept]);
+            cache.clear();
+            assert_eq!(cache.take_pending_deletes(), None, "{protocol_type:?}");
         }
     }
 
-    /// Clearing the cache drops its protocols and queues deletions of their
-    /// kitty images.
+    /// Clearing the cache deletes the kitty images of its protocols.
     #[test]
-    fn test_clear_deletes_protocol_images() {
-        let (_tx, rx) = mpsc::channel::<CoverArt>();
-        let mut cache = CoverArtCache::new(rx, None);
-        cache.set_picker(Some(kitty_picker()));
-        let id = CoverArtId("art".into());
-        cache.protocol(Some(&id), Resolution::Library, Size::new(2, 2));
-        cache.sliced_protocol(Some(&id), Size::new(2, 2));
+    fn clearing_deletes_the_protocol_images() {
+        let server = MockServer::never_responding();
+        let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
+        let (mut cache, _tx) = inline_cache(None);
+        cache.set_picker(Some(picker(ProtocolType::Kitty)));
+        draw_frame(&mut cache, &logic, &[&CoverArtId("art".into())]);
 
         cache.clear();
-        let pending = cache.take_pending_deletes().unwrap_or_default();
-        assert!(pending.contains("i=1"));
-        assert!(pending.contains("i=2"));
-        assert!(cache.fixed.ids.is_empty());
-        assert!(cache.sliced.ids.is_empty());
-    }
-
-    /// The `ratatui-image` dependency can decode images with the workspace's
-    /// enabled image formats (jpeg, png, webp, and gif): feature unification
-    /// must provide these formats, as `image-defaults` is disabled.
-    #[test]
-    fn test_dependency_image_format_unification() {
-        let picker = Picker::halfblocks();
-        let png_bytes = red_png(2, 2);
-        let dyn_img = load_from_memory(&png_bytes).expect("failed to decode test PNG");
-        let size = Size::new(2, 2);
-        let protocol = picker
-            .new_protocol(dyn_img, size, Resize::Fit(None))
-            .expect("failed to create protocol from test image");
-        let _ = protocol.size();
-    }
-
-    /// The protocol getters return nothing when no picker is configured.
-    #[test]
-    fn test_no_picker_disables_protocols() {
-        let (_tx, rx) = mpsc::channel::<CoverArt>();
-        let dir = TestDir::new();
-        let cache_dir = cover_art_cache::create_disk_cache_dir(dir.to_path_buf()).unwrap();
-        let mut cache = CoverArtCache::new(rx, Some(cache_dir));
-        let id = CoverArtId("art".into());
-        assert!(
-            cache
-                .protocol(Some(&id), Resolution::Library, Size::new(2, 2))
-                .is_none()
-        );
-        assert!(cache.sliced_protocol(Some(&id), Size::new(2, 2)).is_none());
+        assert_eq!(cache.take_pending_deletes(), Some(deletes(&[1, 2])));
+        cache.clear();
+        assert_eq!(cache.take_pending_deletes(), None);
     }
 
     /// Non-square art is scaled to fit the slot and centered on both axes,
     /// with transparent letterbox padding.
     #[test]
-    fn test_decode_centered_letterboxes_non_square() {
+    fn decoding_letterboxes_non_square_art() {
         // 4×2 cells at a 10×20 font is a 40×40 pixel target.
         let font_size = FontSize::new(10, 20);
         let size = Size::new(4, 2);
@@ -819,21 +756,19 @@ mod tests {
     }
 
     /// Undecodable art, whether disk-cached at low resolution or delivered at
-    /// library resolution, is recorded as a failed compute: no grid is cached
-    /// for it, and the placeholder returned in its place isn't marked as
-    /// loading, so the failing compute isn't retried every frame.
+    /// library resolution, leaves the placeholder grid in its place, and the
+    /// placeholder isn't marked as loading, so the failing compute isn't
+    /// retried every frame.
     #[test]
-    fn test_undecodable_art_records_a_failure() {
+    fn undecodable_art_leaves_a_settled_placeholder() {
         let server = MockServer::never_responding();
         let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         let dir = TestDir::new();
         let cache_dir = cover_art_cache::create_disk_cache_dir(dir.to_path_buf()).unwrap();
         let id = CoverArtId("corrupt".into());
         fs::write(cache_dir.thumbnail_path(&id), [1, 2, 3, 4]).unwrap();
-
-        let (tx, rx) = mpsc::channel();
-        let mut cache = CoverArtCache::new(rx, Some(cache_dir));
-        let key = (id.clone(), 8, 8);
+        let (mut cache, tx) = inline_cache(Some(cache_dir));
+        let placeholder = ArtColorGrid::empty(8, 8).colors;
 
         // The demand creates the entry, which loads the corrupt thumbnail;
         // the next frame's synchronous seed from it fails.
@@ -841,10 +776,9 @@ mod tests {
         cache.art_grid(Some(&id), 8, 8, Resolution::Library);
         cache.update(&logic);
         cache.begin_frame();
-        cache.art_grid(Some(&id), 8, 8, Resolution::Library);
-        assert!(!cache.grids.has_value(&key));
+        let (grid, _) = cache.art_grid(Some(&id), 8, 8, Resolution::Library);
+        assert_eq!(grid.colors, placeholder);
 
-        // Corrupt library-resolution art fails in the background.
         tx.send(CoverArt {
             cover_art_id: id.clone(),
             cover_art: Some(vec![5, 6, 7, 8]),
@@ -852,17 +786,10 @@ mod tests {
         })
         .unwrap();
         cache.update(&logic);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let (grid, loading) = loop {
-            cache.update(&logic);
-            let (grid, loading) = cache.art_grid(Some(&id), 8, 8, Resolution::Library);
-            if !loading || Instant::now() > deadline {
-                break (grid, loading);
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
+        cache.art_grid(Some(&id), 8, 8, Resolution::Library);
+        cache.update(&logic);
+        let (grid, loading) = cache.art_grid(Some(&id), 8, 8, Resolution::Library);
         assert!(!loading, "the failed compute must not be retried");
-        assert!(!cache.grids.has_value(&key));
-        assert_eq!(grid.colors, ArtColorGrid::empty(8, 8).colors);
+        assert_eq!(grid.colors, placeholder);
     }
 }

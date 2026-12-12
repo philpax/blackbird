@@ -292,13 +292,14 @@ mod tests {
     const LEN: usize = 30;
 
     /// Draws the list into [`AREA`], as a frame would, returning the text of
-    /// each row.
+    /// each row, with the selection marked by "> ".
     fn draw(list: &mut ListView, mouse: Option<(u16, u16)>) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
         terminal
             .draw(|frame| {
                 list.draw(frame, AREA, LEN, look(mouse), |row| {
-                    Line::from(format!("row {}", row.index))
+                    let marker = if row.selected { "> " } else { "" };
+                    Line::from(format!("{marker}row {}", row.index))
                 });
             })
             .unwrap();
@@ -339,13 +340,26 @@ mod tests {
     fn a_drag_scrolls_and_selects_the_row_under_the_cursor() {
         let mut list = ListView::default();
         list.select(20, LEN);
-        draw(&mut list, None);
-        let line = list.viewport.line();
+        assert_eq!(draw(&mut list, None)[0], "row 16");
         list.press(AREA, LEN, AREA.x + 1, row_y(3));
         list.drag(AREA, LEN, AREA.x + 1, row_y(1));
-        assert_eq!(list.viewport.line(), line + 2);
-        assert_eq!(list.selected(), line + 2 + 1);
         assert_eq!(list.release(LEN), None);
+        assert_eq!(
+            draw(&mut list, None),
+            ["row 18", "> row 19", "row 20", "row 21", "row 22"]
+        );
+
+        // At the top, the list can't scroll with the cursor, so the cursor
+        // moves onto another row, which is selected.
+        let mut list = ListView::default();
+        draw(&mut list, None);
+        list.press(AREA, LEN, AREA.x + 1, row_y(0));
+        list.drag(AREA, LEN, AREA.x + 1, row_y(3));
+        assert_eq!(list.release(LEN), None);
+        assert_eq!(
+            draw(&mut list, None),
+            ["row 0", "row 1", "row 2", "> row 3", "row 4"]
+        );
     }
 
     /// A scrollbar press jumps there and a scrollbar drag follows the
@@ -356,12 +370,16 @@ mod tests {
         draw(&mut list, None);
         let x = AREA.right() - 1;
         list.press(AREA, LEN, x, AREA.bottom() - 1);
-        assert!(list.viewport.line() > 0);
-        assert_eq!(list.selected(), list.viewport.center());
+        assert_eq!(
+            draw(&mut list, None),
+            ["row 24", "row 25", "> row 26", "row 27", "row 28"]
+        );
         list.drag(AREA, LEN, x - 5, AREA.y);
-        assert_eq!(list.viewport.line(), 0);
-        assert_eq!(list.selected(), list.viewport.center());
         assert_eq!(list.release(LEN), None);
+        assert_eq!(
+            draw(&mut list, None),
+            ["row 0", "row 1", "> row 2", "row 3", "row 4"]
+        );
     }
 
     /// The wheel scrolls the viewport, and the selection snaps to the row
@@ -371,24 +389,26 @@ mod tests {
         let mut list = ListView::default();
         draw(&mut list, None);
         list.wheel(1, 4, LEN);
-        assert_eq!(list.viewport.line(), 4);
-        assert_eq!(list.selected(), 4 + AREA.height as usize / 2);
-        assert_eq!(draw(&mut list, None)[0], "row 4");
-        // The wheel stops at the end.
+        assert_eq!(
+            draw(&mut list, None),
+            ["row 4", "row 5", "> row 6", "row 7", "row 8"]
+        );
         list.wheel(1, 100, LEN);
-        assert_eq!(list.viewport.line(), LEN - AREA.height as usize);
-        assert_eq!(list.selected(), list.viewport.center());
+        assert_eq!(
+            draw(&mut list, None),
+            ["row 25", "row 26", "> row 27", "row 28", "row 29"],
+            "the wheel should stop at the end"
+        );
     }
 
     #[test]
     fn keyboard_selection_comes_into_view_when_drawn() {
         let mut list = ListView::default();
         list.navigate(Action::GotoBottom, LEN);
-        assert_eq!(list.selected(), LEN - 1);
         let rows = draw(&mut list, None);
-        assert_eq!(rows.last().map(String::as_str), Some("row 29"));
+        assert_eq!(rows.last().map(String::as_str), Some("> row 29"));
         list.select_centered(10, LEN);
-        assert_eq!(draw(&mut list, None)[2], "row 10");
+        assert_eq!(draw(&mut list, None)[2], "> row 10");
     }
 
     #[test]

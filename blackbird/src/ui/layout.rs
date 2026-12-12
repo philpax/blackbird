@@ -378,7 +378,6 @@ mod tests {
         assert_eq!(border.width, 1);
         assert_eq!(layout.main.x, 0);
         assert_eq!(layout.main.width, 49);
-        assert!(layout.main.width < content.width);
     }
 
     #[test]

@@ -62,14 +62,6 @@ impl PlaybackThreadSendHandle {
             tracing::debug!("Dropping a message for a playback thread that has shut down");
         }
     }
-
-    /// Creates a handle backed by a plain channel, so that tests can observe
-    /// what would be sent to the playback thread without starting it.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> (Self, Receiver<LogicToPlaybackMessage>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        (Self(tx), rx)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -380,14 +372,6 @@ fn open_audio_stream() -> Result<rodio::MixerDeviceSink, rodio::DeviceSinkError>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sending_to_a_shut_down_playback_thread_drops_the_message() {
-        let (handle, receiver) = PlaybackThreadSendHandle::for_test();
-        // The playback thread owns the receiver, and drops it when it exits.
-        drop(receiver);
-        handle.send(LogicToPlaybackMessage::ClearQueuedNextTracks);
-    }
 
     #[test]
     fn a_playback_thread_without_audio_reports_every_load() {

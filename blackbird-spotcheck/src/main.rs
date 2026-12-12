@@ -507,9 +507,14 @@ mod tests {
         assert_eq!(strip_superfluous_words("edition"), "");
         assert_eq!(strip_superfluous_words("   edition   "), "");
         assert_eq!(strip_superfluous_words("edition album"), "album");
+    }
 
-        assert_eq!(strip_superfluous_words("album name edition"), "album name");
-        assert_eq!(strip_superfluous_words("album name edition"), "album name");
-        assert_eq!(strip_superfluous_words("album name edition"), "album name");
+    #[test]
+    fn normalize_album_name_ignores_case() {
+        assert_eq!(
+            normalize_album_name("Visions DELUXE Edition (2017 Remaster)"),
+            "visions"
+        );
+        assert_eq!(normalize_album_name("Album NAME"), "album name");
     }
 }

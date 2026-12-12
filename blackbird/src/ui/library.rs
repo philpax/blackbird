@@ -1139,194 +1139,71 @@ mod tests {
         assert_eq!(buffer[(x, y)].symbol(), "\u{2580}");
     }
 
-    /// A track line always shows the duration and the heart, gives up the
-    /// artist, then the play count, and then the title's width as it narrows,
-    /// and never exceeds `list_width`.
-    #[test]
-    fn test_track_truncation_priority() {
-        let entry = LibraryEntry::Track {
+    fn track_entry(artist: Option<&str>, play_count: Option<u64>) -> LibraryEntry {
+        LibraryEntry::Track {
             id: TrackId("t".into()),
-            title: "very long track title that should be truncated".into(),
-            artist: Some("Artist Name".into()),
+            title: "Title".into(),
+            artist: artist.map(Into::into),
             track_number: Some(1),
             disc_number: None,
             duration: Some(245),
             starred: true,
-            play_count: Some(42),
+            play_count,
             cover_art_id: None,
             track_index_in_group: 0,
-        };
-
-        fn make_ctx(list_width: usize) -> EntryRenderContext<'static> {
-            test_ctx(list_width)
         }
+    }
 
-        fn has_span(text: &Text, substr: &str) -> bool {
-            text.lines[0]
-                .spans
-                .iter()
-                .any(|s| s.content.as_ref().contains(substr))
+    fn track_text(entry: &LibraryEntry, list_width: usize) -> String {
+        let text = render_library_entry(entry, 0, &test_ctx(list_width));
+        let line: String = text.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(line.width(), list_width, "the line should fill its width");
+        line
+    }
+
+    /// As a track line narrows, the artist goes first, then the play count,
+    /// and then the title's width, while the duration and the heart stay.
+    #[test]
+    fn a_narrowing_track_line_gives_up_the_artist_then_the_play_count_then_the_title() {
+        let entry = track_entry(Some("Artist"), Some(42));
+        let lead = "         1 ";
+        for (width, middle) in [
+            (33, "Title 42 Artist"),
+            (30, "Title 42 Art"),
+            (26, "Title 42"),
+            (24, "Title "),
+            (20, "Ti"),
+        ] {
+            assert_eq!(
+                track_text(&entry, width),
+                format!("{lead}{middle} 4:05 \u{2665}"),
+                "at width {width}"
+            );
         }
-
-        let ctx_wide = make_ctx(200);
-        let text = render_library_entry(&entry, 0, &ctx_wide);
-        let total_width: usize = text.lines[0].spans.iter().map(|s| s.content.width()).sum();
-        assert!(total_width <= 200, "wide layout should not exceed width");
-        assert!(has_span(&text, "4:05"), "duration should be visible");
-        assert!(has_span(&text, "♥"), "heart should be visible");
-        assert!(
-            has_span(&text, "Artist Name"),
-            "artist should be visible in wide layout"
-        );
-        assert!(
-            has_span(&text, "42"),
-            "play count should be visible in wide layout"
-        );
-
-        let ctx_narrow = make_ctx(20);
-        let text_narrow = render_library_entry(&entry, 0, &ctx_narrow);
-        let narrow_width: usize = text_narrow.lines[0]
-            .spans
-            .iter()
-            .map(|s| s.content.width())
-            .sum();
-        assert!(narrow_width <= 20, "narrow layout should not exceed width");
-        assert!(
-            has_span(&text_narrow, "4:05"),
-            "duration must always be visible"
-        );
-        assert!(has_span(&text_narrow, "♥"), "heart must always be visible");
-        assert!(
-            !has_span(&text_narrow, "Artist Name"),
-            "artist should be dropped in very narrow layout"
-        );
-        assert!(
-            !has_span(&text_narrow, "42"),
-            "play count should be dropped before title truncation"
-        );
-
-        let ctx_medium = make_ctx(30);
-        let text_medium = render_library_entry(&entry, 0, &ctx_medium);
-        let medium_width: usize = text_medium.lines[0]
-            .spans
-            .iter()
-            .map(|s| s.content.width())
-            .sum();
-        assert!(medium_width <= 30, "medium layout should not exceed width");
-        assert!(
-            has_span(&text_medium, "4:05"),
-            "duration must always be visible"
-        );
-
-        let entry_pc_artist = LibraryEntry::Track {
-            id: TrackId("t".into()),
-            title: "Short".into(),
-            artist: Some("A".into()),
-            track_number: Some(1),
-            disc_number: None,
-            duration: Some(245),
-            starred: true,
-            play_count: Some(42),
-            cover_art_id: None,
-            track_index_in_group: 0,
-        };
-
-        let ctx_tight = make_ctx(25);
-        let text_tight = render_library_entry(&entry_pc_artist, 0, &ctx_tight);
-        assert!(
-            !has_span(&text_tight, "42"),
-            "play count should be dropped in tight layout"
-        );
-        let tight_width: usize = text_tight.lines[0]
-            .spans
-            .iter()
-            .map(|s| s.content.width())
-            .sum();
-        assert!(tight_width <= 25, "tight layout should not exceed width");
     }
 
-    /// In a wide layout, padding separates the left content from the
-    /// right-aligned duration and heart.
+    /// The artist is right-aligned against the duration, with the padding
+    /// between it and the title.
     #[test]
-    fn test_track_right_alignment() {
-        let entry = LibraryEntry::Track {
-            id: TrackId("t".into()),
-            title: "Short".into(),
-            artist: Some("Feat".into()),
-            track_number: Some(1),
-            disc_number: None,
-            duration: Some(245),
-            starred: true,
-            play_count: Some(42),
-            cover_art_id: None,
-            track_index_in_group: 0,
-        };
-
-        let ctx = test_ctx(100);
-
-        let text = render_library_entry(&entry, 0, &ctx);
-        let spans = &text.lines[0].spans;
-
-        let total_width: usize = spans.iter().map(|s| s.content.width()).sum();
-        assert!(total_width <= 100, "wide layout should not exceed width");
-
-        let has_duration = spans.iter().any(|s| s.content.as_ref() == "4:05");
-        let has_heart = spans.iter().any(|s| s.content.as_ref() == "♥");
-        assert!(has_duration, "duration should be present");
-        assert!(has_heart, "heart should be present");
-
-        let has_padding = spans.iter().any(|s| {
-            let content = s.content.as_ref();
-            content.len() > 1 && content.chars().all(|c| c == ' ')
-        });
-        assert!(has_padding, "padding span should exist for right alignment");
-
-        let has_artist = spans.iter().any(|s| s.content.as_ref() == "Feat");
-        assert!(has_artist, "artist should be visible in wide layout");
-    }
-
-    #[test]
-    fn test_track_no_artist_no_play_count() {
-        let entry = LibraryEntry::Track {
-            id: TrackId("t".into()),
-            title: "Hello".into(),
-            artist: None,
-            track_number: Some(1),
-            disc_number: None,
-            duration: Some(180),
-            starred: false,
-            play_count: None,
-            cover_art_id: None,
-            track_index_in_group: 0,
-        };
-
-        let ctx = test_ctx(40);
-
-        let text = render_library_entry(&entry, 0, &ctx);
-        let total_width: usize = text.lines[0].spans.iter().map(|s| s.content.width()).sum();
-        assert!(total_width <= 40, "should not exceed width");
-        assert!(
-            text.lines[0]
-                .spans
-                .iter()
-                .any(|s| s.content.as_ref() == "3:00"),
-            "duration should be visible"
+    fn the_artist_ends_where_the_duration_begins() {
+        let entry = track_entry(Some("Artist"), Some(42));
+        assert_eq!(
+            track_text(&entry, 40),
+            "         1 Title 42        Artist 4:05 \u{2665}"
         );
     }
 
-    /// `truncate_to_width` truncates to a display width, not a character
-    /// count.
+    /// Without an artist, the padding goes after the title.
     #[test]
-    fn test_truncate_to_width_basic() {
-        let s = super::super::truncate_to_width;
-
-        assert_eq!(s("hello", 10), "hello");
-        assert_eq!(s("hello", 3), "hel");
-        assert_eq!(s("hello", 0), "");
-
-        // CJK characters are two cells wide.
-        assert_eq!(s("你好", 2), "你");
-        assert_eq!(s("你好", 4), "你好");
-        assert_eq!(s("a你b", 3), "a你");
+    fn a_track_without_an_artist_or_play_count_pads_after_the_title() {
+        let entry = track_entry(None, None);
+        assert_eq!(
+            track_text(&entry, 30),
+            "         1 Title        4:05 \u{2665}"
+        );
     }
 }

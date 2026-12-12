@@ -583,18 +583,23 @@ mod tests {
 
     #[test]
     fn long_lines_wrap_at_word_boundaries() {
-        let rows = wrap_lyric_line("one two three four five six", 10);
-        assert!(rows.len() > 1);
-        assert!(rows.iter().all(|row| row.width() <= 10));
+        assert_eq!(
+            wrap_lyric_line("one two three four five six", 10),
+            ["one two", "three four", "five six"]
+        );
         assert_eq!(wrap_lyric_line("hello", 20), ["hello"]);
         assert_eq!(wrap_lyric_line("", 10), [""]);
     }
 
+    /// A word wider than a row is broken by display width, so wide
+    /// characters fill fewer columns of a row.
     #[test]
     fn a_word_wider_than_a_row_is_broken() {
-        let rows = wrap_lyric_line("abcdefghijklmnopqrstuvwxyz", 5);
-        assert!(rows.len() > 1);
-        assert!(rows.iter().all(|row| row.width() <= 5));
+        assert_eq!(wrap_lyric_line("abcdefghijkl", 5), ["abcde", "fghij", "kl"]);
+        assert_eq!(
+            wrap_lyric_line("\u{65E5}\u{672C}\u{8A9E}", 5),
+            ["\u{65E5}\u{672C}", "\u{8A9E}"]
+        );
     }
 
     #[test]
@@ -612,23 +617,19 @@ mod tests {
         let lyrics = make_lyrics(true, &[(Some(0), "first"), (Some(5000), "second")]);
         let rows = wrap_lyrics(&lyrics, 80);
         let line = row_line(&lyrics, &rows[1], &state(Some(1), true), &colors());
-        // Indicator, timestamp, text.
-        assert_eq!(line.spans.len(), 3);
-        assert_eq!(line.spans[2].style.fg, Some(colors().selected));
+        let text = line
+            .spans
+            .iter()
+            .find(|span| span.content == "second")
+            .expect("the line's text should be drawn");
+        assert_eq!(text.style.fg, Some(colors().selected));
     }
 
     #[test]
     fn synced_lyrics_reserve_the_timestamp_column() {
         let lyrics = make_lyrics(true, &[(Some(65_000), "first"), (None, "second")]);
         let lines = lines(&lyrics, 80, &state(None, false));
-        assert_eq!(
-            lines[0],
-            format!("  {} first", lyric_timestamp(Duration::from_secs(65)))
-        );
-        assert_eq!(
-            lines[1],
-            format!("  {}second", " ".repeat(TIMESTAMP_GUTTER_WIDTH))
-        );
+        assert_eq!(lines, ["    1:05 first", "         second"]);
     }
 
     #[test]
@@ -661,23 +662,6 @@ mod tests {
             lines(&lyrics, 20, &state(Some(1), true)).len(),
             lines(&lyrics, 20, &state(Some(1), false)).len(),
         );
-    }
-
-    #[test]
-    fn the_selection_moves_from_the_playing_line_and_stays_in_bounds() {
-        let lyrics = make_lyrics(
-            true,
-            &[(Some(0), "a"), (Some(1000), "b"), (Some(2000), "c")],
-        );
-        let mut view = LyricsView::default();
-        view.navigate(&lyrics, Some(Duration::from_millis(1500)), Action::MoveDown);
-        assert_eq!(view.selected, Some(2));
-        view.navigate(&lyrics, None, Action::MoveDown);
-        assert_eq!(view.selected, Some(2));
-        view.navigate(&lyrics, None, Action::GotoTop);
-        assert_eq!(view.selected, Some(0));
-        view.navigate(&lyrics, None, Action::GotoBottom);
-        assert_eq!(view.selected, Some(2));
     }
 
     /// A character wider than a row gets a row of its own, rather than
@@ -751,26 +735,79 @@ mod tests {
             .any(|row| row.starts_with("> ") && row.contains(&format!("{text} ")))
     }
 
-    /// Clicks map through the rows as drawn: the wrapped rows, from the
-    /// scroll position of the last draw.
+    /// Which rows of the view are underlined, as the line under the cursor
+    /// is.
+    fn underlined_rows(app: &mut TestApp, mouse: (u16, u16)) -> Vec<bool> {
+        app.mouse_position = Some(mouse);
+        let buffer = app.render(80, 24);
+        let area = app.layout.view_area(ID).unwrap();
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .any(|x| buffer[(x, y)].modifier.contains(Modifier::UNDERLINED))
+            })
+            .collect()
+    }
+
+    /// The pointer maps to lyric lines through the rows as drawn, wrapped
+    /// lines included: every row of the line under it is underlined.
     #[test]
-    fn a_click_maps_to_the_line_drawn_there() {
+    fn the_line_under_the_pointer_is_the_one_drawn_there() {
         let long = "a line long enough to wrap in the sidebar column ".repeat(3);
         let mut app = app_with_lyrics(make_lyrics(
             true,
             &[(Some(0), long.as_str()), (Some(3000), "second")],
         ));
-        let (area, _) = draw(&mut app);
-        let view = &app.sidebar.lyrics;
-        let second_row = view.rows().iter().position(|row| row.line == 1).unwrap();
-        assert!(second_row > 1, "the first line should wrap");
-        let y = area.y + second_row as u16;
-        assert_eq!(view.line_at(area, Some((area.x + 3, y))), Some(1));
-        assert_eq!(view.line_at(area, Some((area.x + 3, area.y + 1))), Some(0));
+        let (area, rows) = draw(&mut app);
+        let first = rows
+            .iter()
+            .position(|row| row.contains("a line"))
+            .expect("the first line should be drawn");
+        let second = rows
+            .iter()
+            .position(|row| row.contains("second"))
+            .expect("the second line should be drawn");
+        assert!(second > first + 1, "the first line should wrap");
+        let x = area.x + 3;
+
+        let expected: Vec<bool> = (0..rows.len()).map(|row| row == second).collect();
         assert_eq!(
-            view.line_at(area, Some((area.x + 3, area.bottom() - 1))),
-            None
+            underlined_rows(&mut app, (x, area.y + second as u16)),
+            expected
         );
+        let expected: Vec<bool> = (0..rows.len())
+            .map(|row| (first..second).contains(&row))
+            .collect();
+        assert_eq!(
+            underlined_rows(&mut app, (x, area.y + first as u16 + 1)),
+            expected
+        );
+        assert!(
+            !underlined_rows(&mut app, (x, area.bottom() - 1))
+                .into_iter()
+                .any(|underlined| underlined)
+        );
+    }
+
+    /// With the keyboard, the selection moves from the playing line, and
+    /// stops at either end.
+    #[test]
+    fn the_selection_moves_from_the_playing_line_and_stays_in_bounds() {
+        let mut app = app_with_lyrics(numbered(true, 3));
+        app.logic
+            .set_playing(TrackId("t".into()), Duration::from_millis(1500));
+        act(&mut app, Action::MoveDown);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 2"), "{rows:#?}");
+        act(&mut app, Action::MoveDown);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 2"), "{rows:#?}");
+        act(&mut app, Action::GotoTop);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 0"), "{rows:#?}");
+        act(&mut app, Action::GotoBottom);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 2"), "{rows:#?}");
     }
 
     /// With the keyboard, the selection is always brought into view, even
@@ -809,25 +846,61 @@ mod tests {
         assert!(shows_selected(&rows, "line 1"), "{rows:#?}");
     }
 
-    /// A drag on the lyrics scrolls them, as in a list, rather than
-    /// seeking to the line pressed; a click without a drag doesn't scroll.
+    /// Presses and releases the lyrics at `(x, y)`.
+    fn click(app: &mut TestApp, area: Rect, x: u16, y: u16) {
+        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, y)));
+        app.with_view(ID, |view, cx| view.release(cx));
+    }
+
+    /// A click seeks to the start of the line drawn where it lands, through
+    /// the rows as drawn, wrapped lines included.
+    #[test]
+    fn a_click_seeks_to_the_line_drawn_there() {
+        let long = "a line long enough to wrap in the sidebar column ".repeat(3);
+        let mut app = app_with_lyrics(make_lyrics(
+            true,
+            &[
+                (Some(1000), long.as_str()),
+                (Some(3000), "second"),
+                (Some(5000), "third"),
+            ],
+        ));
+        let (area, rows) = draw(&mut app);
+        let row_of = |text: &str| {
+            let row = rows.iter().position(|row| row.contains(text)).unwrap();
+            area.y + row as u16
+        };
+        let (first, second) = (row_of("a line"), row_of("second"));
+        assert!(second > first + 1, "the first line should wrap");
+        let x = area.x + 3;
+
+        click(&mut app, area, x, second);
+        assert_eq!(
+            app.logic.get_playing_position(),
+            Some(Duration::from_secs(3))
+        );
+        let (area, rows) = draw(&mut app);
+        let first = area.y + rows.iter().position(|row| row.contains("a line")).unwrap() as u16;
+        click(&mut app, area, x, first + 1);
+        assert_eq!(
+            app.logic.get_playing_position(),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    /// A drag on the lyrics scrolls them, as in a list, and stops following
+    /// playback, rather than seeking to the line pressed.
     #[test]
     fn a_drag_scrolls_rather_than_seeking() {
-        let mut app = app_with_lyrics(numbered(false, 60));
+        let mut app = app_with_lyrics(numbered(true, 60));
         let (area, _) = draw(&mut app);
         let (x, y) = (area.x + 3, area.y + 10);
         assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, y)));
         app.with_view(ID, |view, cx| view.drag(cx, area, x, y - 6));
         app.with_view(ID, |view, cx| view.release(cx));
-        assert_eq!(app.sidebar.lyrics.scroller.line(), 6);
-        assert!(app.sidebar.lyrics.user_scrolled);
-
-        let mut app = app_with_lyrics(numbered(false, 60));
-        let (area, _) = draw(&mut app);
-        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, y)));
-        app.with_view(ID, |view, cx| view.release(cx));
-        assert_eq!(app.sidebar.lyrics.scroller.line(), 0);
-        assert!(!app.sidebar.lyrics.user_scrolled);
+        assert_eq!(app.logic.get_playing_position(), Some(Duration::ZERO));
+        let (_, rows) = draw(&mut app);
+        assert!(rows[0].contains("line 6 "), "{rows:#?}");
     }
 
     /// The scrollbar can be dragged, which scrolls the lyrics and stops
@@ -838,10 +911,16 @@ mod tests {
         let (area, _) = draw(&mut app);
         let x = area.right() - 1;
         assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, area.bottom() - 1)));
-        assert!(app.sidebar.lyrics.scroller.line() > 0);
-        app.with_view(ID, |view, cx| view.drag(cx, area, x, area.y));
-        assert_eq!(app.sidebar.lyrics.scroller.line(), 0);
+        let (_, rows) = draw(&mut app);
+        assert!(rows.last().unwrap().contains("line 59 "), "{rows:#?}");
+        app.with_view(ID, |view, cx| {
+            view.drag(cx, area, x, area.y + area.height / 2)
+        });
         app.with_view(ID, |view, cx| view.release(cx));
-        assert!(app.sidebar.lyrics.user_scrolled);
+        let (_, rows) = draw(&mut app);
+        assert!(
+            !rows[0].contains("line 0 ") && !rows.last().unwrap().contains("line 59 "),
+            "{rows:#?}"
+        );
     }
 }

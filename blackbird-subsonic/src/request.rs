@@ -125,15 +125,18 @@ impl Client {
     fn generate_salt_and_token(&self) -> (String, String) {
         let mut rng = rand::rng();
 
-        let password = &self.password;
         const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         let salt = String::from_iter(CHARSET.choose_multiple(&mut rng, 16).map(|c| *c as char));
-
-        let token = format!("{password}{salt}");
-        let token = format!("{:x}", md5::compute(token));
+        let token = token(&self.password, &salt);
 
         (salt, token)
     }
+}
+
+/// The authentication token for `password` and `salt`: the lowercase hex MD5
+/// of the two concatenated.
+fn token(password: &str, salt: &str) -> String {
+    format!("{:x}", md5::compute(format!("{password}{salt}")))
 }
 
 /// What a response's `Content-Type` says it holds.
@@ -212,26 +215,25 @@ struct ResponseError {
 
 #[cfg(test)]
 mod tests {
+    use super::token;
     use crate::Client;
 
+    /// The example from the Subsonic API documentation.
     #[test]
-    fn token_is_lowercase_hex_md5_of_password_and_salt() {
+    fn token_matches_the_subsonic_documentation() {
+        assert_eq!(
+            token("sesame", "c19b2d"),
+            "26719a1196d2a940705a59634eb18eab"
+        );
+    }
+
+    #[test]
+    fn each_request_gets_a_fresh_alphanumeric_salt_and_its_token() {
         let client = Client::new("http://localhost", "user", "password", "test");
-        let (salt, token) = client.generate_salt_and_token();
-        let digest = md5::compute(format!("password{salt}"));
+        let (salt, token_for_salt) = client.generate_salt_and_token();
         assert_eq!(salt.len(), 16);
         assert!(salt.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-        assert_eq!(token.len(), 32);
-        assert!(
-            token
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        );
-        for (pair, byte) in token.as_bytes().as_chunks::<2>().0.iter().zip(digest.0) {
-            assert_eq!(
-                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap(),
-                byte
-            );
-        }
+        assert_eq!(token_for_salt, token("password", &salt));
+        assert_ne!(client.generate_salt_and_token().0, salt);
     }
 }

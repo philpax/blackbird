@@ -252,11 +252,6 @@ impl QueueState {
         self.seeds
     }
 
-    #[cfg(test)]
-    pub fn set_seeds(&mut self, seeds: ShuffleSeeds) {
-        self.seeds = seeds;
-    }
-
     /// Rotates the seed used by `mode`'s shuffle axis, if any.
     pub fn bump_shuffle_seed_for_mode(&mut self, mode: PlaybackMode) {
         match mode {
@@ -496,7 +491,7 @@ impl QueueState {
 
 /// The seed after `seed`, mixed with the murmurhash3 finalizer so that
 /// successive seeds are unrelated.
-pub(super) fn next_seed(seed: u64) -> u64 {
+fn next_seed(seed: u64) -> u64 {
     // The golden ratio avoids trivial cycles.
     let mut x = seed.wrapping_add(0x9e3779b97f4a7c15);
     x ^= x >> 33;

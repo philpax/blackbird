@@ -209,18 +209,9 @@ impl Library {
 
     /// Fills the library with `fetched`, in the library's sort order.
     pub(crate) fn populate(&mut self, fetched: FetchAllOutput) {
-        self.populate_with(fetched.track_map, fetched.groups, fetched.albums);
-    }
-
-    fn populate_with(
-        &mut self,
-        track_map: FxHashMap<TrackId, Track>,
-        groups: Vec<Arc<Group>>,
-        albums: FxHashMap<AlbumId, Album>,
-    ) {
-        self.albums = albums;
-        self.track_map = track_map;
-        self.groups = groups;
+        self.albums = fetched.albums;
+        self.track_map = fetched.track_map;
+        self.groups = fetched.groups;
 
         self.populated_track_ids.clear();
         self.populated_group_starts.clear();
@@ -712,27 +703,28 @@ fn normalize_variants(s: &str) -> SmallVec<[SmolStr; 2]> {
 
 #[cfg(test)]
 mod tests {
+    use blackbird_state::RawLibrary;
+
     use super::*;
-    use crate::test_support;
+    use crate::test_support::{self, raw_library};
 
     fn track(id: &str, album_id: &str) -> Track {
         Track {
             album_id: Some(AlbumId(album_id.into())),
-            play_count: Some(1),
             ..test_support::track(id)
         }
     }
 
-    /// Builds the output of a fetch containing the given `(track, album)` pairs.
-    fn fetched(tracks: &[(&str, &str)]) -> FetchAllOutput {
-        let mut raw = blackbird_state::RawLibrary::default();
-        for (track_id, album_id) in tracks {
-            raw.albums
-                .insert(AlbumId((*album_id).into()), test_support::album(album_id));
-            raw.tracks
-                .insert(TrackId((*track_id).into()), track(track_id, album_id));
-        }
-        raw.build()
+    /// Builds the output of a fetch of the given albums, each an album ID and
+    /// the IDs of its tracks.
+    fn fetched(albums: &[(&str, &[&str])]) -> FetchAllOutput {
+        raw_library(albums).build()
+    }
+
+    fn library_of(raw: RawLibrary) -> Library {
+        let mut library = Library::default();
+        library.replace(raw.build(), None);
+        library
     }
 
     fn tid(id: &str) -> TrackId {
@@ -785,7 +777,7 @@ mod tests {
     #[test]
     fn changes_move_the_generation_on() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
+        library.replace(fetched(&[("a1", &["t1"]), ("a2", &["t2"])]), None);
         let mut seen = vec![library.generation()];
         let mut assert_moved = |library: &Library, change: &str| {
             assert!(!seen.contains(&library.generation()), "{change}");
@@ -812,7 +804,7 @@ mod tests {
     #[test]
     fn search_finds_tracks_by_artist_album_and_title() {
         let mut library = Library::default();
-        let mut output = fetched(&[("t1", "a1"), ("t2", "a2")]);
+        let mut output = fetched(&[("a1", &["t1"]), ("a2", &["t2"])]);
         output.track_map.get_mut(&tid("t2")).unwrap().artist = Some("Röyksopp".into());
         library.replace(output, None);
 
@@ -825,51 +817,30 @@ mod tests {
 
     #[test]
     fn groups_are_ordered_for_each_sort_order() {
-        // (album id, artist, year, created, play count of its one track)
+        // (album id, album, artist, year, created, play count of its one track)
         let specs = [
-            ("g1", "beta", Some(2001), "2024-03", Some(10)),
-            ("g2", "Alpha", Some(1999), "2024-01", Some(20)),
-            ("g3", "alpha", None, "2024-02", None),
-            ("g4", "Alpha", Some(1999), "2024-04", Some(5)),
+            ("g1", "a", "beta", Some(2001), "2024-03", Some(10)),
+            ("g2", "y", "Alpha", Some(1999), "2024-01", Some(20)),
+            ("g3", "a", "alpha", None, "2024-02", None),
+            ("g4", "b", "Alpha", Some(1999), "2024-04", Some(5)),
         ];
-        let mut track_map = FxHashMap::default();
-        let mut albums = FxHashMap::default();
-        let mut groups = vec![];
-        for (id, artist, year, created, play_count) in specs {
-            let album_id = AlbumId(id.into());
-            let track_id = tid(&format!("t-{id}"));
-            track_map.insert(
-                track_id.clone(),
-                Track {
-                    play_count,
-                    ..track(&track_id.0, id)
-                },
-            );
-            albums.insert(
-                album_id.clone(),
-                Album {
-                    created: created.into(),
-                    ..test_support::album(id)
-                },
-            );
-            groups.push(Arc::new(Group {
-                // Album names order g4 before g2 within the same artist and year.
-                album: match id {
-                    "g2" => "y",
-                    "g4" => "b",
-                    _ => "a",
-                }
-                .into(),
+        let mut raw = RawLibrary::default();
+        for (id, name, artist, year, created, play_count) in specs {
+            let album = Album {
+                name: name.into(),
                 artist: artist.into(),
-                sort_artist: artist.to_lowercase().into(),
                 year,
-                tracks: vec![track_id],
-                ..test_support::group(id)
-            }));
+                created: created.into(),
+                ..test_support::album(id)
+            };
+            let track = Track {
+                play_count,
+                ..track(&format!("t-{id}"), id)
+            };
+            raw.albums.insert(album.id.clone(), album);
+            raw.tracks.insert(track.id.clone(), track);
         }
-
-        let mut library = Library::default();
-        library.populate_with(track_map, groups, albums);
+        let mut library = library_of(raw);
         let order = |library: &Library| -> Vec<String> {
             library
                 .groups
@@ -901,7 +872,7 @@ mod tests {
 
     #[test]
     fn search_results_follow_the_current_sort_order() {
-        let mut output = fetched(&[("t1", "a1"), ("t2", "a2"), ("t3", "a3")]);
+        let mut output = fetched(&[("a1", &["t1"]), ("a2", &["t2"]), ("a3", &["t3"])]);
         let mut albums = std::mem::take(&mut output.albums);
         for (id, created) in [("a1", "2024-01"), ("a2", "2024-03"), ("a3", "2024-02")] {
             albums.get_mut(&AlbumId(id.into())).unwrap().created = created.into();
@@ -927,7 +898,7 @@ mod tests {
     /// which may have changed while it was built.
     #[test]
     fn carrying_over_takes_the_previous_sort_order() {
-        let mut output = fetched(&[("t1", "a1"), ("t2", "a2"), ("t3", "a3")]);
+        let mut output = fetched(&[("a1", &["t1"]), ("a2", &["t2"]), ("a3", &["t3"])]);
         for (id, created) in [("a1", "2024-01"), ("a2", "2024-03"), ("a3", "2024-02")] {
             output.albums.get_mut(&AlbumId(id.into())).unwrap().created = created.into();
         }
@@ -944,7 +915,7 @@ mod tests {
     #[test]
     fn replace_keeps_local_edits_made_during_the_refresh() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
+        library.replace(fetched(&[("a1", &["t1"]), ("a2", &["t2"])]), None);
 
         library.begin_refresh();
         library.set_track_starred(&tid("t1"), true);
@@ -955,7 +926,7 @@ mod tests {
         library.set_album_starred(&AlbumId("a2".into()), true);
 
         // The refresh read the server before the edits landed.
-        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
+        library.replace(fetched(&[("a1", &["t1"]), ("a2", &["t2"])]), None);
 
         assert!(library.track_map[&tid("t1")].starred);
         assert_eq!(library.track_map[&tid("t2")].play_count, Some(5));
@@ -967,11 +938,11 @@ mod tests {
     #[test]
     fn replace_takes_fresh_play_counts_for_tracks_only_starred_during_the_refresh() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1")]), None);
+        library.replace(fetched(&[("a1", &["t1"])]), None);
 
         library.begin_refresh();
         library.set_track_starred(&tid("t1"), true);
-        let mut refreshed = fetched(&[("t1", "a1")]);
+        let mut refreshed = fetched(&[("a1", &["t1"])]);
         refreshed.track_map.get_mut(&tid("t1")).unwrap().play_count = Some(42);
         library.replace(refreshed, None);
 
@@ -983,13 +954,13 @@ mod tests {
     #[test]
     fn replace_takes_server_values_for_edits_before_the_refresh() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1")]), None);
+        library.replace(fetched(&[("a1", &["t1"])]), None);
         library.set_track_starred(&tid("t1"), true);
 
         // The edit predates this refresh, so the server's value wins (e.g. the
         // track was unstarred from another client since).
         library.begin_refresh();
-        library.replace(fetched(&[("t1", "a1")]), None);
+        library.replace(fetched(&[("a1", &["t1"])]), None);
 
         assert!(!library.track_map[&tid("t1")].starred);
     }
@@ -997,10 +968,10 @@ mod tests {
     #[test]
     fn replace_keeps_the_playing_track_available_after_removal() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
+        library.replace(fetched(&[("a1", &["t1"]), ("a2", &["t2"])]), None);
 
         library.begin_refresh();
-        library.replace(fetched(&[("t1", "a1")]), Some(&tid("t2")));
+        library.replace(fetched(&[("a1", &["t1"])]), Some(&tid("t2")));
 
         // Still resolvable for the now-playing display...
         assert!(library.track_map.contains_key(&tid("t2")));
@@ -1013,11 +984,11 @@ mod tests {
     #[test]
     fn replace_drops_removed_tracks_that_are_not_playing() {
         let mut library = Library::default();
-        library.replace(fetched(&[("t1", "a1"), ("t2", "a2")]), None);
+        library.replace(fetched(&[("a1", &["t1"]), ("a2", &["t2"])]), None);
         assert_eq!(library.search("track"), vec![tid("t1"), tid("t2")]);
 
         library.begin_refresh();
-        library.replace(fetched(&[("t1", "a1")]), Some(&tid("t1")));
+        library.replace(fetched(&[("a1", &["t1"])]), Some(&tid("t1")));
 
         assert!(!library.track_map.contains_key(&tid("t2")));
         // Cached search results from the old library are discarded.
@@ -1100,52 +1071,22 @@ mod tests {
     );
 
     fn build_library(specs: &[TrackSpec]) -> Library {
-        let mut track_map: FxHashMap<TrackId, Track> = FxHashMap::default();
-        let mut albums: FxHashMap<AlbumId, Album> = FxHashMap::default();
-        let mut group_tracks: FxHashMap<AlbumId, Vec<TrackId>> = FxHashMap::default();
-
-        for (tid, title, artist, aid, aname) in specs {
-            let track_id = TrackId((*tid).into());
-            let album_id = AlbumId((*aid).into());
-
-            track_map.insert(
-                track_id.clone(),
-                Track {
-                    title: (*title).into(),
-                    artist: Some((*artist).into()),
-                    duration: None,
-                    album_id: Some(album_id.clone()),
-                    ..test_support::track(tid)
-                },
-            );
-            albums.entry(album_id.clone()).or_insert_with(|| Album {
-                name: (*aname).into(),
+        let mut raw = RawLibrary::default();
+        for (track_id, title, artist, album_id, album_name) in specs {
+            let album = Album {
+                name: (*album_name).into(),
                 artist: (*artist).into(),
-                track_count: 0,
-                duration: 0,
-                created: "".into(),
-                ..test_support::album(aid)
-            });
-            group_tracks.entry(album_id).or_default().push(track_id);
+                ..test_support::album(album_id)
+            };
+            let track = Track {
+                title: (*title).into(),
+                artist: Some((*artist).into()),
+                ..track(track_id, album_id)
+            };
+            raw.albums.entry(album.id.clone()).or_insert(album);
+            raw.tracks.insert(track.id.clone(), track);
         }
-
-        let groups: Vec<Arc<Group>> = group_tracks
-            .into_iter()
-            .map(|(album_id, tracks)| {
-                let album = &albums[&album_id];
-                Arc::new(Group {
-                    artist: album.artist.clone(),
-                    sort_artist: album.artist.clone(),
-                    album: album.name.clone(),
-                    tracks,
-                    ..test_support::group(&album_id.0)
-                })
-            })
-            .collect();
-
-        let mut library = Library::default();
-        library.populate_with(track_map, groups, albums);
-        library
+        library_of(raw)
     }
 
     fn search_ids(library: &Library, query: &str) -> Vec<String> {

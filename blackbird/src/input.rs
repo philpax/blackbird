@@ -823,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_buttons_dispatch_their_requests() {
+    fn the_transport_buttons_move_through_the_queue() {
         let mut app = test_app();
         let tracks = ["t1", "t2"].map(|t| TrackId(t.into()));
         app.logic.set_queue_order(tracks.to_vec(), 0);
@@ -831,13 +831,6 @@ mod tests {
         assert_eq!(app.logic.queue_window(0).current(), Some(&tracks[1]));
         mouse_down(&mut app, Target::Transport(TransportButton::Previous), 0, 0);
         assert_eq!(app.logic.queue_window(0).current(), Some(&tracks[0]));
-        mouse_down(
-            &mut app,
-            Target::Transport(TransportButton::PlayPause),
-            0,
-            0,
-        );
-        mouse_down(&mut app, Target::Transport(TransportButton::Stop), 0, 0);
     }
 
     #[test]

@@ -199,13 +199,9 @@ impl Art {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::sync::mpsc;
 
-    use blackbird_client_shared::cover_art_cache::LIBRARY_ART_SIZE;
+    use blackbird_client_shared::{cover_art_cache::LIBRARY_ART_SIZE, thread_pool::ThreadPool};
     use blackbird_core::{CoverArt, Logic, LogicArgs};
     use blackbird_test_support::MockServer;
     use ratatui_image::picker::Picker;
@@ -221,7 +217,7 @@ mod tests {
         let server = MockServer::never_responding();
         let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
         let (tx, rx) = mpsc::channel();
-        let mut cache = CoverArtCache::new(rx, None);
+        let mut cache = CoverArtCache::with_pool(rx, None, ThreadPool::inline());
         cache.set_picker(Some(Picker::halfblocks()));
         let id = CoverArtId("art".into());
         let column = ArtColumn {
@@ -246,20 +242,14 @@ mod tests {
             .unwrap();
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            cache.update(&logic);
-            let full = cache.protocol(Some(&id), Resolution::Full, size);
-            let large = cache.sliced_protocol(Some(&id), size);
-            if full.is_some_and(|(_, loading)| !loading) && large.is_some() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the protocols never became ready"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+        cache.update(&logic);
+        cache.begin_frame();
+        cache.protocol(Some(&id), Resolution::Full, size);
+        cache.sliced_protocol(Some(&id), size);
+        cache.update(&logic);
+        let full = cache.protocol(Some(&id), Resolution::Full, size);
+        let large = cache.sliced_protocol(Some(&id), size);
+        assert!(full.is_some_and(|(_, loading)| !loading) && large.is_some());
 
         let (_, loading) = Art::full(&mut cache, Some(&id), size);
         Art::large(&mut cache, Some(&id), column);

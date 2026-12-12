@@ -89,7 +89,7 @@ fn scaled([h, s, v]: Hsv, factor: f32) -> Hsv {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, fs, time::Duration};
+    use std::{collections::BTreeSet, time::Duration};
 
     use blackbird_client_shared::{config::SidebarComponent, style::Style};
     use blackbird_core::{
@@ -105,10 +105,6 @@ mod tests {
         test_support::test_app,
         ui::text_input::TextInput,
     };
-
-    /// The frames of [`sample_frames`] with the default style, as recorded by
-    /// [`write_default_frames`].
-    const DEFAULT_FRAMES: &str = include_str!("testdata/default_frames.txt");
 
     /// A library of two albums whose tracks exercise every part of a track
     /// line: a track artist, play counts, stars, and disc numbers.
@@ -271,22 +267,9 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "writes the fixture"]
-    fn write_default_frames() {
-        fs::write(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/ui/testdata/default_frames.txt"
-            ),
-            sample_frames(),
-        )
-        .unwrap();
-    }
-
-    /// The default style draws exactly the colours in the fixture.
+    /// The default style draws exactly the colours in the snapshot.
     #[test]
     fn the_default_palette_draws_the_same_colours() {
-        pretty_assertions::assert_eq!(sample_frames(), DEFAULT_FRAMES);
+        insta::assert_snapshot!("default_frames", sample_frames());
     }
 }
