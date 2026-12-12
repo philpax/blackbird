@@ -538,7 +538,7 @@ impl Action {
                 return Some(format!("sort ({order})").into());
             }
             Action::Search => "search",
-            Action::FocusSidebar => "focus sidebar",
+            Action::FocusSidebar => "focus",
             Action::ToggleSidebar => "sidebar",
             Action::Logs => "logs",
             Action::Queue => "queue",

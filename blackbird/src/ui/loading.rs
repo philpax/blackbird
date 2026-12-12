@@ -17,7 +17,7 @@ use ratatui::{
 
 use crate::keys;
 
-use super::{dim_message, palette::Palette};
+use super::{palette::Palette, widgets::dim_message};
 
 /// Bird glyph: modifier letter voicing (U+02EC), a soft bird-like silhouette.
 const BIRD: char = '\u{02EC}';

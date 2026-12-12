@@ -9,7 +9,6 @@ pub use blackbird_state;
 use blackbird_state::{AlbumId, CoverArtId, Track, TrackId};
 use blackbird_subsonic as bs;
 use smol_str::SmolStr;
-use tokio::sync::broadcast::error::TryRecvError;
 
 use std::{
     ops::{Deref, RangeInclusive},
@@ -30,6 +29,9 @@ mod playback_thread;
 use playback_thread::{LogicToPlaybackMessage, PlaybackThread, PlaybackThreadSendHandle};
 pub use playback_thread::{PlaybackState, PlaybackToLogicMessage, PlaybackToLogicRx};
 
+mod types;
+pub use types::{PlaybackMode, SortOrder, TrackAndPosition};
+
 mod in_flight;
 
 pub(crate) mod queue;
@@ -38,7 +40,6 @@ pub use queue::QueueWindow;
 
 mod app_state;
 use app_state::AppState;
-pub use app_state::{PlaybackMode, SortOrder, TrackAndPosition};
 
 mod error;
 use error::ErrorReporter;
@@ -77,11 +78,11 @@ pub struct Logic {
     session: Session,
     runtime: tokio::runtime::Runtime,
 
-    /// Broadcast channel for playback events. Owned by `Logic` so that
-    /// subscribers (media controls, TUI event loop) can be created before the
-    /// playback thread exists, and survive across thread restarts.
+    /// Broadcasts the session's playback events to subscribers (media
+    /// controls, TUI event loop) once they are handled. Owned by `Logic` so
+    /// that subscribers can be created before the playback thread exists, and
+    /// survive across sessions.
     playback_event_tx: tokio::sync::broadcast::Sender<PlaybackToLogicMessage>,
-    playback_to_logic_rx: PlaybackToLogicRx,
 
     /// Where the library cache is kept, if caching is enabled.
     library_cache_dir: Option<PathBuf>,
@@ -117,11 +118,8 @@ pub enum LogicRequestMessage {
     PauseCurrent,
     ToggleCurrent,
     StopCurrent,
-    /// Seek to a position in the current track. Rapid seeks are debounced.
+    /// Seek to a position in the current track.
     Seek(Duration),
-    /// Seek to a position without debouncing, so that it is applied however
-    /// soon after the previous seek it comes (e.g. on releasing a scrub bar).
-    SeekImmediate(Duration),
     /// Seek forwards (positive) or backwards (negative) from the current
     /// position.
     SeekBy {
@@ -340,8 +338,7 @@ impl Logic {
             .build()
             .expect("the async runtime should start");
 
-        let (playback_event_tx, playback_to_logic_rx) =
-            tokio::sync::broadcast::channel::<PlaybackToLogicMessage>(100);
+        let (playback_event_tx, _) = tokio::sync::broadcast::channel(100);
 
         let (logic_request_tx, logic_request_rx) = mpsc::channel::<LogicRequestMessage>();
 
@@ -350,7 +347,6 @@ impl Logic {
             runtime,
 
             playback_event_tx,
-            playback_to_logic_rx,
             library_cache_dir,
 
             logic_request_tx: LogicRequestHandle(logic_request_tx),
@@ -396,17 +392,11 @@ impl Logic {
             }
         }
 
-        loop {
-            let event = match self.playback_to_logic_rx.try_recv() {
-                Ok(event) => event,
-                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-                Err(TryRecvError::Lagged(skipped)) => {
-                    tracing::warn!("Missed {skipped} playback events");
-                    continue;
-                }
-            };
+        for event in self.session.playback_events.try_iter() {
             changed = true;
-            self.handle_playback_event(event);
+            self.handle_playback_event(event.clone());
+            // This only fails while there are no subscribers.
+            let _ = self.playback_event_tx.send(event);
         }
 
         while let Ok(request) = self.logic_request_rx.try_recv() {
@@ -463,8 +453,9 @@ impl Logic {
             }
             PlaybackToLogicMessage::FailedToPlayTrack(track_id, error) => {
                 self.report_decode_failure(&track_id, error);
-                if self.read_state().queue.current_target() == Some(&track_id) {
-                    self.schedule_next_track();
+                let skip = queue::target_failed(&mut self.write_state(), &track_id);
+                if let Some(failure) = skip {
+                    self.skip_failed_target(failure);
                 }
             }
             PlaybackToLogicMessage::FailedToQueueNextTrack(track_id, error) => {
@@ -508,7 +499,6 @@ impl Logic {
             LogicRequestMessage::ToggleCurrent => self.toggle_current(),
             LogicRequestMessage::StopCurrent => self.stop_current(),
             LogicRequestMessage::Seek(position) => self.seek_current(position),
-            LogicRequestMessage::SeekImmediate(position) => self.seek_current_immediate(position),
             LogicRequestMessage::SeekBy { seconds } => self.seek_by(seconds),
             LogicRequestMessage::Next => self.schedule_next_track(),
             LogicRequestMessage::Previous => self.previous(),
@@ -556,25 +546,15 @@ impl Logic {
         self.send_to_playback(LogicToPlaybackMessage::StopPlayback);
     }
 
-    fn seek_current(&self, position: Duration) {
-        self.apply_seek_to_state(position);
-        self.send_to_playback(LogicToPlaybackMessage::Seek(position));
-    }
-
-    fn seek_current_immediate(&self, position: Duration) {
-        self.apply_seek_to_state(position);
-        self.send_to_playback(LogicToPlaybackMessage::SeekImmediate(position));
-    }
-
-    /// Optimistically updates the displayed position so the UI reflects the
-    /// seek target immediately, even if the playback thread's debounce delays
-    /// the actual hardware seek. The scrobble state learns of the seek from
+    /// Seeks to `position`, which is shown right away rather than once the
+    /// playback thread has seeked. The scrobble state learns of the seek from
     /// the playback thread's [`PlaybackToLogicMessage::Seeked`] instead, which
     /// arrives in order with the positions reported before it.
-    fn apply_seek_to_state(&self, position: Duration) {
+    fn seek_current(&self, position: Duration) {
         if let Some(tap) = &mut self.write_state().current_track_and_position {
             tap.position = position;
         }
+        self.send_to_playback(LogicToPlaybackMessage::Seek(position));
     }
 
     fn seek_by(&self, seconds: i64) {
@@ -604,6 +584,8 @@ impl Logic {
     pub fn request_handle(&self) -> LogicRequestHandle {
         self.logic_request_tx.clone()
     }
+    /// Subscribes to playback events, which are broadcast by [`Self::update`]
+    /// once it has handled them.
     pub fn subscribe_to_playback_events(&self) -> PlaybackToLogicRx {
         self.playback_event_tx.subscribe()
     }
@@ -613,8 +595,9 @@ impl Logic {
     /// delivering it on `cover_art_loaded_rx`. A failed fetch is reported as
     /// a [`LogicError`], and delivered without an image.
     ///
-    /// Art that arrives after the server changed is dropped, as the new
-    /// server's same id may name different art.
+    /// Like lyrics and similar songs, art that arrives after the server
+    /// changed is dropped, as the new server's same id may name different
+    /// art.
     pub fn request_cover_art(&self, cover_art_id: &CoverArtId, size: Option<usize>) {
         let tasks = self.session.tasks.clone();
         let cover_art_id = cover_art_id.clone();
@@ -624,20 +607,17 @@ impl Logic {
                 .client
                 .get_cover_art(cover_art_id.0.as_str(), size)
                 .await;
-            if tasks.is_retired() {
-                return;
-            }
             let cover_art = match response {
                 Ok(cover_art) => Some(cover_art),
                 Err(e) => {
-                    tasks.errors.report(LogicError::CoverArtFetchFailed {
+                    tasks.report_unanswered(LogicError::CoverArtFetchFailed {
                         cover_art_id: cover_art_id.clone(),
                         error: e.to_string(),
                     });
                     None
                 }
             };
-            deliver(
+            tasks.deliver(
                 &cover_art_loaded_tx,
                 CoverArt {
                     cover_art_id,
@@ -655,6 +635,18 @@ impl Logic {
 
     pub fn set_album_starred(&self, album_id: &AlbumId, starred: bool) {
         self.set_starred(StarItem::Album(album_id.clone()), starred);
+    }
+
+    /// Stars a track, or unstars it if it is starred.
+    pub fn toggle_track_starred(&self, track_id: &TrackId) {
+        let starred = self.library().track(track_id).is_some_and(|t| t.starred);
+        self.set_track_starred(track_id, !starred);
+    }
+
+    /// Stars an album, or unstars it if it is starred.
+    pub fn toggle_album_starred(&self, album_id: &AlbumId) {
+        let starred = self.library().album(album_id).is_some_and(|a| a.starred);
+        self.set_album_starred(album_id, !starred);
     }
 
     /// Stars or unstars `item` on the server. The library is updated
@@ -706,7 +698,7 @@ impl Logic {
     /// failure for every track.
     pub fn request_lyrics(&self, track_id: &TrackId) {
         if !self.session.tasks.extensions.may_support(LYRICS_EXTENSION) {
-            deliver(
+            self.session.tasks.deliver(
                 &self.lyrics_loaded_tx,
                 LyricsData {
                     track_id: track_id.clone(),
@@ -732,7 +724,7 @@ impl Logic {
                 Ok(lyrics_list) => Lyrics::choose(lyrics_list),
                 Err(e) => {
                     let track = Named::track(&track_id, &tasks.read_state().library);
-                    tasks.errors.report(LogicError::LyricsFetchFailed {
+                    tasks.report_unanswered(LogicError::LyricsFetchFailed {
                         track,
                         error: e.to_string(),
                     });
@@ -740,7 +732,7 @@ impl Logic {
                 }
             };
             drop(in_flight);
-            deliver(&lyrics_loaded_tx, LyricsData { track_id, lyrics }, "lyrics");
+            tasks.deliver(&lyrics_loaded_tx, LyricsData { track_id, lyrics }, "lyrics");
         });
     }
 
@@ -788,7 +780,7 @@ impl Logic {
                     .collect(),
                 Err(e) => {
                     let track = Named::track(&track_id, &tasks.read_state().library);
-                    tasks.errors.report(LogicError::SimilarSongsFetchFailed {
+                    tasks.report_unanswered(LogicError::SimilarSongsFetchFailed {
                         track,
                         error: e.to_string(),
                     });
@@ -796,7 +788,7 @@ impl Logic {
                 }
             };
             drop(in_flight);
-            deliver(
+            tasks.deliver(
                 &similar_songs_loaded_tx,
                 SimilarSongsData { track_id, similar },
                 "similar songs",
@@ -1085,7 +1077,6 @@ impl Logic {
             tasks: self.session.tasks.clone(),
             cache: self.session.library_cache.clone(),
             library_populated_tx: self.library_populated_tx.clone(),
-            playback_event_tx: self.playback_event_tx.clone(),
             new_playback_thread: PlaybackThread::new,
         };
         self.spawn(run.run(restore));
@@ -1113,6 +1104,8 @@ impl Logic {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use blackbird_test_support::MockServer;
 
     use super::*;
@@ -1243,13 +1236,12 @@ mod tests {
     /// Deposits a stand-in playback thread, as the initial fetch would once
     /// it connected.
     fn deposit_playback_thread(logic: &Logic) {
-        let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
         logic
             .session
             .tasks
             .notify(Internal::PlaybackReady(PlaybackThread::for_test(
                 AudioSettings::default(),
-                playback_event_tx,
+                logic.session.tasks.playback_events.clone(),
             )));
     }
 
@@ -1338,7 +1330,9 @@ mod tests {
         let (mut logic, quiet) = quiet_logic();
         logic.write_state().queue.play_target(TrackLoadMode::Play);
         logic
-            .playback_event_tx
+            .session
+            .tasks
+            .playback_events
             .send(PlaybackToLogicMessage::AudioUnavailable(
                 "no audio device".into(),
             ))
@@ -1366,12 +1360,7 @@ mod tests {
         logic.session.library_load_error = Some("offline".into());
         logic.write_state().playback_mode = PlaybackMode::Shuffle;
 
-        logic.reload_library(Server {
-            base_url: new_server.base_url().to_string(),
-            username: "other".into(),
-            password: "password".into(),
-            transcode: true,
-        });
+        logic.reload_library(other_server(&new_server));
 
         assert!(
             !logic
@@ -1385,6 +1374,75 @@ mod tests {
         // Settings survive the switch.
         assert_eq!(logic.get_playback_mode(), PlaybackMode::Shuffle);
         assert!(logic.session.tasks.transcode);
+    }
+
+    fn other_server(server: &MockServer) -> Server {
+        Server {
+            base_url: server.base_url().to_string(),
+            username: "other".into(),
+            password: "password".into(),
+            transcode: true,
+        }
+    }
+
+    /// The previous server's playback thread can send events until it sees
+    /// that it is to shut down; they are about tracks the new server doesn't
+    /// have.
+    #[test]
+    fn playback_events_from_the_previous_server_are_dropped() {
+        let (mut logic, _quiet) = quiet_logic();
+        let new_server = MockServer::never_responding();
+        let mut subscriber = logic.subscribe_to_playback_events();
+        let old_events = logic.session.tasks.playback_events.clone();
+        let position = || {
+            PlaybackToLogicMessage::PositionChanged(TrackAndPosition {
+                track_id: TrackId("t".into()),
+                position: Duration::from_secs(3),
+            })
+        };
+
+        old_events.send(position()).unwrap();
+        logic.update();
+        assert_eq!(logic.get_playing_track_id(), Some(TrackId("t".into())));
+        assert!(subscriber.try_recv().is_ok());
+
+        old_events.send(position()).unwrap();
+        logic.reload_library(other_server(&new_server));
+        // The session is gone, so this has nowhere to go.
+        assert!(old_events.send(position()).is_err());
+        logic.update();
+        assert_eq!(logic.get_playing_track_id(), None);
+        assert!(subscriber.try_recv().is_err());
+    }
+
+    /// The new server's same ids may name other tracks and art, so what the
+    /// previous server answers isn't delivered for them.
+    #[test]
+    fn answers_from_the_previous_server_are_dropped() {
+        let (mut logic, quiet) = quiet_logic();
+        let new_server = MockServer::never_responding();
+        let track_id = TrackId("t".into());
+        logic.request_cover_art(&CoverArtId("c".into()), None);
+        logic.request_lyrics(&track_id);
+        logic.request_similar_songs(&track_id, 5);
+
+        let client = Arc::downgrade(&logic.session.tasks.client);
+        logic.reload_library(other_server(&new_server));
+        // Dropping the server closes its connections, which fails the
+        // requests. Their tasks are done once the last of them lets go of
+        // the client.
+        let Quiet { _server, receivers } = quiet;
+        drop(_server);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "the requests should fail");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(receivers.cover_art_loaded_rx.try_recv().is_err());
+        assert!(receivers.lyrics_loaded_rx.try_recv().is_err());
+        assert!(receivers.similar_songs_loaded_rx.try_recv().is_err());
+        assert!(receivers.error_rx.try_recv().is_err());
     }
 
     #[test]
@@ -1634,7 +1692,9 @@ mod tests {
         let track_id = TrackId("t".into());
         let (mut logic, quiet, request_id) = logic_playing(&track_id, PlaybackState::Playing);
         logic
-            .playback_event_tx
+            .session
+            .tasks
+            .playback_events
             .send(PlaybackToLogicMessage::FailedToQueueNextTrack(
                 TrackId("next".into()),
                 "bad data".into(),
@@ -1662,7 +1722,9 @@ mod tests {
         logic.replace_library(raw_library(&[("a1", &["t1", "t2", "t3"])]));
         logic.set_playback_mode(PlaybackMode::RepeatOne);
         logic
-            .playback_event_tx
+            .session
+            .tasks
+            .playback_events
             .send(PlaybackToLogicMessage::TrackEnded)
             .unwrap();
 
@@ -1683,7 +1745,9 @@ mod tests {
         let pick = TrackId("t2".into());
         logic.request_play_track(&pick, PlayPick::Navigate);
         logic
-            .playback_event_tx
+            .session
+            .tasks
+            .playback_events
             .send(PlaybackToLogicMessage::TrackEnded)
             .unwrap();
 
@@ -1699,7 +1763,9 @@ mod tests {
         let pick = TrackId("t2".into());
         logic.request_play_track(&pick, PlayPick::Navigate);
         logic
-            .playback_event_tx
+            .session
+            .tasks
+            .playback_events
             .send(PlaybackToLogicMessage::FailedToPlayTrack(
                 TrackId("t1".into()),
                 "bad data".into(),
@@ -1713,6 +1779,52 @@ mod tests {
             quiet.errors().as_slice(),
             [LogicError::DecodeTrackFailed { track, .. }] if track.id.0 == "t1"
         ));
+    }
+
+    /// The track a decode failure leaves as the target, out of "t1" to "t3",
+    /// when "t1" is the target and was to start in `mode`.
+    fn target_after_a_decode_failure(mode: TrackLoadMode) -> Option<TrackId> {
+        let (mut logic, _quiet) = quiet_logic();
+        let tracks = ["t1", "t2", "t3"].map(|t| TrackId(t.into()));
+        logic.set_queue_order(tracks.to_vec(), 0);
+        {
+            let mut st = logic.write_state();
+            st.queue.claim_target(tracks[0].clone());
+            st.queue.play_target(mode);
+            st.queue.cache(tracks[0].clone(), &[1, 2, 3]);
+            assert!(matches!(
+                queue::start_pending_play(&mut st, true),
+                queue::TargetStart::Send(_)
+            ));
+        }
+        logic
+            .session
+            .tasks
+            .playback_events
+            .send(PlaybackToLogicMessage::FailedToPlayTrack(
+                tracks[0].clone(),
+                "bad data".into(),
+            ))
+            .unwrap();
+
+        logic.update();
+
+        logic.read_state().queue.current_target().cloned()
+    }
+
+    /// The last session's track is restored paused, so if it can't be
+    /// decoded, nothing is played in its place, unlike for a track the user
+    /// asked to play.
+    #[test]
+    fn only_a_played_track_is_skipped_when_it_fails_to_decode() {
+        assert_eq!(
+            target_after_a_decode_failure(TrackLoadMode::Play),
+            Some(TrackId("t2".into()))
+        );
+        assert_eq!(
+            target_after_a_decode_failure(TrackLoadMode::Paused(Duration::from_secs(30))),
+            None
+        );
     }
 
     /// Picking a track whose audio is already being fetched (e.g. by the

@@ -1,5 +1,5 @@
-//! Hashing for names that must stay the same across runs, Rust versions, and
-//! platforms, such as the names of cache files.
+//! Hashing for what must stay the same across runs, Rust versions, and
+//! platforms, such as the names of cache files and the colours of artists.
 
 /// Hashes `bytes` with FNV-1a, whose output is stable (unlike that of
 /// `DefaultHasher`). Not meant to hide its input: it is unsalted and easily

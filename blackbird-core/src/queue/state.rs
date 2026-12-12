@@ -348,14 +348,21 @@ impl QueueState {
     }
 
     /// The mode of the play pending for `track_id`, and the request that
-    /// claimed it, if `track_id` is the target and its play is still waiting
-    /// for its audio.
-    pub fn waiting_play(&self, track_id: &TrackId) -> Option<(TrackLoadMode, RequestId)> {
+    /// claimed it, if `track_id` is the target and hasn't started yet.
+    pub fn pending_play(&self, track_id: &TrackId) -> Option<(TrackLoadMode, RequestId)> {
         if self.current_target.as_ref() != Some(track_id) {
             return None;
         }
-        let pending = self.pending_play.filter(|pending| !pending.handed_over)?;
-        Some((pending.mode, self.current_target_request_id?))
+        Some((self.pending_play?.mode, self.current_target_request_id?))
+    }
+
+    /// Whether `track_id` is the target, and its play is still waiting for
+    /// its audio.
+    pub fn is_waiting_for_audio(&self, track_id: &TrackId) -> bool {
+        self.current_target.as_ref() == Some(track_id)
+            && self
+                .pending_play
+                .is_some_and(|pending| !pending.handed_over)
     }
 
     /// Works out how to get the target's pending play going: hand the target

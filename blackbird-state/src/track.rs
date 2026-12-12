@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::{AlbumId, bs};
+use crate::{AlbumId, SERVER_UNKNOWN_ARTIST, bs};
 
 id_type! {
     /// A track ID.
@@ -46,7 +46,7 @@ impl From<bs::Child> for Track {
             title: child.title.into(),
             artist: child
                 .artist
-                .filter(|a| a != "[Unknown Artist]")
+                .filter(|a| a != SERVER_UNKNOWN_ARTIST)
                 .map(|a| a.into()),
             track: child.track,
             year: child.year,

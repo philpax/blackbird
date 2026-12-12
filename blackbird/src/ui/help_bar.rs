@@ -113,3 +113,17 @@ pub(crate) fn build(app: &App, area: Rect) -> HelpBar {
         items: b.items,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::{screen_text, test_app};
+
+    /// The library's help bar is cut off at the terminal's width, and on a
+    /// common one, it must reach the keys that open each panel.
+    #[test]
+    fn the_library_help_reaches_the_queue_key_at_120_columns() {
+        let screen = screen_text(&test_app().render(120, 24));
+        let bar = screen.lines().last().unwrap();
+        assert!(bar.contains("u:queue"), "{bar}");
+    }
+}

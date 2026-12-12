@@ -49,11 +49,9 @@ struct DerivedEntry<V> {
     value: Option<(Arc<V>, Resolution)>,
     /// The source resolution of the in-flight compute, if any.
     computing: Option<Resolution>,
-    /// The source resolutions whose computes have failed. A compute from a
-    /// failed resolution is not retried; a different resolution becoming the
-    /// best available source clears the way for a retry. Tracked per
-    /// resolution, so that a failed low-resolution seed and a failed
-    /// higher-resolution compute can't take turns clearing each other.
+    /// The source resolutions whose computes have failed, which aren't tried
+    /// again. Another resolution still is, once it is the best available
+    /// source.
     failed: ResolutionSet,
 }
 

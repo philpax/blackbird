@@ -13,10 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Modal};
 
-use super::{
-    art::Art,
-    layout::{OVERLAY_BORDER_OVERHEAD, OVERLAY_X_BUTTON_OFFSET},
-};
+use super::{art::Art, layout::OVERLAY_BORDER_OVERHEAD};
 
 /// State for the album art overlay popup.
 #[derive(Debug, Clone)]
@@ -38,15 +35,11 @@ impl AlbumArtOverlay {
 /// The close button, drawn in the overlay's top border.
 const CLOSE_BUTTON: &str = "[X]";
 
-/// The close button's cell range in the top border of the overlay at `rect`.
+/// The close button's cell range in the top border of the overlay at `rect`,
+/// beside the corner.
 pub(crate) fn close_button(rect: Rect) -> Rect {
-    Rect::new(
-        (rect.x + rect.width).saturating_sub(OVERLAY_X_BUTTON_OFFSET),
-        rect.y,
-        CLOSE_BUTTON.width() as u16,
-        1,
-    )
-    .intersection(rect)
+    let width = CLOSE_BUTTON.width() as u16;
+    Rect::new(rect.right().saturating_sub(width + 1), rect.y, width, 1).intersection(rect)
 }
 
 /// Draws the album art overlay into `overlay_rect`, which the frame layout

@@ -17,7 +17,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 
-use super::{art::Art, frame_layout::Target, heart_to_tui, layout::ArtColumn, palette::Palette};
+use super::{
+    art::Art, frame_layout::Target, layout::ArtColumn, palette::Palette, widgets::heart_to_tui,
+};
 
 /// The frames of the loading spinner.
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];

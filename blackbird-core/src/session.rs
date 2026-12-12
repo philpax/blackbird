@@ -7,9 +7,10 @@
 //!
 //! A [`Session`] is replaced as a whole when the server settings change.
 //! Replacing it retires the old one: its tasks stop writing to the state (they
-//! check [`TaskContext::write_state`] under the state lock), and the events
-//! they send to the main thread go nowhere, as the receiver went with the
-//! session.
+//! check [`TaskContext::write_state`] under the state lock) and answering
+//! frontends (see [`TaskContext::deliver`]), and the events that they and the
+//! playback thread send to the main thread go nowhere, as the receivers went
+//! with the session.
 use std::{
     path::Path,
     sync::{
@@ -24,8 +25,12 @@ use blackbird_state::TrackId;
 use blackbird_subsonic as bs;
 
 use crate::{
-    AppState, deliver, error::ErrorReporter, in_flight::InFlight, library_cache::LibraryCache,
-    playback_thread::PlaybackThread, queue::LoadFailure,
+    AppState, deliver,
+    error::{ErrorReporter, LogicError},
+    in_flight::InFlight,
+    library_cache::LibraryCache,
+    playback_thread::{PlaybackThread, PlaybackToLogicMessage, PlaybackToLogicTx},
+    queue::LoadFailure,
 };
 
 /// The name blackbird identifies itself to the server with.
@@ -66,6 +71,7 @@ pub(crate) enum Connection {
 pub(crate) struct Session {
     pub tasks: TaskContext,
     pub events: Receiver<Internal>,
+    pub playback_events: Receiver<PlaybackToLogicMessage>,
     pub connection: Connection,
     /// Why the library couldn't be loaded, from either the cache or the
     /// server, if it couldn't.
@@ -90,10 +96,12 @@ impl Session {
             server.password,
             CLIENT_NAME.to_string(),
         );
-        let (tasks, events) = TaskContext::new(client, server.transcode, state, errors);
+        let (tasks, events, playback_events) =
+            TaskContext::new(client, server.transcode, state, errors);
         Self {
             tasks,
             events,
+            playback_events,
             connection: Connection::Connecting,
             library_load_error: None,
             library_cache,
@@ -130,19 +138,22 @@ pub(crate) struct TaskContext {
     state: Arc<RwLock<AppState>>,
     pub errors: ErrorReporter,
     events: Sender<Internal>,
+    /// Where the session's playback thread sends its events.
+    pub playback_events: PlaybackToLogicTx,
     current: Arc<AtomicBool>,
 }
 
 impl TaskContext {
-    /// Creates the context of a new session, with the receiver of the events
-    /// its tasks send.
+    /// Creates the context of a new session, with the receivers of the events
+    /// that its tasks and its playback thread send.
     pub fn new(
         client: bs::Client,
         transcode: bool,
         state: Arc<RwLock<AppState>>,
         errors: ErrorReporter,
-    ) -> (Self, Receiver<Internal>) {
+    ) -> (Self, Receiver<Internal>, Receiver<PlaybackToLogicMessage>) {
         let (events, events_rx) = mpsc::channel();
+        let (playback_events, playback_events_rx) = mpsc::channel();
         let tasks = Self {
             client: Arc::new(client),
             transcode,
@@ -150,9 +161,10 @@ impl TaskContext {
             state,
             errors,
             events,
+            playback_events,
             current: Arc::new(AtomicBool::new(true)),
         };
-        (tasks, events_rx)
+        (tasks, events_rx, playback_events_rx)
     }
 
     /// Locks the state for writing, unless the session has been retired, in
@@ -173,8 +185,27 @@ impl TaskContext {
         deliver(&self.events, event, "an internal event");
     }
 
-    /// Whether the session has been retired. Only for skipping work early:
-    /// the session can be retired right after this returns `false`, so writes
+    /// Delivers `value`, the answer to a frontend's request, over `tx`,
+    /// unless the session has been retired: the new server's same id may name
+    /// something else.
+    pub fn deliver<T>(&self, tx: &Sender<T>, value: T, what: &str) {
+        if self.is_retired() {
+            tracing::debug!("Dropping {what}: the server changed");
+            return;
+        }
+        deliver(tx, value, what);
+    }
+
+    /// Reports the failure of a frontend's request, unless the session has
+    /// been retired, as its answer isn't delivered either.
+    pub fn report_unanswered(&self, error: LogicError) {
+        if !self.is_retired() {
+            self.errors.report(error);
+        }
+    }
+
+    /// Whether the session has been retired. Only for skipping work: the
+    /// session can be retired right after this returns `false`, so writes
     /// must go through [`Self::write_state`].
     pub fn is_retired(&self) -> bool {
         !self.current.load(Ordering::SeqCst)

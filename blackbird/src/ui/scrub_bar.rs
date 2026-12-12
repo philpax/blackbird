@@ -4,6 +4,8 @@
 //! [`FrameLayout`](super::frame_layout::FrameLayout); drawing and the mouse
 //! mapping both read it, so the seekable range is the range that is drawn.
 
+use std::time::Duration;
+
 use blackbird_core::util::seconds_to_hms_string;
 use ratatui::{
     Frame,
@@ -101,31 +103,31 @@ impl ScrubLayout {
 /// The position the scrub bar shows, as a fraction of the track, and its
 /// time label (` position / duration `). While dragging, both show the
 /// previewed position, which gives instant feedback.
+///
+/// A track whose duration isn't known shows its position alone. It has no
+/// fraction to fill the bar with, and nothing to preview, as it can't be
+/// seeked by fraction either.
 fn shown_position(app: &App) -> (f32, SmolStr) {
-    let (position_secs, duration_secs) = app
-        .logic
-        .get_track_display_details()
-        .map(|d| {
-            (
-                d.track_position.as_secs_f32(),
-                d.track_duration.map_or(0.0, |d| d.as_secs_f32()),
-            )
-        })
-        .unwrap_or((0.0, 0.0));
-    let (ratio, shown_secs) = if let Some(preview) = app.scrub_preview_ratio {
-        let preview = preview.clamp(0.0, 1.0);
-        (preview, preview * duration_secs)
-    } else if duration_secs > 0.0 {
-        (
-            (position_secs / duration_secs).clamp(0.0, 1.0),
-            position_secs,
-        )
-    } else {
-        (0.0, 0.0)
+    let (position, duration) = match app.logic.get_track_display_details() {
+        Some(details) => (details.track_position, details.track_duration),
+        None => (Duration::ZERO, Some(Duration::ZERO)),
     };
-    let position = seconds_to_hms_string(shown_secs as u32, true);
-    let duration = seconds_to_hms_string(duration_secs as u32, true);
-    (ratio, format_smolstr!(" {position} / {duration} "))
+    let hms = |time: Duration| seconds_to_hms_string(time.as_secs() as u32, true);
+    let Some(duration) = duration else {
+        return (0.0, format_smolstr!(" {} ", hms(position)));
+    };
+    let (ratio, position) = match app.scrub_preview_ratio {
+        Some(preview) => {
+            let preview = preview.clamp(0.0, 1.0);
+            (preview, duration.mul_f32(preview))
+        }
+        None if duration.is_zero() => (0.0, position),
+        None => (position.div_duration_f32(duration).min(1.0), position),
+    };
+    (
+        ratio,
+        format_smolstr!(" {} / {} ", hms(position), hms(duration)),
+    )
 }
 
 /// Draws the scrub bar and the volume slider.
@@ -202,8 +204,33 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, layout: &ScrubLayout) {
 
 #[cfg(test)]
 mod tests {
+    use blackbird_core::{
+        LogicRequestMessage, blackbird_state::TrackId, test_support::raw_library,
+    };
+
     use super::*;
     use crate::test_support::test_app;
+
+    /// A track whose duration the server didn't give still shows how far it
+    /// has played, through playback and seeks, with no total made up for it.
+    #[test]
+    fn a_track_without_a_duration_shows_its_position_alone() {
+        let app = test_app();
+        let mut library = raw_library(&[("A", &["t"])]);
+        for track in library.tracks.values_mut() {
+            track.duration = None;
+        }
+        app.logic.replace_library(library);
+
+        app.logic
+            .set_playing(TrackId("t".into()), Duration::from_secs(83));
+        assert_eq!(shown_position(&app), (0.0, " 01:23 ".into()));
+        assert!(app.terminal_title().ends_with("[1:23]"));
+
+        app.logic
+            .handle(LogicRequestMessage::Seek(Duration::from_secs(130)));
+        assert_eq!(shown_position(&app), (0.0, " 02:10 ".into()));
+    }
 
     #[test]
     fn seek_ratio_clamps_overshoot_to_the_seekable_range() {

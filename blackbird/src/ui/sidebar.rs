@@ -9,27 +9,20 @@
 //! [`Sidebar::view_mut`] and `views_mut`.
 
 use blackbird_client_shared::config::SidebarComponent;
-use blackbird_core as bc;
 use ratatui::{Frame, layout::Rect, widgets::Block};
 use smallvec::SmallVec;
 
 use crate::app::App;
 
 use super::{
-    dim_message, draw_view,
+    draw_view,
     lyrics::LyricsView,
     palette::Palette,
     queue::QueueView,
     similar_songs::SimilarSongsView,
-    view::{View, ViewId},
+    view::{SidebarView, ViewId},
+    widgets::dim_message,
 };
-
-/// A view that can be a sidebar component.
-pub(crate) trait SidebarView: View {
-    /// Returns the view to how it starts: for a newly started track, and when
-    /// the sidebar opens as the full panel.
-    fn start_afresh(&mut self, logic: &bc::Logic);
-}
 
 /// The sidebar components' views, and which of them has focus.
 pub(crate) struct Sidebar {
@@ -150,8 +143,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::FocusedPanel,
         test_support::{screen_text, test_app},
+        ui::view::FocusedPanel,
     };
 
     /// The empty sidebar panel shows its message over the library without

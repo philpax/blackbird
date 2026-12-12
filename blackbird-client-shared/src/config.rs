@@ -176,7 +176,7 @@ impl SidebarSettings {
     /// Moves the boundary below component `boundary` to `fraction` of the
     /// sidebar height (0 at the top, 1 at the bottom), resizing the two
     /// components on either side of it. Each component keeps at least
-    /// [`Self::MIN_HEIGHT`] of the sidebar.
+    /// `MIN_HEIGHT` of the sidebar.
     pub fn move_boundary(&mut self, boundary: usize, fraction: f32) {
         let heights = &mut self.heights;
         if boundary + 1 >= heights.len() {

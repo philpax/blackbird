@@ -4,8 +4,7 @@
 //! A [`FlatLibrary`] is built from one state of the library and the layout
 //! settings, and remembers what it was built from, so
 //! [`FlatLibrary::is_current`] can tell when it must be rebuilt. It keeps the
-//! line on which each entry starts (a
-//! [`GroupLayout`](blackbird_client_shared::group_layout::GroupLayout)), so
+//! line on which each entry starts (a [`GroupLayout`]), so
 //! that mapping between entries and lines doesn't walk the library.
 
 use std::{collections::HashMap, ops::Range};

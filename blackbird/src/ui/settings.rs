@@ -25,16 +25,16 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, FocusedPanel},
+    app::App,
     config::Config,
-    input::Handled,
     keys::{Action, SettingsEditMode},
 };
 
 use super::{
-    framed_block,
     palette::{Palette, hsv_color},
     text_input::TextInput,
+    view::{FocusedPanel, Handled},
+    widgets::framed_block,
 };
 
 /// What handling an action did, for the caller to apply its side effects.

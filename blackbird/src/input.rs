@@ -1,15 +1,16 @@
 //! Input handling: keys, mouse buttons, and the wheel, applied to the app.
 //!
 //! Keys take one path. A key is mapped to an [`Action`] in the
-//! [`KeyContext`] of the open [`Modal`] layer (the album art overlay, the
-//! quit dialog, the playback mode dropdown, or volume mode), or else of the
-//! focused panel, and [`dispatch`]ed. An open modal takes every action;
+//! [`KeyContext`](crate::keys::KeyContext) of the open [`Modal`] layer (the
+//! album art overlay, the quit dialog, the playback mode dropdown, or volume
+//! mode), or else of the focused panel, and [`dispatch`]ed. An open modal takes every action;
 //! otherwise the focused panel handles the actions that are its own and
 //! leaves the rest to one global layer (transport, seeking, panel toggles,
 //! and so on). A help bar click dispatches its action the same way, so it
 //! always does what its key does.
 //!
-//! Mouse events are hit-tested against the [`FrameLayout`] of the last drawn
+//! Mouse events are hit-tested against the
+//! [`FrameLayout`](crate::ui::frame_layout::FrameLayout) of the last drawn
 //! frame. A mouse-down starts a [`Drag`] when it lands on something that can
 //! be dragged; the drag owns the motion events until the button is released,
 //! wherever the cursor goes.
@@ -20,23 +21,20 @@ use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::{
-    app::{App, Drag, FocusedPanel, Modal},
+    app::{App, Drag, Modal},
     keys::{Action, action_for},
     ui::{
-        album_art_overlay::AlbumArtOverlay, frame_layout::Target, layout,
-        now_playing::TransportButton, settings, view::ViewId,
+        album_art_overlay::AlbumArtOverlay,
+        frame_layout::Target,
+        layout,
+        now_playing::TransportButton,
+        settings,
+        view::{FocusedPanel, Handled, ViewId},
     },
 };
 
 /// The number of lines one wheel notch scrolls.
 const SCROLL_WHEEL_STEPS: usize = 6;
-
-/// Whether a panel handled an action, or left it to the global bindings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Handled {
-    Yes,
-    No,
-}
 
 pub(crate) fn handle_key(app: &mut App, key: &KeyEvent) {
     if let Some(action) = action_for(app.key_context(), key) {
@@ -318,8 +316,6 @@ fn continue_drag(app: &mut App, drag: Drag, x: u16, y: u16) {
 fn end_drag(app: &mut App, drag: Drag) {
     match drag {
         Drag::Scrub => {
-            // An immediate (not debounced) seek, so the release always takes
-            // effect.
             if let Some(preview) = app.scrub_preview_ratio.take()
                 && let Some(duration) = app
                     .logic
@@ -327,8 +323,7 @@ fn end_drag(app: &mut App, drag: Drag) {
                     .and_then(|details| details.track_duration)
             {
                 let position = duration.mul_f32(preview);
-                app.logic
-                    .handle(bc::LogicRequestMessage::SeekImmediate(position));
+                app.logic.handle(bc::LogicRequestMessage::Seek(position));
             }
         }
         Drag::Volume => {}

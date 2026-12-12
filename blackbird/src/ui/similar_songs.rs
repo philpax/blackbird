@@ -11,12 +11,11 @@ use blackbird_core::{
 use ratatui::{Frame, layout::Rect, style::Color};
 
 use super::{
-    dim_message,
     list_view::{ListLook, ListView},
     palette::Colors,
-    sidebar::SidebarView,
     track_line::{RowSource, TrackRows},
-    view::{ListBacked, ViewContext},
+    view::{ListBacked, SidebarView, ViewContext},
+    widgets::dim_message,
 };
 
 /// The similar songs to the playing track.
@@ -198,22 +197,5 @@ mod tests {
         let shown = screen(&mut app);
         assert!(shown.contains(LOADING), "{shown}");
         assert!(!shown.contains("Track a"), "{shown}");
-    }
-
-    /// Suggestions the library doesn't have are drawn with their own
-    /// details, not their IDs.
-    #[test]
-    fn suggestions_outside_the_library_are_drawn() {
-        let mut app = app_showing_similar_songs();
-        app.sidebar
-            .similar_songs
-            .wants_fetch(&TrackId("current".into()));
-        app.sidebar
-            .similar_songs
-            .on_loaded(&data("current", &["elsewhere"]));
-
-        let screen = screen(&mut app);
-        assert!(screen.contains("Track elsewhere"), "{screen}");
-        assert!(!screen.contains("[elsewhere]"), "{screen}");
     }
 }

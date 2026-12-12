@@ -40,7 +40,6 @@ pub(crate) struct InitialFetch {
     pub tasks: TaskContext,
     pub cache: Option<LibraryCache>,
     pub library_populated_tx: Sender<()>,
-    pub playback_event_tx: PlaybackToLogicTx,
     pub new_playback_thread: NewPlaybackThread,
 }
 
@@ -226,7 +225,7 @@ impl InitialFetch {
     /// the main thread, returning a handle to send it messages.
     fn start_playback_thread(&self) -> PlaybackThreadSendHandle {
         let audio = self.tasks.read_state().audio;
-        let playback_thread = (self.new_playback_thread)(audio, self.playback_event_tx.clone());
+        let playback_thread = (self.new_playback_thread)(audio, self.tasks.playback_events.clone());
         let playback_tx = playback_thread.send_handle();
         // If the session has been retired, nothing receives the thread, which
         // then shuts down as it is dropped.
@@ -416,8 +415,7 @@ mod tests {
         let state = Arc::new(RwLock::new(AppState::default()));
         let (library_populated_tx, populated_rx) = mpsc::channel();
         let (error_tx, errors_rx) = mpsc::channel();
-        let (playback_event_tx, _) = tokio::sync::broadcast::channel(16);
-        let (tasks, events) = TaskContext::new(
+        let (tasks, events, _) = TaskContext::new(
             bs::Client::new(
                 base_url.to_string(),
                 "user".to_string(),
@@ -432,7 +430,6 @@ mod tests {
             tasks,
             cache: Some(LibraryCache::new(cache_dir, base_url, "user")),
             library_populated_tx,
-            playback_event_tx,
             new_playback_thread: PlaybackThread::for_test,
         };
         Harness {

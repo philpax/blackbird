@@ -11,11 +11,7 @@ use blackbird_client_shared::{
     cycle,
     lyrics::LyricsState,
 };
-use blackbird_core::{
-    self as bc, PlaybackToLogicMessage,
-    blackbird_state::{AlbumId, TrackId},
-    util,
-};
+use blackbird_core::{self as bc, PlaybackToLogicMessage, blackbird_state::TrackId, util};
 use blackbird_shared::{
     config::{self as shared_config, Server},
     paths,
@@ -39,7 +35,8 @@ use crate::{
         search::SearchState,
         settings::SettingsState,
         sidebar::Sidebar,
-        view::{View, ViewContext, ViewId, ViewRequest},
+        similar_songs::SimilarSongsView,
+        view::{FocusedPanel, View, ViewContext, ViewId, ViewRequest},
     },
 };
 
@@ -81,20 +78,6 @@ impl AnimationRequests {
     fn request_into(slot: &mut Option<Duration>, interval: Duration) {
         *slot = Some(slot.map_or(interval, |current| current.min(interval)));
     }
-}
-
-/// Which panel has keyboard focus. Changed only through
-/// [`App::set_focus`], which runs the panels' exit and enter hooks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FocusedPanel {
-    Library,
-    Search,
-    /// The sidebar components: in the sidebar column when it is shown, else
-    /// as a full panel.
-    Sidebar,
-    Logs,
-    Queue,
-    Settings,
 }
 
 /// A mouse drag in progress, started by a mouse-down on the region it names
@@ -149,13 +132,6 @@ struct Channels {
     similar_songs_loaded_rx: Receiver<bc::SimilarSongsData>,
     library_populated_rx: Receiver<()>,
     error_rx: Receiver<bc::LogicError>,
-}
-
-/// What a heart stars.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StarTarget {
-    Track(TrackId),
-    Album(AlbumId),
 }
 
 pub struct App {
@@ -590,6 +566,10 @@ impl App {
                 self.cover_art_cache_root.as_deref(),
                 &self.logic_server,
             ));
+            // The new server's same ids may name other tracks, and it is yet
+            // to be asked about any of them.
+            self.lyrics = LyricsState::default();
+            self.sidebar.similar_songs = SimilarSongsView::default();
         }
         self.sidebar
             .clamp_focus(self.config.sidebar().components().len());
@@ -731,14 +711,14 @@ impl App {
     /// Stars the playing track, or unstars it if it is starred.
     pub fn toggle_star_playing(&self) {
         if let Some(track_id) = self.logic.get_playing_track_id() {
-            toggle_star(&self.logic, StarTarget::Track(track_id));
+            self.logic.toggle_track_starred(&track_id);
         }
     }
 
     /// Stars the playing track's album, or unstars it if it is starred.
     pub fn toggle_star_playing_album(&self) {
         if let Some(details) = self.logic.get_track_display_details() {
-            toggle_star(&self.logic, StarTarget::Album(details.album_id));
+            self.logic.toggle_album_starred(&details.album_id);
         }
     }
 
@@ -790,20 +770,6 @@ fn server_cover_art_dir(root: Option<&Path>, server: &Server) -> Option<DiskCach
     cover_art_cache::create_disk_cache_dir(paths::server_dir(root?, &server.base_url))
         .map_err(|e| tracing::error!("failed to {e}; cover art isn't cached on disk"))
         .ok()
-}
-
-/// Stars `target`, or unstars it if it is starred.
-pub(crate) fn toggle_star(logic: &bc::Logic, target: StarTarget) {
-    match target {
-        StarTarget::Track(track_id) => {
-            let starred = logic.library().track(&track_id).is_some_and(|t| t.starred);
-            logic.set_track_starred(&track_id, !starred);
-        }
-        StarTarget::Album(album_id) => {
-            let starred = logic.library().album(&album_id).is_some_and(|a| a.starred);
-            logic.set_album_starred(&album_id, !starred);
-        }
-    }
 }
 
 /// The log target of errors reported by the logic, so that they can be told
@@ -992,6 +958,24 @@ mod tests {
         assert!(app.apply_config_changes());
 
         assert!(paths::server_dir(&root, "http://other.example").is_dir());
+    }
+
+    /// Another server's same ids may name other tracks, so the lyrics and
+    /// similar songs fetched for one, or still being fetched, are asked for
+    /// again after a change of server.
+    #[test]
+    fn a_changed_server_is_asked_for_the_shown_data_again() {
+        let mut app = playing_with_the_sidebar_hidden("t1");
+        app.toggle_sidebar();
+        app.tick();
+        assert!(lyrics_requested(&app, "t1"));
+
+        app.config.shared.server.username = "someone else".into();
+        assert!(app.apply_config_changes());
+
+        let t1 = TrackId("t1".into());
+        assert!(app.lyrics.wants_fetch(&t1));
+        assert!(app.sidebar.similar_songs.wants_fetch(&t1));
     }
 
     /// A volume edited in the file is applied, rather than overwritten by

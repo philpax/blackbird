@@ -12,7 +12,7 @@ use crate::Library;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioSettings {
     /// The volume on the user-facing 0..=1 scale. The audio pipeline maps it
-    /// to an amplitude with [`volume_to_amplitude`].
+    /// to an amplitude with `volume_to_amplitude`.
     pub volume: f32,
     pub replaygain: ReplayGainSettings,
 }

@@ -14,10 +14,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::log_buffer::LogBuffer;
 
 use super::{
-    dim_message,
     list_view::{ListLook, ListView},
     palette::Colors,
     view::{ListBacked, ViewContext},
+    widgets::dim_message,
 };
 
 /// The display width of the log target column.
@@ -160,9 +160,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::FocusedPanel,
         log_buffer::{LogBufferLayer, MAX_LOG_ENTRIES},
         test_support::test_app,
+        ui::view::FocusedPanel,
     };
 
     /// Once the buffer is full, new entries evict the oldest ones; the

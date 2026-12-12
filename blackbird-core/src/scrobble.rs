@@ -147,21 +147,26 @@ mod tests {
     }
 
     /// A named case: a track's duration, its start position, the events it
-    /// goes through, and the event at which it scrobbles.
-    type Case = (&'static str, u64, u64, &'static [Event], Option<usize>);
+    /// goes through, and the events at which it scrobbles.
+    type Case = (&'static str, u64, u64, &'static [Event], &'static [usize]);
 
     /// Plays a track lasting `duration` from `start` through `events`,
-    /// returning the index of the event at which it was scrobbled, if any.
-    fn scrobbled_at(duration: u64, start: u64, events: &[Event]) -> Option<usize> {
+    /// returning the indices of the events at which it was scrobbled.
+    fn scrobbled_at(duration: u64, start: u64, events: &[Event]) -> Vec<usize> {
         let track_id = TrackId("t".into());
         let mut state = ScrobbleState::for_track(track_id.clone(), secs(start));
-        events.iter().position(|&event| match event {
-            At(position) => state.observe(&track_id, secs(position), secs(duration)),
-            SeekTo(position) => {
-                state.seeked(&track_id, secs(position));
-                false
+        let mut scrobbled = Vec::new();
+        for (index, &event) in events.iter().enumerate() {
+            match event {
+                At(position) => {
+                    if state.observe(&track_id, secs(position), secs(duration)) {
+                        scrobbled.push(index);
+                    }
+                }
+                SeekTo(position) => state.seeked(&track_id, secs(position)),
             }
-        })
+        }
+        scrobbled
     }
 
     #[test]
@@ -172,56 +177,56 @@ mod tests {
                 300,
                 0,
                 &[At(10), At(20), At(29), At(30), At(40)],
-                Some(3),
+                &[3],
             ),
             (
                 "short tracks scrobble at half their duration",
                 40,
                 0,
                 &[At(10), At(19), At(20), At(30)],
-                Some(2),
+                &[2],
             ),
             (
                 "very short tracks need 10 seconds",
                 12,
                 0,
                 &[At(5), At(6), At(9), At(10)],
-                Some(3),
+                &[3],
             ),
             (
                 "backward seeks add nothing",
                 300,
                 0,
                 &[At(20), SeekTo(5), At(5), At(10), At(14)],
-                None,
+                &[],
             ),
             (
                 "listening resumes after a backward seek",
                 300,
                 0,
                 &[At(20), SeekTo(5), At(5), At(10), At(15)],
-                Some(4),
+                &[4],
             ),
             (
                 "a forward seek adds nothing",
                 300,
                 0,
                 &[At(5), SeekTo(180), At(181), At(190)],
-                None,
+                &[],
             ),
             (
                 "a restored track counts from its start position",
                 300,
                 120,
                 &[At(121), At(149), At(150)],
-                Some(2),
+                &[2],
             ),
             (
                 "a seek to the start begins a new session",
                 300,
                 0,
                 &[At(30), SeekTo(0), At(10), At(30)],
-                Some(0),
+                &[0, 3],
             ),
         ];
         for (name, duration, start, events, expected) in cases {

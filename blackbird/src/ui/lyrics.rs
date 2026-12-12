@@ -23,16 +23,14 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{input::Handled, keys::Action};
+use crate::keys::Action;
 
 use super::{
-    dim_message, layout,
-    list_view::hovered_row,
+    list_view::{hovered_row, step},
     palette::{Colors, Palette},
     scroll::{Release, ScrollbarLook, Scroller},
-    sidebar::SidebarView,
-    underline,
-    view::{View, ViewContext},
+    view::{Handled, SidebarView, View, ViewContext},
+    widgets::{dim_message, underline},
 };
 
 /// The width of a formatted lyric timestamp (see [`lyric_timestamp`]).
@@ -85,8 +83,11 @@ pub(crate) struct LyricsView {
 }
 
 impl LyricsView {
-    /// Returns to following playback from the top.
+    /// Returns to following playback from the top. The wrapped lyrics may be
+    /// another track's, so they are dropped, which leaves the mouse nothing
+    /// to scroll until the playing track's are drawn.
     pub fn reset(&mut self) {
+        self.wrapped = None;
         self.selected = None;
         self.scroller = Scroller::default();
         self.user_scrolled = false;
@@ -137,19 +138,11 @@ impl LyricsView {
         let current = self
             .selected
             .unwrap_or_else(|| find_current_lyrics_line(lyrics, position));
-        let last = lyrics.lines.len().saturating_sub(1);
-        let page = layout::PAGE_SCROLL_SIZE;
-        let line = match action {
-            Action::MoveUp => current.saturating_sub(1),
-            Action::MoveDown => current + 1,
-            Action::PageUp => current.saturating_sub(page),
-            Action::PageDown => current + page,
-            Action::GotoTop => 0,
-            Action::GotoBottom => last,
-            _ => return false,
+        let Some(line) = step(action, current, lyrics.lines.len()) else {
+            return false;
         };
         self.scroller.cancel_inertia();
-        self.selected = Some(line.min(last));
+        self.selected = Some(line);
         self.user_scrolled = false;
         self.reveal = true;
         true
@@ -165,16 +158,15 @@ impl LyricsView {
         }
     }
 
-    /// Places the viewport, `height` rows tall, for this draw: centred on
-    /// the selection or the playing line while following synced lyrics, and
-    /// otherwise just far enough to show a selection made with the keyboard.
-    fn place_viewport(&mut self, lyrics: &Lyrics, current: usize, height: usize) {
+    /// Places the viewport for this draw: centred on the selection or the
+    /// playing line while following synced lyrics, and otherwise just far
+    /// enough to show a selection made with the keyboard.
+    fn place_viewport(&mut self, lyrics: &Lyrics, current: usize) {
         let total_rows = self.rows().len();
         let reveal = mem::take(&mut self.reveal);
         if lyrics.synced && !self.user_scrolled {
             let focus = self.first_row_of(self.selected.unwrap_or(current));
-            self.scroller
-                .set_line(focus.saturating_sub(height / 2), total_rows);
+            self.scroller.center_on(focus, total_rows);
         } else if let Some(selected) = self.selected.filter(|_| reveal) {
             let first_row = self.first_row_of(selected);
             let rows = self
@@ -235,7 +227,7 @@ impl View for LyricsView {
         let height = area.height as usize;
         self.scroller.layout(height, total_rows);
         let current = find_current_lyrics_line(lyrics, cx.logic.get_playing_position());
-        self.place_viewport(lyrics, current, height);
+        self.place_viewport(lyrics, current);
 
         let state = LineState {
             current,
@@ -528,9 +520,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::FocusedPanel,
         test_support::{TestApp, test_app},
-        ui::view::ViewId,
+        ui::view::{FocusedPanel, ViewId},
     };
 
     fn make_lyrics(synced: bool, lines: &[(Option<u64>, &str)]) -> Lyrics {
@@ -822,6 +813,29 @@ mod tests {
         act(&mut app, Action::MoveDown);
         let (_, rows) = draw(&mut app);
         assert!(shows_selected(&rows, "line 1"), "{rows:#?}");
+    }
+
+    /// The wheel over a track's lyrics while they load has nothing to
+    /// scroll, so they follow playback once they arrive.
+    #[test]
+    fn the_wheel_while_lyrics_load_does_not_stop_following() {
+        let mut app = app_with_lyrics(numbered(true, 60));
+        draw(&mut app);
+
+        let next = TrackId("next".into());
+        app.logic.set_playing(next.clone(), Duration::from_secs(40));
+        app.lyrics.wants_fetch(&next);
+        let inner = &mut *app;
+        inner.sidebar.lyrics.start_afresh(&inner.logic);
+        draw(&mut app);
+        app.with_view(ID, |view, cx| view.wheel(cx, 1, 6));
+
+        app.lyrics.on_lyrics_loaded(&LyricsData {
+            track_id: next,
+            lyrics: Some(numbered(true, 60)),
+        });
+        let (_, rows) = draw(&mut app);
+        assert!(rows.iter().any(|row| row.contains("line 40 ")), "{rows:#?}");
     }
 
     /// Presses and releases the lyrics at `(x, y)`.

@@ -1,6 +1,5 @@
 //! The library view: every album and its tracks, in the sort order, as one
-//! scrollable list of entries of varying height (see
-//! [`FlatLibrary`](super::flat_library::FlatLibrary)), with the albums'
+//! scrollable list of entries of varying height (see [`FlatLibrary`]), with the albums'
 //! cover art beside them and the scroll indicator in the scrollbar column.
 
 use std::{borrow::Cow, ops::Range};
@@ -22,25 +21,18 @@ use ratatui::{
 };
 use smallvec::SmallVec;
 
-use crate::{
-    app::{StarTarget, toggle_star},
-    cover_art::CoverArtCache,
-    input::Handled,
-    keys::Action,
-};
+use crate::{cover_art::CoverArtCache, keys::Action};
 
 use super::{
     album_art_overlay::AlbumArtOverlay,
     art::Art,
-    dim_message,
     flat_library::{BuildKey, FlatLibrary, LibraryEntry},
-    heart_to_tui,
     layout::{ArtColumn, CellMetrics, PAGE_SCROLL_SIZE, TRACK_INDENT},
     palette::{Colors, Palette},
     scroll::{Release, ScrollbarLook, Scroller},
     track_line::{self, PLAYING_INDICATOR, Segment, TrackLine},
-    underline,
-    view::{View, ViewContext, ViewRequest},
+    view::{Handled, View, ViewContext, ViewRequest},
+    widgets::{dim_message, heart_to_tui, underline},
 };
 
 /// Lines past the bottom of the screen whose entries are built too, so that
@@ -187,9 +179,7 @@ fn heart_trail<'a>(
     ]
 }
 
-/// Renders `entry`, at absolute index `i`, into its styled lines. Callers
-/// wrap the result in a `ListItem`; the library view
-/// may first clip lines that are scrolled above the viewport. Art is drawn
+/// Renders `entry`, at absolute index `i`, into its styled lines. Art is drawn
 /// over the blank cells reserved for it afterwards.
 fn render_library_entry<'a>(
     entry: &'a LibraryEntry,
@@ -285,9 +275,12 @@ fn render_library_entry<'a>(
                 AlbumArtStyle::BelowAlbum => lead.push(ctx.art_lead(ctx.art.large)),
             }
             let underline_start = lead.len();
-            let track_str = match disc_number {
-                Some(disc) => format!("{disc}.{}", track_number.unwrap_or(0)),
-                None => format!("{}", track_number.unwrap_or(0)),
+            // A track without a number leaves the column blank, so that the
+            // titles still line up.
+            let track_str = match (disc_number, track_number) {
+                (Some(disc), Some(track)) => format!("{disc}.{track}"),
+                (None, Some(track)) => track.to_string(),
+                (_, None) => String::new(),
             };
             lead.push(Span::styled(
                 format!("{track_str:>5} "),
@@ -517,10 +510,8 @@ impl LibraryState {
             return;
         }
         self.center_pending = false;
-        let half_height = (self.viewport.visible_height() / 2).saturating_sub(1);
         let line = self.flat.line_of(self.selected_index);
-        self.viewport
-            .set_line(line.saturating_sub(half_height), self.flat.total_lines());
+        self.viewport.center_on(line, self.flat.total_lines());
     }
 
     /// Whether any line of entry `index` is on screen.
@@ -851,10 +842,10 @@ impl View for LibraryState {
             Hit::Heart(index) => {
                 match self.flat.get(index) {
                     Some(LibraryEntry::Track { id, .. }) => {
-                        toggle_star(cx.logic, StarTarget::Track(id.clone()));
+                        cx.logic.toggle_track_starred(id);
                     }
                     Some(LibraryEntry::GroupHeader { album_id, .. }) => {
-                        toggle_star(cx.logic, StarTarget::Album(album_id.clone()));
+                        cx.logic.toggle_album_starred(album_id);
                     }
                     _ => {}
                 }
@@ -996,6 +987,25 @@ mod tests {
 
         assert_eq!(selected_row(app), 9);
         assert_eq!(app.library.viewport.line(), line + 1);
+    }
+
+    /// The wheel selects the line that a jump centres on, so a step after a
+    /// jump moves the selection by a step.
+    #[test]
+    fn a_wheel_step_after_a_jump_moves_the_selection_by_a_step() {
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        let ids: Vec<String> = (1..=60).map(|i| format!("a{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        set_library(app, &[("A", &ids)]);
+        refresh(app);
+        let total = app.library.flat.total_lines();
+        app.library.viewport.layout(10, total);
+        select_track(app, "a30");
+
+        app.with_view(ViewId::Library, |view, cx| view.wheel(cx, 1, 1));
+
+        assert_eq!(selected(app).as_deref(), Some("a31"));
     }
 
     #[test]
@@ -1224,6 +1234,31 @@ mod tests {
             track_text(&entry, 40),
             "         1 Title 42        Artist 4:05 \u{2665}"
         );
+    }
+
+    /// A track the server gives no number has none made up for it, with a
+    /// disc number or without, and its title still lines up.
+    #[test]
+    fn a_track_without_a_number_leaves_the_column_blank() {
+        for (disc, track, column) in [
+            (Some(1), Some(2), "  1.2 "),
+            (Some(1), None, "      "),
+            (None, None, "      "),
+        ] {
+            let mut entry = track_entry(None, None);
+            if let LibraryEntry::Track {
+                disc_number,
+                track_number,
+                ..
+            } = &mut entry
+            {
+                (*disc_number, *track_number) = (disc, track);
+            }
+            assert_eq!(
+                track_text(&entry, 30),
+                format!("     {column}Title        4:05 \u{2665}")
+            );
+        }
     }
 
     /// Without an artist, the padding goes after the title.

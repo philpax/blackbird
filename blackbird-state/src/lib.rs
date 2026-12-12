@@ -43,6 +43,10 @@ pub use album::{Album, AlbumId};
 /// The artist shown for an album or track whose artist the server omits.
 pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
 
+/// The artist that Navidrome gives for an album or track without one, which is
+/// taken as the artist being omitted.
+const SERVER_UNKNOWN_ARTIST: &str = "[Unknown Artist]";
+
 id_type! {
     /// An artist ID.
     ArtistId

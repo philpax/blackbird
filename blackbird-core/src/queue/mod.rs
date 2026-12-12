@@ -56,8 +56,8 @@ pub(crate) fn start_pending_play(st: &mut AppState, has_playback_thread: bool) -
         .start_pending_play(&st.library, has_playback_thread)
 }
 
-/// A track that failed to load while it was the queue target, which the
-/// queue should skip past if it still is.
+/// A track that failed to load or decode while it was the queue target, which
+/// the queue should skip past if it still is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadFailure {
     pub track_id: TrackId,
@@ -133,6 +133,26 @@ enum LoadOutcome {
     },
 }
 
+/// Applies the failure of `track_id` to load or decode, returning what to skip
+/// past if the queue should move on. Nothing follows the failure of a track
+/// that wasn't waiting to play as the target.
+pub(crate) fn target_failed(st: &mut AppState, track_id: &TrackId) -> Option<LoadFailure> {
+    let (mode, request_id) = st.queue.pending_play(track_id)?;
+    match mode {
+        // A paused play is a restore of the last session's track. Skipping
+        // ahead would start playing a track the user never picked, so leave
+        // nothing loaded instead.
+        TrackLoadMode::Paused(_) => {
+            release(st);
+            None
+        }
+        TrackLoadMode::Play => Some(LoadFailure {
+            track_id: track_id.clone(),
+            request_id,
+        }),
+    }
+}
+
 /// Applies the response to a load of `track_id`.
 fn apply_load_response(
     st: &mut AppState,
@@ -152,24 +172,12 @@ fn apply_load_response(
         }
         Err(e) => {
             st.queue.finish_load(track_id, None);
-            let Some((mode, request_id)) = st.queue.waiting_play(track_id) else {
+            if !st.queue.is_waiting_for_audio(track_id) {
                 tracing::debug!("Load of {track_id}, which nothing is waiting for, failed: {e}");
                 return LoadOutcome::Ignored;
-            };
+            }
             tracing::debug!("Load of the target {track_id} failed: {e}");
-            let skip = match mode {
-                // A paused load is a restore of the last session's track.
-                // Skipping ahead would start playing a track the user never
-                // picked, so leave nothing loaded instead.
-                TrackLoadMode::Paused(_) => {
-                    release(st);
-                    None
-                }
-                TrackLoadMode::Play => Some(LoadFailure {
-                    track_id: track_id.clone(),
-                    request_id,
-                }),
-            };
+            let skip = target_failed(st, track_id);
             LoadOutcome::Failed {
                 error: LogicError::LoadTrackFailed {
                     track: Named::track(track_id, &st.library),
@@ -452,7 +460,7 @@ impl Logic {
         }
     }
 
-    /// Skips to the next track after the target failed to load, unless
+    /// Skips to the next track after the target failed to load or decode, unless
     /// another track has been requested since.
     pub(super) fn skip_failed_target(&self, failure: LoadFailure) {
         let still_target = self

@@ -101,9 +101,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::{App, FocusedPanel},
+        app::App,
         test_support::test_app,
-        ui::text_input::TextInput,
+        ui::{text_input::TextInput, view::FocusedPanel},
     };
 
     /// A library of two albums whose tracks exercise every part of a track

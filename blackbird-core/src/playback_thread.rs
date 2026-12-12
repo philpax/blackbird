@@ -1,6 +1,6 @@
 //! The playback thread, which plays tracks on the audio device, and the
 //! messages exchanged with it: requests from the logic, and the events it
-//! broadcasts back.
+//! sends back.
 use std::{
     sync::{
         Arc,
@@ -12,8 +12,8 @@ use std::{
 use blackbird_state::TrackId;
 
 use crate::{
-    app_state::TrackAndPosition,
     audio::{AudioSettings, ReplayGainTrackInfo},
+    types::TrackAndPosition,
 };
 
 #[cfg(feature = "audio")]
@@ -87,9 +87,6 @@ pub(crate) enum LogicToPlaybackMessage {
     Pause,
     StopPlayback,
     Seek(Duration),
-    /// Seek without debouncing. Used on scrub bar release to ensure the
-    /// final position is always applied.
-    SeekImmediate(Duration),
     /// Sets the volume on the user-facing 0..=1 scale.
     SetVolume(f32),
     /// Enables or disables ReplayGain application for the currently
@@ -104,14 +101,15 @@ pub(crate) enum LogicToPlaybackMessage {
     Shutdown,
 }
 
+/// Receives the playback events that [`Logic::update`](crate::Logic::update)
+/// has handled.
 pub type PlaybackToLogicRx = tokio::sync::broadcast::Receiver<PlaybackToLogicMessage>;
-pub(crate) type PlaybackToLogicTx = tokio::sync::broadcast::Sender<PlaybackToLogicMessage>;
+pub(crate) type PlaybackToLogicTx = Sender<PlaybackToLogicMessage>;
 
-/// Events broadcast by the playback thread.
+/// Events sent by the playback thread to the session that started it.
 ///
-/// Sends on the broadcast channel ignore errors throughout: a send only
-/// fails when there are no receivers, and `Logic` holds one for as long as
-/// it exists, so that only happens during shutdown.
+/// Sends ignore errors throughout: a send only fails once the session has
+/// been replaced or dropped, when nothing is interested in its playback.
 #[derive(Debug, Clone)]
 pub enum PlaybackToLogicMessage {
     TrackStarted(TrackAndPosition),
@@ -151,7 +149,7 @@ impl Drop for PlaybackThread {
 
 impl PlaybackThread {
     /// Creates a new playback thread with the given audio settings. Playback
-    /// events are broadcast on `playback_to_logic_tx`.
+    /// events are sent on `playback_to_logic_tx`.
     pub fn new(audio: AudioSettings, playback_to_logic_tx: PlaybackToLogicTx) -> Self {
         Self::spawn(move |rx| run(rx, playback_to_logic_tx, audio))
     }
@@ -236,7 +234,6 @@ fn run(
     use LogicToPlaybackMessage as LTPM;
     use PlaybackToLogicMessage as PTLM;
 
-    const SEEK_DEBOUNCE_DURATION: Duration = Duration::from_millis(250);
     const POSITION_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
     let mut stream_handle = match open_audio_stream() {
@@ -260,19 +257,7 @@ fn run(
     );
     stream_handle.mixer().add(source);
 
-    // `None` so that the first seek is never debounced.
-    let mut last_seek_time: Option<std::time::Instant> = None;
     let mut next_position_update = std::time::Instant::now() + POSITION_UPDATE_INTERVAL;
-
-    let seek = |position: Duration| {
-        controller.seek(position);
-        if let Some(snapshot) = controller.current_position() {
-            let _ = logic_tx.send(PTLM::Seeked(TrackAndPosition {
-                track_id: snapshot.track_id,
-                position,
-            }));
-        }
-    };
 
     loop {
         let timeout = next_position_update.saturating_duration_since(std::time::Instant::now());
@@ -301,17 +286,13 @@ fn run(
                 LTPM::Pause => controller.pause(),
                 LTPM::StopPlayback => controller.stop(),
                 LTPM::Seek(position) => {
-                    let now = std::time::Instant::now();
-                    if last_seek_time
-                        .is_none_or(|last| now.duration_since(last) >= SEEK_DEBOUNCE_DURATION)
-                    {
-                        last_seek_time = Some(now);
-                        seek(position);
+                    controller.seek(position);
+                    if let Some(snapshot) = controller.current_position() {
+                        let _ = logic_tx.send(PTLM::Seeked(TrackAndPosition {
+                            track_id: snapshot.track_id,
+                            position,
+                        }));
                     }
-                }
-                LTPM::SeekImmediate(position) => {
-                    last_seek_time = Some(std::time::Instant::now());
-                    seek(position);
                 }
                 LTPM::SetVolume(volume) => controller.set_volume(volume),
                 LTPM::SetApplyReplayGain(enabled) => controller.set_replaygain_enabled(enabled),
@@ -381,7 +362,7 @@ mod tests {
 
     #[test]
     fn a_playback_thread_without_audio_reports_every_load() {
-        let (logic_tx, mut logic_rx) = tokio::sync::broadcast::channel(16);
+        let (logic_tx, logic_rx) = std::sync::mpsc::channel();
         let (playback_tx, playback_rx) = std::sync::mpsc::channel();
         playback_tx
             .send(LogicToPlaybackMessage::LoadTrack {

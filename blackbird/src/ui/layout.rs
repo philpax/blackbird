@@ -263,7 +263,6 @@ pub const OVERLAY_WIDTH_FRACTION: f32 = 0.9;
 pub const OVERLAY_MIN_WIDTH: u16 = 10;
 /// The columns, and the rows, the overlay's border takes around the art.
 pub const OVERLAY_BORDER_OVERHEAD: u16 = 2;
-pub const OVERLAY_X_BUTTON_OFFSET: u16 = 4;
 
 /// Computes the overlay rectangle within `area` (the area the overlay may
 /// cover), preserving the source image's aspect ratio.

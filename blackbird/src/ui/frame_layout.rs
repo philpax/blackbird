@@ -20,7 +20,7 @@ use ratatui::{
 use smallvec::SmallVec;
 
 use crate::{
-    app::{App, FocusedPanel, Modal},
+    app::{App, Modal},
     keys::Action,
 };
 
@@ -30,9 +30,8 @@ use super::{
     layout::{self, ArtColumn, CellMetrics, ContentLayout, MainLayout, SIDEBAR_DRAG_TOLERANCE},
     now_playing::{Dropdown, NowPlayingLayout, TransportButton},
     scrub_bar::ScrubLayout,
-    search,
     sidebar::{self, SidebarSlot},
-    view::ViewId,
+    view::{FocusedPanel, ViewId},
 };
 
 /// What the main panel shows besides its view, if it has one (see
@@ -276,18 +275,11 @@ impl FrameLayout {
         }
 
         let framed_inner = Block::bordered().inner(panel);
-        let main_view = view.map(|(id, framed, interactive)| {
-            let inner = if framed { framed_inner } else { panel };
-            MainView {
-                id,
-                framed,
-                inner: if id == ViewId::Search {
-                    search::results_area(inner)
-                } else {
-                    inner
-                },
-                interactive,
-            }
+        let main_view = view.map(|(id, framed, interactive)| MainView {
+            id,
+            framed,
+            inner: if framed { framed_inner } else { panel },
+            interactive,
         });
         let panel_inner = match main_view {
             Some(MainView {

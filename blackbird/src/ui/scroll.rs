@@ -97,8 +97,14 @@ impl Scroller {
 
     /// The line at the middle of the viewport, which the selection follows
     /// when the viewport moves under the mouse.
-    pub fn center(&self) -> usize {
+    fn center(&self) -> usize {
         self.line + self.visible_height / 2
+    }
+
+    /// Scrolls so that `line` is the one at the middle of the viewport, as
+    /// far as the ends of the content allow.
+    pub fn center_on(&mut self, line: usize, total_lines: usize) {
+        self.set_line(line.saturating_sub(self.visible_height / 2), total_lines);
     }
 
     /// Scrolls just far enough to show the `rows` lines from `first_line`,
@@ -329,7 +335,8 @@ impl Scroller {
     }
 
     /// Draws the scrollbar for `total_lines` of content drawn in `area`, in
-    /// its rightmost columns (see [`render_scrollbar`]).
+    /// its rightmost columns. The labels and marker of `look` are drawn with
+    /// it.
     pub fn render_scrollbar(
         &self,
         frame: &mut Frame,

@@ -23,10 +23,10 @@ use ratatui::{
 use crate::keys::Action;
 
 use super::{
-    layout,
+    layout::PAGE_SCROLL_SIZE,
     palette::Palette,
     scroll::{Release, ScrollbarLook, Scroller},
-    underline,
+    widgets::underline,
 };
 
 /// Where the selection should be brought into view at the next layout,
@@ -58,6 +58,22 @@ pub(crate) fn hovered_row(mouse: Option<(u16, u16)>, area: Rect, top: usize) -> 
     let (x, y) = mouse?;
     area.contains(Position::new(x, y))
         .then(|| top + usize::from(y - area.y))
+}
+
+/// The item, out of `len`, that the navigation action `action` moves the
+/// selection to from `current`, or `None` if `action` isn't one.
+pub(crate) fn step(action: Action, current: usize, len: usize) -> Option<usize> {
+    let last = len.saturating_sub(1);
+    let index = match action {
+        Action::MoveUp => current.saturating_sub(1),
+        Action::MoveDown => current + 1,
+        Action::PageUp => current.saturating_sub(PAGE_SCROLL_SIZE),
+        Action::PageDown => current + PAGE_SCROLL_SIZE,
+        Action::GotoTop => 0,
+        Action::GotoBottom => last,
+        _ => return None,
+    };
+    Some(index.min(last))
 }
 
 /// The selection and viewport of a list. See the module documentation.
@@ -120,29 +136,15 @@ impl ListView {
     /// Moves the selection for a navigation action, returning whether
     /// `action` was one.
     pub fn navigate(&mut self, action: Action, len: usize) -> bool {
-        if !matches!(
-            action,
-            Action::MoveUp
-                | Action::MoveDown
-                | Action::PageUp
-                | Action::PageDown
-                | Action::GotoTop
-                | Action::GotoBottom
-        ) {
+        if step(action, self.selected, len).is_none() {
             return false;
         }
+        // Stopping a fling moves the selection, so the step is taken from
+        // where that leaves it.
         self.interrupt(len);
-        let page = layout::PAGE_SCROLL_SIZE;
-        let index = match action {
-            Action::MoveUp => self.selected.saturating_sub(1),
-            Action::MoveDown => self.selected + 1,
-            Action::PageUp => self.selected.saturating_sub(page),
-            Action::PageDown => self.selected + page,
-            Action::GotoTop => 0,
-            Action::GotoBottom => len.saturating_sub(1),
-            _ => return false,
-        };
-        self.select(index, len);
+        if let Some(index) = step(action, self.selected, len) {
+            self.select(index, len);
+        }
         true
     }
 
@@ -156,9 +158,7 @@ impl ListView {
             return;
         }
         match mem::take(&mut self.reveal) {
-            Reveal::Center => self
-                .viewport
-                .set_line(self.selected.saturating_sub(height / 2), len),
+            Reveal::Center => self.viewport.center_on(self.selected, len),
             Reveal::Visible => self.viewport.reveal(self.selected, 1, len),
             Reveal::None => {}
         }

@@ -19,7 +19,7 @@ use blackbird_client_shared::{
 use blackbird_core as bc;
 use ratatui::{Frame, layout::Rect, style::Color};
 
-use crate::{app::FocusedPanel, cover_art::CoverArtCache, input::Handled, keys::Action};
+use crate::{cover_art::CoverArtCache, keys::Action};
 
 use super::{
     album_art_overlay::AlbumArtOverlay,
@@ -27,6 +27,21 @@ use super::{
     list_view::ListView,
     palette::{Colors, Palette},
 };
+
+/// Which panel has keyboard focus. Changed only through
+/// [`App::set_focus`](crate::app::App::set_focus), which runs the panels'
+/// exit and enter hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusedPanel {
+    Library,
+    Search,
+    /// The sidebar components: in the sidebar column when it is shown, else
+    /// as a full panel.
+    Sidebar,
+    Logs,
+    Queue,
+    Settings,
+}
 
 /// A view. See the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +66,13 @@ impl ViewId {
             ViewId::Component(_) => FocusedPanel::Sidebar,
         }
     }
+}
+
+/// Whether a panel handled an action, or left it to the global bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handled {
+    Yes,
+    No,
 }
 
 /// What a view asks of the app beyond itself, applied once the view is done.
@@ -106,12 +128,24 @@ pub(crate) trait View {
     }
 }
 
+/// A view that can be a sidebar component.
+pub(crate) trait SidebarView: View {
+    /// Returns the view to how it starts: for a newly started track, and when
+    /// the sidebar opens as the full panel.
+    fn start_afresh(&mut self, logic: &bc::Logic);
+}
+
 /// A view that is a [`ListView`] of items. See the module documentation.
 pub(crate) trait ListBacked {
     fn title(&self, cx: &ViewContext) -> Cow<'static, str>;
     fn border_color(&self, colors: &Colors) -> Color;
-    /// Draws the list into `area` (see [`View::draw`]).
+    /// Draws the view into `area` (see [`View::draw`]), with the list in its
+    /// [`list_area`](Self::list_area).
     fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool);
+    /// The part of the view's `area` that the list is drawn in.
+    fn list_area(&self, area: Rect) -> Rect {
+        area
+    }
     fn list(&self) -> &ListView;
     fn list_mut(&mut self) -> &mut ListView;
     fn len(&self, cx: &ViewContext) -> usize;
@@ -156,12 +190,14 @@ impl<T: ListBacked> View for T {
 
     fn press(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) -> bool {
         let len = self.len(cx);
+        let area = self.list_area(area);
         self.list_mut().press(area, len, x, y);
         true
     }
 
     fn drag(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) {
         let len = self.len(cx);
+        let area = self.list_area(area);
         self.list_mut().drag(area, len, x, y);
     }
 

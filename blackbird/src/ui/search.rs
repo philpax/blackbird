@@ -10,15 +10,15 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use crate::{app::FocusedPanel, input::Handled, keys::Action};
+use crate::keys::Action;
 
 use super::{
-    dim_message,
     list_view::{ListLook, ListView},
     palette::Colors,
     text_input::TextInput,
     track_line::{RowSource, TrackRows},
-    view::{ListBacked, ViewContext, ViewRequest},
+    view::{FocusedPanel, Handled, ListBacked, ViewContext, ViewRequest},
+    widgets::dim_message,
 };
 
 /// The shortest query that is searched for, in characters.
@@ -76,24 +76,21 @@ impl ListBacked for SearchState {
         colors.panels.border
     }
 
-    /// Draws the results into `area`, with the query on the row above it
-    /// (see [`results_area`]).
+    /// Draws the query on the first row of `area`, and the results below it.
     fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
         let colors = &cx.palette.colors;
-        if area.y > 0 {
-            let query_line = Rect {
-                y: area.y - 1,
-                height: 1,
-                ..area
-            };
-            let highlight = Style::default().fg(colors.panels.search_highlight);
-            let mut input = vec![Span::styled("> ", highlight)];
-            input.extend(
-                self.query
-                    .spans(Style::default().fg(colors.general.text), highlight),
-            );
-            frame.render_widget(Line::from(input), query_line);
-        }
+        let query_line = Rect {
+            height: area.height.min(1),
+            ..area
+        };
+        let highlight = Style::default().fg(colors.panels.search_highlight);
+        let mut input = vec![Span::styled("> ", highlight)];
+        input.extend(
+            self.query
+                .spans(Style::default().fg(colors.general.text), highlight),
+        );
+        frame.render_widget(Line::from(input), query_line);
+        let area = self.list_area(area);
 
         let hint = if self.query.text().is_empty() {
             Some("Type to search...".to_string())
@@ -124,6 +121,16 @@ impl ListBacked for SearchState {
             ListLook::new(cx.palette, cx.mouse, focused),
             |row| rows.line(row),
         );
+    }
+
+    /// Everything below the query line.
+    fn list_area(&self, area: Rect) -> Rect {
+        let query_rows = area.height.min(1);
+        Rect {
+            y: area.y + query_rows,
+            height: area.height - query_rows,
+            ..area
+        }
     }
 
     fn list(&self) -> &ListView {
@@ -163,23 +170,15 @@ impl ListBacked for SearchState {
     }
 }
 
-/// The results list of the search panel, given the inside of its frame:
-/// everything below the query line.
-pub(crate) fn results_area(inner: Rect) -> Rect {
-    let query_rows = inner.height.min(1);
-    Rect {
-        y: inner.y + query_rows,
-        height: inner.height - query_rows,
-        ..inner
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use blackbird_core::test_support::raw_library;
 
     use super::*;
-    use crate::test_support::test_app;
+    use crate::{
+        test_support::{screen_text, test_app},
+        ui::view::ViewId,
+    };
 
     #[test]
     fn refresh_keeps_the_selected_result() {
@@ -202,6 +201,40 @@ mod tests {
             [TrackId("a2".into()), TrackId("a3".into())]
         );
         assert_eq!(app.search.list.selected(), 1);
+    }
+
+    /// The query is drawn on the view's first row, and a click on a result
+    /// below it plays the result drawn there.
+    #[test]
+    fn a_click_below_the_query_plays_the_result_drawn_there() {
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        app.logic
+            .replace_library(raw_library(&[("A", &["a1", "a2", "a3"])]));
+        app.set_focus(FocusedPanel::Search);
+        app.search.query = TextInput::new("track".into());
+        app.search.update(&app.logic);
+        let buffer = test_app.render(80, 24);
+        let area = test_app
+            .layout
+            .view_area(ViewId::Search)
+            .expect("the search view should be shown");
+        let screen = screen_text(&buffer);
+        let rows: Vec<&str> = screen.lines().collect();
+        let query_row = usize::from(area.y);
+        assert!(rows[query_row].contains("> track"), "{screen}");
+        assert!(rows[query_row + 2].contains("Track a2"), "{screen}");
+
+        let (x, y) = (area.x + 3, area.y + 2);
+        test_app.with_view(ViewId::Search, |view, cx| {
+            view.press(cx, area, x, y);
+            view.release(cx);
+        });
+
+        assert_eq!(
+            test_app.logic.queue_window(0).current(),
+            Some(&TrackId("a2".into()))
+        );
     }
 
     #[test]

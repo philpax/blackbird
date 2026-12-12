@@ -8,12 +8,11 @@ use blackbird_core::{self as bc, PlayPick, QueueWindow};
 use ratatui::{Frame, layout::Rect, style::Color};
 
 use super::{
-    dim_message,
     list_view::{ListLook, ListView},
     palette::Colors,
-    sidebar::SidebarView,
     track_line::{RowSource, TrackRows},
-    view::{ListBacked, ViewContext},
+    view::{ListBacked, SidebarView, ViewContext},
+    widgets::dim_message,
 };
 
 /// Number of tracks to show before and after the current track in the queue window.

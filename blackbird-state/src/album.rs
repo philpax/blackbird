@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::{ArtistId, CoverArtId, UNKNOWN_ARTIST, bs};
+use crate::{ArtistId, CoverArtId, SERVER_UNKNOWN_ARTIST, UNKNOWN_ARTIST, bs};
 
 /// The number of albums requested per `getAlbumList2` page, which is the
 /// maximum the endpoint allows.
@@ -45,7 +45,10 @@ impl From<bs::AlbumID3> for Album {
         Album {
             id: AlbumId(album.id.into()),
             name: album.name.into(),
-            artist: album.artist.map_or(UNKNOWN_ARTIST.into(), SmolStr::from),
+            artist: album
+                .artist
+                .filter(|a| a != SERVER_UNKNOWN_ARTIST)
+                .map_or(UNKNOWN_ARTIST.into(), SmolStr::from),
             artist_id: album.artist_id.map(|id| ArtistId(id.into())),
             cover_art_id: album.cover_art.map(|id| CoverArtId(id.into())),
             track_count: album.song_count,
@@ -86,5 +89,37 @@ impl Album {
             }
         }
         Ok(all_albums)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An album without an artist shows the same name for it, whether the
+    /// server omits the artist or gives its own placeholder.
+    #[test]
+    fn a_missing_artist_is_unknown_however_the_server_says_so() {
+        for (artist, expected) in [
+            (None, UNKNOWN_ARTIST),
+            (Some("[Unknown Artist]"), UNKNOWN_ARTIST),
+            (Some("Someone"), "Someone"),
+        ] {
+            let album = Album::from(bs::AlbumID3 {
+                id: "a".into(),
+                name: "Album".into(),
+                artist: artist.map(Into::into),
+                artist_id: None,
+                cover_art: None,
+                song_count: 1,
+                duration: 180,
+                play_count: None,
+                created: "2024-01-01T00:00:00Z".into(),
+                starred: None,
+                year: None,
+                genre: None,
+            });
+            assert_eq!(album.artist, expected);
+        }
     }
 }

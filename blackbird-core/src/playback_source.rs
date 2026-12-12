@@ -26,11 +26,11 @@ use rodio::source::SeekError;
 use rodio::{ChannelCount, SampleRate, Source};
 
 use crate::{
-    app_state::TrackAndPosition,
     audio::{AudioSettings, ReplayGainTrackInfo, db_to_linear, volume_to_amplitude},
     playback_thread::{
         PlaybackState, PlaybackToLogicMessage, PlaybackToLogicTx, TrackLoadMode, TrackPlayback,
     },
+    types::TrackAndPosition,
 };
 
 /// Number of silence samples to emit per "span" when no source is active.
@@ -86,8 +86,8 @@ struct State {
     /// span. Updated whenever a real source becomes current.
     silence_channels: ChannelCount,
     silence_sample_rate: SampleRate,
-    /// Logic-layer broadcast tap for `TrackStarted` / `TrackEnded` /
-    /// `PlaybackStateChanged`. The audio thread sends here on transitions;
+    /// Where `TrackStarted` / `TrackEnded` / `PlaybackStateChanged` are sent
+    /// for the logic. The audio thread sends here on transitions;
     /// the playback thread sends here on direct state changes.
     event_tx: PlaybackToLogicTx,
 }
@@ -138,7 +138,7 @@ impl PlaybackController {
     }
 
     /// Loads `track` and either starts it immediately or sits paused at a
-    /// saved position. Drops any prior gapless next slot. Broadcasts
+    /// saved position. Drops any prior gapless next slot. Sends
     /// `TrackStarted` and `PlaybackStateChanged` so the logic layer
     /// updates its UI.
     pub fn load_track(
@@ -147,7 +147,7 @@ impl PlaybackController {
         mode: TrackLoadMode,
     ) -> Result<(), DecoderError> {
         let loaded = decode_track(track, &self.replaygain)?;
-        let (track_id, position, broadcast) = {
+        let (track_id, position, event_tx) = {
             let mut state = self.state.lock().unwrap();
             state.silence_channels = loaded.channels();
             state.silence_sample_rate = loaded.sample_rate();
@@ -163,7 +163,7 @@ impl PlaybackController {
             let position = seek.unwrap_or_default();
             (track_id, position, state.event_tx.clone())
         };
-        let _ = broadcast.send(PlaybackToLogicMessage::TrackStarted(TrackAndPosition {
+        let _ = event_tx.send(PlaybackToLogicMessage::TrackStarted(TrackAndPosition {
             track_id,
             position,
         }));
@@ -171,7 +171,7 @@ impl PlaybackController {
             TrackLoadMode::Play => PlaybackState::Playing,
             TrackLoadMode::Paused(_) => PlaybackState::Paused,
         };
-        let _ = broadcast.send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
+        let _ = event_tx.send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
         Ok(())
     }
 
@@ -190,19 +190,19 @@ impl PlaybackController {
         state.next = None;
     }
 
-    /// Begins or resumes playback. Broadcasts `PlaybackStateChanged` if
+    /// Begins or resumes playback. Sends `PlaybackStateChanged` if
     /// the state actually changed.
     pub fn play(&self) {
         self.set_paused(false);
     }
 
-    /// Pauses playback. Broadcasts `PlaybackStateChanged` if the state
+    /// Pauses playback. Sends `PlaybackStateChanged` if the state
     /// actually changed.
     pub fn pause(&self) {
         self.set_paused(true);
     }
 
-    /// Toggles between playing and paused. Broadcasts
+    /// Toggles between playing and paused. Sends
     /// `PlaybackStateChanged` if the state actually changed.
     pub fn toggle(&self) {
         let target = {
@@ -213,7 +213,7 @@ impl PlaybackController {
     }
 
     fn set_paused(&self, paused: bool) {
-        let (changed, new_state, broadcast) = {
+        let (changed, new_state, event_tx) = {
             let mut state = self.state.lock().unwrap();
             let changed = state.paused != paused;
             state.paused = paused;
@@ -221,7 +221,7 @@ impl PlaybackController {
             (changed, new_state, state.event_tx.clone())
         };
         if changed {
-            let _ = broadcast.send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
+            let _ = event_tx.send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
         }
     }
 
@@ -229,7 +229,7 @@ impl PlaybackController {
     /// position is reported as zero, as a stopped track starts again from
     /// the beginning when it is played.
     pub fn stop(&self) {
-        let (track_id, broadcast) = {
+        let (track_id, event_tx) = {
             let mut state = self.state.lock().unwrap();
             let track_id = state.current.as_ref().map(|t| t.track_id.clone());
             state.current = None;
@@ -238,11 +238,11 @@ impl PlaybackController {
             state.seek_request = None;
             (track_id, state.event_tx.clone())
         };
-        let _ = broadcast.send(PlaybackToLogicMessage::PlaybackStateChanged(
+        let _ = event_tx.send(PlaybackToLogicMessage::PlaybackStateChanged(
             PlaybackState::Stopped,
         ));
         if let Some(track_id) = track_id {
-            let _ = broadcast.send(PlaybackToLogicMessage::PositionChanged(TrackAndPosition {
+            let _ = event_tx.send(PlaybackToLogicMessage::PositionChanged(TrackAndPosition {
                 track_id,
                 position: Duration::ZERO,
             }));
@@ -529,8 +529,7 @@ mod tests {
     use rodio::math::nz;
 
     fn ev_channel() -> PlaybackToLogicTx {
-        let (tx, _rx) = tokio::sync::broadcast::channel(64);
-        tx
+        std::sync::mpsc::channel().0
     }
 
     fn loaded(track_id: &str, samples: Vec<f32>, sr: u32) -> LoadedTrack {

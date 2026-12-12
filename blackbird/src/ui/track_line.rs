@@ -26,7 +26,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{
     list_view::Row,
     palette::{Colors, Palette},
-    truncate_to_width,
+    widgets::truncate_to_width,
 };
 
 /// A variable-width part of a track line.
