@@ -6,12 +6,16 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::Context as _;
 use serde::Deserialize;
 
 use crate::common::Albums;
 
 mod common;
 mod spotify;
+
+/// The score above which [`fuzzy_match`] takes two names to be the same.
+const MATCH_THRESHOLD: f64 = 0.8;
 
 /// Partial view of the shared blackbird config: only the fields this tool
 /// needs. Unknown sections written by the clients are ignored on load.
@@ -63,9 +67,11 @@ impl ServerAlbums {
         let normalized_artist = normalize_artist_name(artist);
         self.by_artist
             .iter()
-            .filter(|(server_artist, _)| fuzzy_match(&normalized_artist, server_artist) > 0.8)
+            .filter(|(server_artist, _)| {
+                fuzzy_match(&normalized_artist, server_artist) > MATCH_THRESHOLD
+            })
             .flat_map(|(_, albums)| albums)
-            .any(|server_album| fuzzy_match(&normalized_album, server_album) > 0.8)
+            .any(|server_album| fuzzy_match(&normalized_album, server_album) > MATCH_THRESHOLD)
             .then_some("fuzzy")
     }
 }
@@ -84,6 +90,8 @@ async fn main() -> anyhow::Result<()> {
 
     let spotify_data_path = std::env::args().nth(1).map(PathBuf::from);
     let output_dir = Path::new("spotcheck-output");
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let albums_path = output_dir.join("albums.ndjson");
 
     let albums = if let Some(spotify_data_path) = spotify_data_path {
@@ -95,7 +103,12 @@ async fn main() -> anyhow::Result<()> {
         albums
     } else {
         tracing::info!("Loading existing parsed data from output directory...");
-        Albums::load(&albums_path)?
+        Albums::load(&albums_path).with_context(|| {
+            format!(
+                "failed to load {}; pass the directory of a Spotify data export to parse it",
+                albums_path.display()
+            )
+        })?
     };
 
     tracing::info!("Sorting albums by play count...");
@@ -215,10 +228,6 @@ fn fuzzy_match(a: &str, b: &str) -> f64 {
 
     if a_lower == b_lower {
         return 1.0;
-    }
-
-    if a_lower.contains(&b_lower) || b_lower.contains(&a_lower) {
-        return 0.8;
     }
 
     let jaro = jaro_similarity(&a_lower, &b_lower);
@@ -507,6 +516,21 @@ mod tests {
         assert_eq!(strip_superfluous_words("edition"), "");
         assert_eq!(strip_superfluous_words("   edition   "), "");
         assert_eq!(strip_superfluous_words("edition album"), "album");
+    }
+
+    fn server_album(artist: &str, name: &str) -> blackbird_state::Album {
+        blackbird_state::Album {
+            name: name.into(),
+            artist: artist.into(),
+            ..blackbird_state::test_support::album(name)
+        }
+    }
+
+    #[test]
+    fn find_matches_an_artist_without_its_leading_article() {
+        let server_albums = ServerAlbums::new(&[server_album("The Beatles", "Abbey Road")]);
+        assert_eq!(server_albums.find("Beatles", "Abbey Road"), Some("fuzzy"));
+        assert_eq!(server_albums.find("Beatles", "Revolver"), None);
     }
 
     #[test]
