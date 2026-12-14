@@ -41,6 +41,7 @@ pub fn album(id: &str) -> Album {
         _genre: None,
         starred: false,
         created: "2024-01-01T00:00:00Z".into(),
+        play_count: None,
     }
 }
 

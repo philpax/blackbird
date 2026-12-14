@@ -7,8 +7,9 @@
 //!    queue is built around it however the rest of the sequence interleaves.
 //! 2. Load the library from the on-disk cache, if there is one, and show it.
 //! 3. Ping the server, then start the playback thread and restore the track.
-//! 4. Re-fetch the library from the server. If it differs from the cache,
-//!    replace the library with it and update the cache.
+//! 4. Bring the library up to date with the server, fetching no more than may
+//!    have changed (see [`blackbird_state::sync()`]). If it differs from the
+//!    cache, replace the library with it and update the cache.
 //!
 //! Each run belongs to a [`Session`](crate::session::Session). If the server
 //! settings change mid-run (see
@@ -18,12 +19,13 @@ use std::{sync::mpsc::Sender, time::Duration};
 
 use blackbird_state::{BuiltLibrary, RawLibrary, TrackId};
 use blackbird_subsonic as bs;
+use smol_str::SmolStr;
 
 use crate::{
     Library, LogicError, TrackAndPosition,
     audio::AudioSettings,
     deliver,
-    library_cache::{self, LibraryCache},
+    library_cache::{self, CachedLibrary, LibraryCache},
     playback_thread::{PlaybackThread, PlaybackThreadSendHandle, PlaybackToLogicTx, TrackLoadMode},
     queue::{self, RequestId, TrackLoader},
     session::{Internal, TaskContext},
@@ -54,8 +56,8 @@ impl InitialFetch {
     pub async fn run(self, restore: Option<TrackAndPosition>) {
         let restore = restore.and_then(|restore| self.claim_restore(restore));
 
-        let cached_encoded = self.load_cache().await;
-        let has_library = cached_encoded.is_some();
+        let cached = self.load_cache().await;
+        let has_library = cached.is_some();
 
         if let Err(error) = self.tasks.client.ping().await {
             if let Some(restore) = &restore {
@@ -84,7 +86,7 @@ impl InitialFetch {
         let ((), (), result) = tokio::join!(
             restore,
             self.fetch_extensions(),
-            self.refresh_library(cached_encoded)
+            self.refresh_library(cached)
         );
         if let Err(error) = result {
             self.report_failure(error, has_library);
@@ -110,12 +112,12 @@ impl InitialFetch {
         }
     }
 
-    /// Loads the library from the cache and shows it. Returns the cache's
-    /// encoded contents if it was loaded, for comparison with the fresh fetch.
-    async fn load_cache(&self) -> Option<Vec<u8>> {
+    /// Loads the library from the cache and shows it. Returns what was loaded,
+    /// if anything, to be brought up to date.
+    async fn load_cache(&self) -> Option<CachedLibrary> {
         let cache = self.cache.clone()?;
-        let (fetched, encoded) = run_blocking(move || match cache.load() {
-            Ok(Some(cached)) => Some((cached.library.build(), cached.encoded)),
+        let (fetched, cached) = run_blocking(move || match cache.load() {
+            Ok(Some(cached)) => Some((cached.library.clone().build(), cached)),
             Ok(None) => None,
             Err(e) => {
                 tracing::warn!("Ignoring the library cache: failed to {e}");
@@ -130,7 +132,7 @@ impl InitialFetch {
             return None;
         }
         tracing::info!("Loaded {track_count} tracks from the library cache");
-        Some(encoded)
+        Some(cached)
     }
 
     /// Fetches the server's OpenSubsonic extensions. This deliberately does
@@ -154,21 +156,28 @@ impl InitialFetch {
         }));
     }
 
-    /// Fetches the library from the server and, if it differs from
-    /// `cached_encoded`, replaces the library with it and updates the cache.
-    async fn refresh_library(&self, cached_encoded: Option<Vec<u8>>) -> bs::ClientResult<()> {
+    /// Brings the library up to date with the server and, if it differs from
+    /// `cached`, replaces the library with it and updates the cache.
+    async fn refresh_library(&self, cached: Option<CachedLibrary>) -> bs::ClientResult<()> {
         if let Some(mut st) = self.tasks.write_state() {
             st.library.begin_refresh();
         }
 
-        let raw = blackbird_state::fetch_raw(&self.tasks.client, |batch_count, total_count| {
-            tracing::info!("Fetched {batch_count} tracks, total {total_count} tracks");
-        })
-        .await?;
+        let (previous, cached) = match cached {
+            Some(CachedLibrary { library, encoded }) => {
+                let last_scan = library.last_scan.clone();
+                (Some(library), Some((encoded, last_scan)))
+            }
+            None => (None, None),
+        };
+        let raw =
+            blackbird_state::sync(&self.tasks.client, previous, |batch_count, total_count| {
+                tracing::info!("Fetched {batch_count} tracks, total {total_count} tracks");
+            })
+            .await?;
 
         let cache = self.cache.clone();
-        let Some(fetched) =
-            run_blocking(move || rebuild_if_changed(raw, cached_encoded, cache)).await
+        let Some(fetched) = run_blocking(move || rebuild_if_changed(raw, cached, cache)).await
         else {
             tracing::info!("The library is unchanged since it was cached");
             return Ok(());
@@ -262,22 +271,35 @@ impl InitialFetch {
     }
 }
 
-/// Builds `raw` into a library, unless it is identical to `cached_encoded`, in
-/// which case there is nothing to do and `None` is returned. A changed library
-/// is written to `cache`.
+/// Builds `raw` into a library, unless it is the one in the cache, in which
+/// case there is nothing to do and `None` is returned. `cached` is what the
+/// cache holds, encoded, along with its `last_scan`. Anything new is written
+/// to `cache`.
 fn rebuild_if_changed(
-    raw: RawLibrary,
-    cached_encoded: Option<Vec<u8>>,
+    mut raw: RawLibrary,
+    cached: Option<(Vec<u8>, Option<SmolStr>)>,
     cache: Option<LibraryCache>,
 ) -> Option<BuiltLibrary> {
+    let is_cached =
+        |encoded: &[u8]| matches!(&cached, Some((cached, _)) if cached.as_slice() == encoded);
     let encoded = library_cache::encode(&raw);
-    if cached_encoded.as_deref() == Some(encoded.as_slice()) {
+    if is_cached(&encoded) {
         return None;
     }
     if let Some(cache) = cache
         && let Err(e) = cache.store(&encoded)
     {
         tracing::warn!("Failed to {e}");
+    }
+    // A scan that found nothing new is remembered, so that the library isn't
+    // fetched again on its account, but the library shown is still the same.
+    if let Some((_, last_scan)) = &cached
+        && raw.last_scan != *last_scan
+    {
+        raw.last_scan = last_scan.clone();
+        if is_cached(&library_cache::encode(&raw)) {
+            return None;
+        }
     }
     Some(raw.build())
 }
@@ -565,6 +587,66 @@ mod tests {
         // Only the cache load populated the library.
         assert_eq!(h.populated_rx.try_iter().count(), 1);
         assert_eq!(errors(&h.errors_rx), []);
+    }
+
+    /// Makes `server` report when it last scanned.
+    fn respond_with_last_scan(server: &MockServer, last_scan: &str) {
+        server.respond(
+            "getScanStatus",
+            &format!(r#""scanStatus":{{"scanning":false,"count":2,"lastScan":"{last_scan}"}}"#),
+        );
+    }
+
+    /// Without a scan since the library was cached, what the user did
+    /// elsewhere is picked up without fetching the library again.
+    #[test]
+    fn stars_are_updated_without_fetching_the_library_again() {
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
+        respond_with_last_scan(&server, "scan 1");
+        warm_cache(&server, &dir);
+        let start = server.hit_endpoints().len();
+        server.respond(
+            "getStarred2",
+            r#""starred2":{"song":[{"id":"t2","isDir":false,"title":"Track t2"}]}"#,
+        );
+
+        let h = harness(server.base_url(), &dir);
+        let cache = h.run.cache.clone().unwrap();
+        block_on(h.run.run(None));
+
+        assert!(!server.hit_endpoints()[start..].contains(&"search3".to_string()));
+        assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
+        let is_starred =
+            |tracks: &dyn Fn(&TrackId) -> bool| ["t1", "t2"].map(|id| tracks(&TrackId(id.into())));
+        let st = h.state.read().unwrap();
+        assert_eq!(
+            is_starred(&|id| st.library.track(id).unwrap().starred),
+            [false, true]
+        );
+        let cached = cache.load().unwrap().unwrap().library;
+        assert_eq!(is_starred(&|id| cached.tracks[id].starred), [false, true]);
+        assert_eq!(errors(&h.errors_rx), []);
+    }
+
+    /// The scan is remembered, so that the next launch doesn't fetch the
+    /// library again on its account.
+    #[test]
+    fn a_scan_that_changed_nothing_is_remembered_without_replacing_the_library() {
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
+        respond_with_last_scan(&server, "scan 1");
+        warm_cache(&server, &dir);
+        respond_with_last_scan(&server, "scan 2");
+
+        let h = harness(server.base_url(), &dir);
+        let cache = h.run.cache.clone().unwrap();
+        block_on(h.run.run(None));
+
+        // Only the cache load populated the library.
+        assert_eq!(h.populated_rx.try_iter().count(), 1);
+        let cached = cache.load().unwrap().unwrap().library;
+        assert_eq!(cached.last_scan.as_deref(), Some("scan 2"));
     }
 
     #[test]

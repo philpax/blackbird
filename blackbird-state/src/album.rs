@@ -39,6 +39,9 @@ pub struct Album {
     pub starred: bool,
     /// The date the album was added to the library (ISO 8601 format).
     pub created: SmolStr,
+    /// The number of times the album's tracks have been played, as reported
+    /// by the server.
+    pub play_count: Option<u64>,
 }
 impl From<bs::AlbumID3> for Album {
     fn from(album: bs::AlbumID3) -> Self {
@@ -57,6 +60,7 @@ impl From<bs::AlbumID3> for Album {
             _genre: album.genre,
             starred: album.starred.is_some(),
             created: album.created.into(),
+            play_count: album.play_count,
         }
     }
 }

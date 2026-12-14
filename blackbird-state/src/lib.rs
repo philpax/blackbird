@@ -63,6 +63,9 @@ pub use group::Group;
 mod track;
 pub use track::{Track, TrackId};
 
+mod sync;
+pub use sync::sync;
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
@@ -173,6 +176,10 @@ pub struct RawLibrary {
     /// The sort names of the artists that have one; these are the only artist
     /// data used when building the library.
     pub artist_sort_names: BTreeMap<ArtistId, SmolStr>,
+    /// The server's last scan of its files before this was fetched, if it
+    /// says, for [`sync()`] to tell whether there has been another since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan: Option<SmolStr>,
 }
 
 /// The library built from a [`RawLibrary`] by [`RawLibrary::build`].
@@ -191,24 +198,35 @@ pub struct BuiltLibrary {
 }
 
 /// Fetches all albums, tracks, and artists from the server, without building
-/// any derived structures.
+/// any derived structures. `last_scan` is left for the caller to fill in.
 ///
 /// `on_tracks_fetched` is called with the number of tracks that were just fetched,
 /// as well as the total number of tracks fetched so far.
-pub async fn fetch_raw(
+async fn fetch_raw(
     client: &bs::Client,
     on_tracks_fetched: impl Fn(u32, u32),
 ) -> bs::ClientResult<RawLibrary> {
-    let (albums, tracks, artist_sort_names) = futures::try_join!(
-        Album::fetch_all(client),
+    // `sync` only checks the play counts of the tracks on albums whose own
+    // play count has changed. The albums are therefore fetched first: a play
+    // meanwhile may then be missing from the album's count, which makes the
+    // next sync check it, but never only from the track's.
+    let albums = fetch_albums(client).await?;
+    let (tracks, artist_sort_names) = futures::try_join!(
         fetch_all_tracks(client, on_tracks_fetched),
         fetch_all_artist_sort_names(client),
     )?;
     Ok(RawLibrary {
-        albums: albums.into_iter().map(|a| (a.id.clone(), a)).collect(),
+        albums,
         tracks,
         artist_sort_names,
+        last_scan: None,
     })
+}
+
+/// Fetches all albums from the server, by their IDs.
+async fn fetch_albums(client: &bs::Client) -> bs::ClientResult<BTreeMap<AlbumId, Album>> {
+    let albums = Album::fetch_all(client).await?;
+    Ok(albums.into_iter().map(|a| (a.id.clone(), a)).collect())
 }
 
 impl RawLibrary {
@@ -220,6 +238,7 @@ impl RawLibrary {
             albums,
             tracks,
             artist_sort_names,
+            last_scan: _,
         } = self;
         let albums: FxHashMap<AlbumId, Album> = albums.into_iter().collect();
 

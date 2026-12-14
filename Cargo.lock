@@ -271,12 +271,14 @@ name = "blackbird-state"
 version = "0.1.0"
 dependencies = [
  "blackbird-subsonic",
+ "blackbird-test-support",
  "futures",
  "icu_collator",
  "proptest",
  "rustc-hash",
  "serde",
  "smol_str",
+ "tracing",
 ]
 
 [[package]]

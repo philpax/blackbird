@@ -3,8 +3,8 @@
 //!
 //! The cache holds a [`RawLibrary`] (the data before sorting and grouping) as
 //! JSON, one file per server and user. It is only ever a starting point: the
-//! library is always re-fetched in the background, and the cache is replaced
-//! whenever the fetched data differs from it.
+//! library is always brought up to date in the background, and the cache is
+//! replaced whenever it has changed.
 //!
 //! The format version is part of the file name, so a build with a different
 //! format simply doesn't see files written by another build. Any file that
@@ -209,6 +209,25 @@ mod tests {
         );
         assert_eq!(track.play_count, Some(3));
         assert!(track.starred);
+    }
+
+    /// Fields that were added without bumping [`FORMAT_VERSION`] are missing
+    /// from the caches of earlier builds.
+    #[test]
+    fn a_cache_without_the_newer_fields_loads() {
+        let dir = TestDir::new();
+        let cache = LibraryCache::new(&dir, "http://server", "user");
+        let mut json = serde_json::to_value(library(&["t1"])).unwrap();
+        assert!(json.get("last_scan").is_none());
+        let album = json["albums"]["a1"].as_object_mut().unwrap();
+        album.remove("play_count").expect("the field was written");
+        cache.store(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = cache.load().unwrap().unwrap().library;
+
+        assert_eq!(loaded.tracks.len(), 1);
+        assert_eq!(loaded.last_scan, None);
+        assert_eq!(loaded.albums[&AlbumId("a1".into())].play_count, None);
     }
 
     #[test]

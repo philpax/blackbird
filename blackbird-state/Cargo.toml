@@ -11,9 +11,11 @@ icu_collator = { workspace = true }
 
 serde = { workspace = true }
 smol_str = { workspace = true }
+tracing = { workspace = true }
 
 [features]
 test-support = []
 
 [dev-dependencies]
+blackbird-test-support = { path = "../blackbird-test-support" }
 proptest = { workspace = true }
