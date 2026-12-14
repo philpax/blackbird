@@ -4,7 +4,7 @@
 //!
 //! [`QueueState`] (in [`state`]) keeps the rules tying its parts together;
 //! this module schedules plays and loads through it.
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 
 use blackbird_state::TrackId;
 use blackbird_subsonic::ClientResult;
@@ -12,11 +12,12 @@ use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 mod state;
 pub use state::QueueWindow;
-pub(crate) use state::{QueueState, RequestId, ShuffleSeeds, TargetStart};
+pub(crate) use state::{Download, QueueState, RequestId, ShuffleSeeds, TargetStart};
 
 use crate::{
     AppState, Logic, PlayPick, PlaybackMode,
     audio::replaygain_for_track,
+    audio_buffer::AudioBuffer,
     error::{LogicError, Named},
     library::Library,
     playback_thread::{
@@ -41,11 +42,11 @@ pub(crate) enum GroupDirection {
 }
 
 /// Builds the playback payload for `track_id`, attaching its ReplayGain.
-fn playback_for(library: &Library, track_id: TrackId, data: Arc<[u8]>) -> TrackPlayback {
+fn playback_for(library: &Library, track_id: TrackId, audio: AudioBuffer) -> TrackPlayback {
     let replaygain = replaygain_for_track(library, &track_id);
     TrackPlayback {
         track_id,
-        data,
+        audio,
         replaygain,
     }
 }
@@ -65,8 +66,9 @@ pub(crate) struct LoadFailure {
     pub request_id: RequestId,
 }
 
-/// Downloads tracks and hands the responses to the queue. Shared by the
-/// queue's own loads and the restore of the last session's track.
+/// Downloads tracks for the queue, and hands the target to the playback
+/// thread as soon as it can be played. Shared by the queue's own loads and
+/// the restore of the last session's track.
 #[derive(Clone)]
 pub(crate) struct TrackLoader {
     pub tasks: TaskContext,
@@ -78,46 +80,57 @@ impl TrackLoader {
     pub async fn start(self, start: TargetStart) {
         match start {
             TargetStart::Send(message) => self.playback_tx.send(message),
-            TargetStart::Load(track_id) => self.load(track_id).await,
+            TargetStart::Load(download) => self.load(download).await,
             TargetStart::Wait => {}
         }
     }
 
-    /// Downloads `track_id`, which must already be registered as loading,
-    /// and applies the response.
-    pub async fn load(self, track_id: TrackId) {
+    /// Carries out `download`, until it ends or is cancelled.
+    pub async fn load(self, download: Download) {
+        let Download { track_id, audio } = &download;
         tracing::debug!("Loading {track_id}");
-        let format = self.tasks.transcode.then(|| TRANSCODE_FORMAT.to_string());
-        let response = async {
-            let client = &self.tasks.client;
-            let stream = client.stream(track_id.0.as_str(), format, None).await?;
-            stream.read().await
+        let result = tokio::select! {
+            biased;
+            () = audio.cancelled() => {
+                tracing::debug!(
+                    target: PROFILE_TARGET,
+                    track = %track_id,
+                    bytes = audio.received(),
+                    "download cancelled"
+                );
+                return;
+            }
+            result = self.receive(&download) => result,
+        };
+        match &result {
+            Ok(()) => audio.complete(),
+            Err(_) => audio.fail(),
         }
-        .await
-        .map(Arc::from);
-        let succeeded = response.is_ok();
+
+        let succeeded = result.is_ok();
         let ended_at = Instant::now();
-        let (outcome, lock_wait) = {
+        let outcome = {
             let Some(mut st) = self.tasks.write_state() else {
                 return;
             };
             let lock_wait = ended_at.elapsed();
-            (apply_load_response(&mut st, response, &track_id), lock_wait)
-        };
-        tracing::debug!(
-            target: PROFILE_TARGET,
-            track = %track_id,
-            succeeded,
-            ?lock_wait,
-            "download applied"
-        );
-        match outcome {
-            LoadOutcome::Cached(message) => {
-                if let Some(message) = message {
-                    self.playback_tx.send(message);
-                }
-                self.tasks.notify(Internal::TrackCached);
+            let outcome = apply_load_result(&mut st, &download, result);
+            // Sent under the lock, so that it can't arrive after the message
+            // for a track that is picked meanwhile.
+            if let LoadOutcome::Cached(Some(message)) = &outcome {
+                self.playback_tx.send(message.clone());
             }
+            tracing::debug!(
+                target: PROFILE_TARGET,
+                track = %track_id,
+                succeeded,
+                ?lock_wait,
+                "download applied"
+            );
+            outcome
+        };
+        match outcome {
+            LoadOutcome::Cached(_) => self.tasks.notify(Internal::TrackCached),
             LoadOutcome::Ignored => {}
             LoadOutcome::Failed { error, skip } => {
                 self.tasks.errors.report(error);
@@ -127,18 +140,71 @@ impl TrackLoader {
             }
         }
     }
+
+    /// Fills the audio of `download` as it arrives, starting the target as
+    /// soon as it can be played.
+    async fn receive(&self, download: &Download) -> ClientResult<()> {
+        let Download { track_id, audio } = download;
+        let format = self.tasks.transcode.then(|| TRANSCODE_FORMAT.to_string());
+        let mut stream = self
+            .tasks
+            .client
+            .stream(track_id.0.as_str(), format, None)
+            .await?;
+        audio.expect_len(stream.announced_len());
+        while let Some(chunk) = stream.chunk().await? {
+            if audio.append(chunk.as_ref()) {
+                tracing::debug!(
+                    target: PROFILE_TARGET,
+                    track = %track_id,
+                    bytes = audio.received(),
+                    "download playable"
+                );
+                self.start_target(track_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the pending play of `track_id`, whose audio has become
+    /// playable, if it is the target.
+    fn start_target(&self, track_id: &TrackId) {
+        let Some(mut st) = self.tasks.write_state() else {
+            return;
+        };
+        // Sent under the lock, as in `load`.
+        if let Some(message) = start_if_target(&mut st, track_id) {
+            self.playback_tx.send(message);
+        }
+    }
 }
 
-/// What remains to be done after a load response has been applied.
+/// Starts the pending play of `track_id` if it is the target, and its audio
+/// is playable, returning the message to send to the playback thread.
+fn start_if_target(st: &mut AppState, track_id: &TrackId) -> Option<LogicToPlaybackMessage> {
+    if st.queue.current_target() != Some(track_id) {
+        return None;
+    }
+    // Loads only run with a playback thread.
+    match start_pending_play(st, true) {
+        TargetStart::Send(message) => Some(message),
+        TargetStart::Load(_) | TargetStart::Wait => None,
+    }
+}
+
+/// What remains to be done after the result of a load has been applied.
 #[derive(Debug)]
 enum LoadOutcome {
-    /// The track was cached; if it is the target, send the message to the
-    /// playback thread.
+    /// The track was cached; if it is the target, and wasn't already started
+    /// while it was downloading, send the message to the playback thread.
     Cached(Option<LogicToPlaybackMessage>),
-    /// The load failed, but nothing was waiting for it.
+    /// Another download took this one's place, or it was a prefetch that
+    /// failed. Prefetching resumes when the queue next moves, rather than
+    /// right away, so that a server that fails isn't asked over and over.
     Ignored,
     /// The target failed to load. Report the error and, if a failure is
-    /// given, skip past it.
+    /// given, skip past it. None is given if the target has started playing:
+    /// it plays what has arrived, and the queue moves on when that ends.
     Failed {
         error: LogicError,
         skip: Option<LoadFailure>,
@@ -165,29 +231,24 @@ pub(crate) fn target_failed(st: &mut AppState, track_id: &TrackId) -> Option<Loa
     }
 }
 
-/// Applies the response to a load of `track_id`.
-fn apply_load_response(
+/// Applies the result of `download`, whose audio has ended accordingly.
+fn apply_load_result(
     st: &mut AppState,
-    response: ClientResult<Arc<[u8]>>,
-    track_id: &TrackId,
+    download: &Download,
+    result: ClientResult<()>,
 ) -> LoadOutcome {
-    let is_target = st.queue.current_target() == Some(track_id);
-    match response {
-        Ok(data) => {
-            st.queue.finish_load(track_id, Some(data));
-            // Loads only run with a playback thread.
-            let start = is_target.then(|| start_pending_play(st, true));
-            LoadOutcome::Cached(match start {
-                Some(TargetStart::Send(message)) => Some(message),
-                _ => None,
-            })
+    let track_id = &download.track_id;
+    if !st.queue.finish_load(download) {
+        tracing::debug!("Load of {track_id} was superseded");
+        return LoadOutcome::Ignored;
+    }
+    match result {
+        Ok(()) => LoadOutcome::Cached(start_if_target(st, track_id)),
+        Err(e) if st.queue.current_target() != Some(track_id) => {
+            tracing::debug!("Load of {track_id}, which nothing is waiting for, failed: {e}");
+            LoadOutcome::Ignored
         }
         Err(e) => {
-            st.queue.finish_load(track_id, None);
-            if !st.queue.is_waiting_for_audio(track_id) {
-                tracing::debug!("Load of {track_id}, which nothing is waiting for, failed: {e}");
-                return LoadOutcome::Ignored;
-            }
             tracing::debug!("Load of the target {track_id} failed: {e}");
             let skip = target_failed(st, track_id);
             LoadOutcome::Failed {
@@ -369,9 +430,9 @@ impl Logic {
     fn start_target(&self, start: TargetStart) {
         match start {
             TargetStart::Send(message) => self.send_to_playback(message),
-            TargetStart::Load(track_id) => {
+            TargetStart::Load(download) => {
                 if let Some(loader) = self.track_loader() {
-                    self.spawn(loader.load(track_id));
+                    self.spawn(loader.load(download));
                 }
             }
             TargetStart::Wait => {}
@@ -404,11 +465,14 @@ impl Logic {
         })
     }
 
-    /// Ensures that the audio cache contains the tracks surrounding the
-    /// current queue position, and nothing else.
+    /// Works towards the audio cache containing the tracks surrounding the
+    /// current queue position, and nothing else. The tracks are downloaded
+    /// one after the other, so this is called again as each arrives.
     pub(super) fn ensure_cache_window(&self) {
-        let loader = self.track_loader();
-        let requests = {
+        let Some(loader) = self.track_loader() else {
+            return;
+        };
+        let download = {
             let mut st = self.write_state();
             // An empty queue means that the library hasn't loaded yet (e.g. a
             // restored track started before the library walk finished). Keep
@@ -418,28 +482,11 @@ impl Logic {
                 return;
             }
             let window = st.queue.window(CACHE_RADIUS);
-            st.queue.retain_cache(&window);
-
-            let mut requests = vec![];
-            if loader.is_some() {
-                for track_id in window.tracks() {
-                    if !st.queue.is_cached_or_loading(track_id) {
-                        st.queue.begin_load(track_id.clone());
-                        requests.push(track_id.clone());
-                    }
-                }
-            }
-            tracing::debug!(
-                "Cache window ensured around index {}: scheduled={}",
-                st.queue.current_index(),
-                requests.len()
-            );
-            requests
+            st.queue.retain_window(&window);
+            st.queue.begin_window_load(&window)
         };
-        if let Some(loader) = loader {
-            for track_id in requests {
-                self.spawn(loader.clone().load(track_id));
-            }
+        if let Some(download) = download {
+            self.spawn(loader.load(download));
         }
     }
 
@@ -455,10 +502,10 @@ impl Logic {
             else {
                 return;
             };
-            let Some((next_id, data)) = st.queue.stage_next(&playing) else {
+            let Some((next_id, audio)) = st.queue.stage_next(&playing) else {
                 return;
             };
-            playback_for(&st.library, next_id, data)
+            playback_for(&st.library, next_id, audio)
         };
         tracing::debug!(
             "Appending next track for gapless playback: {}",
@@ -719,12 +766,17 @@ fn shuffle_with_seed<T>(slice: &mut [T], seed: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, RwLock, mpsc},
+        time::Duration,
+    };
 
     use blackbird_state::TrackId;
+    use blackbird_subsonic::Client;
+    use blackbird_test_support::{MockServer, block_on};
 
     use super::*;
-    use crate::{Library, test_support::raw_library};
+    use crate::{Library, error::ErrorReporter, test_support::raw_library};
 
     /// Three albums by the same artist, so that the library lists them, and
     /// their tracks, in this order.
@@ -1019,36 +1071,48 @@ mod tests {
     }
 
     /// Sets up a state where `track_id` is the current target, being loaded
-    /// to be played in `mode`.
-    fn state_targeting(track_id: &TrackId, mode: TrackLoadMode) -> (AppState, RequestId) {
+    /// by the returned download to be played in `mode`.
+    fn state_targeting(track_id: &TrackId, mode: TrackLoadMode) -> (AppState, RequestId, Download) {
         let mut st = AppState::default();
         let request_id = st.queue.claim_target(track_id.clone());
         st.queue.play_target(mode);
-        assert!(matches!(
-            start_pending_play(&mut st, true),
-            TargetStart::Load(_)
-        ));
-        (st, request_id)
+        let TargetStart::Load(download) = start_pending_play(&mut st, true) else {
+            panic!("expected the target to be loaded");
+        };
+        (st, request_id, download)
     }
 
-    fn load_error() -> ClientResult<Arc<[u8]>> {
-        Err(blackbird_subsonic::ClientError::SubsonicError {
+    /// Ends `download` with an error, and applies that.
+    fn fail(st: &mut AppState, download: &Download) -> LoadOutcome {
+        download.audio.fail();
+        let error = blackbird_subsonic::ClientError::SubsonicError {
             code: 70,
             message: Some("not found".into()),
-        })
+        };
+        apply_load_result(st, download, Err(error))
     }
 
-    fn audio() -> ClientResult<Arc<[u8]>> {
-        Ok(Arc::from([1, 2, 3]))
+    /// Completes `download`, and applies that.
+    fn complete(st: &mut AppState, download: &Download) -> LoadOutcome {
+        download.audio.complete();
+        apply_load_result(st, download, Ok(()))
+    }
+
+    /// A WAV file holding a second of audio, and how much of it must arrive
+    /// for it to be playable.
+    fn wav() -> (Vec<u8>, usize) {
+        let mut data = b"RIFF\0\0\0\0WAVEdata\0\0\0\0".to_vec();
+        data.resize(1024 * 1024, 0);
+        (data, 600 * 1024)
     }
 
     #[test]
     fn failed_paused_restore_clears_target_without_skipping() {
         let track_id = TrackId("gone".into());
         let paused = TrackLoadMode::Paused(Duration::from_secs(5));
-        let (mut st, _) = state_targeting(&track_id, paused);
+        let (mut st, _, download) = state_targeting(&track_id, paused);
 
-        let outcome = apply_load_response(&mut st, load_error(), &track_id);
+        let outcome = fail(&mut st, &download);
 
         assert!(matches!(
             outcome,
@@ -1065,9 +1129,9 @@ mod tests {
     #[test]
     fn failed_play_schedules_skip() {
         let track_id = TrackId("broken".into());
-        let (mut st, request_id) = state_targeting(&track_id, TrackLoadMode::Play);
+        let (mut st, request_id, download) = state_targeting(&track_id, TrackLoadMode::Play);
 
-        let outcome = apply_load_response(&mut st, load_error(), &track_id);
+        let outcome = fail(&mut st, &download);
 
         let expected = LoadFailure {
             track_id: track_id.clone(),
@@ -1082,10 +1146,10 @@ mod tests {
     #[test]
     fn failed_load_of_a_track_that_is_no_longer_the_target_is_ignored() {
         let track_id = TrackId("t".into());
-        let (mut st, _) = state_targeting(&track_id, TrackLoadMode::Play);
+        let (mut st, _, download) = state_targeting(&track_id, TrackLoadMode::Play);
         st.queue.claim_target(TrackId("other".into()));
 
-        let outcome = apply_load_response(&mut st, load_error(), &track_id);
+        let outcome = fail(&mut st, &download);
 
         assert!(matches!(outcome, LoadOutcome::Ignored));
     }
@@ -1094,9 +1158,9 @@ mod tests {
     fn successful_paused_restore_loads_paused_at_position() {
         let track_id = TrackId("restored".into());
         let paused = TrackLoadMode::Paused(Duration::from_secs(5));
-        let (mut st, _) = state_targeting(&track_id, paused);
+        let (mut st, _, download) = state_targeting(&track_id, paused);
 
-        let outcome = apply_load_response(&mut st, audio(), &track_id);
+        let outcome = complete(&mut st, &download);
 
         match outcome {
             LoadOutcome::Cached(Some(LogicToPlaybackMessage::LoadTrack { track, mode })) => {
@@ -1114,7 +1178,7 @@ mod tests {
     #[test]
     fn a_target_claimed_twice_is_loaded_and_played_once() {
         let track_id = TrackId("t".into());
-        let (mut st, _) = state_targeting(&track_id, TrackLoadMode::Play);
+        let (mut st, _, download) = state_targeting(&track_id, TrackLoadMode::Play);
         st.queue.claim_target(track_id.clone());
         st.queue.play_target(TrackLoadMode::Play);
         assert!(matches!(
@@ -1122,7 +1186,7 @@ mod tests {
             TargetStart::Wait
         ));
 
-        let outcome = apply_load_response(&mut st, audio(), &track_id);
+        let outcome = complete(&mut st, &download);
 
         assert!(matches!(outcome, LoadOutcome::Cached(Some(_))));
         assert!(matches!(
@@ -1131,14 +1195,17 @@ mod tests {
         ));
     }
 
+    /// Nothing is played in place of a prefetched track that fails to load,
+    /// nor is the failure reported.
     #[test]
     fn failed_prefetch_leaves_the_target_alone() {
         let target = TrackId("current".into());
-        let (mut st, target_request) = state_targeting(&target, TrackLoadMode::Play);
+        let mut st = AppState::default();
+        let target_request = st.queue.claim_target(target.clone());
         let next = TrackId("next".into());
-        st.queue.begin_load(next.clone());
+        let download = st.queue.begin_load(next.clone());
 
-        let outcome = apply_load_response(&mut st, load_error(), &next);
+        let outcome = fail(&mut st, &download);
 
         assert!(matches!(outcome, LoadOutcome::Ignored));
         assert_eq!(st.queue.claimed_target(), Some((target, target_request)));
@@ -1147,14 +1214,134 @@ mod tests {
 
     #[test]
     fn successful_prefetch_only_fills_the_cache() {
-        let target = TrackId("current".into());
-        let (mut st, _) = state_targeting(&target, TrackLoadMode::Play);
+        let mut st = AppState::default();
+        st.queue.claim_target(TrackId("current".into()));
         let next = TrackId("next".into());
-        st.queue.begin_load(next.clone());
+        let download = st.queue.begin_load(next.clone());
 
-        let outcome = apply_load_response(&mut st, audio(), &next);
+        let outcome = complete(&mut st, &download);
 
         assert!(matches!(outcome, LoadOutcome::Cached(None)));
         assert!(st.queue.is_cached(&next));
+    }
+
+    /// A target that started while it was downloading plays what has arrived
+    /// if the download then fails, rather than being cut off.
+    #[test]
+    fn a_failed_load_of_a_playing_target_is_reported_without_skipping() {
+        let track_id = TrackId("t".into());
+        let (mut st, _, download) = state_targeting(&track_id, TrackLoadMode::Play);
+        let (wav, playable_len) = wav();
+        download.audio.expect_len(Some(wav.len() as u64));
+        assert!(download.audio.append(&wav[..playable_len]));
+        assert!(start_if_target(&mut st, &track_id).is_some());
+        st.queue.track_started(&track_id);
+
+        let outcome = fail(&mut st, &download);
+
+        assert!(matches!(outcome, LoadOutcome::Failed { skip: None, .. }));
+        assert_eq!(st.queue.current_target(), Some(&track_id));
+    }
+
+    /// The target doesn't share the connection with a prefetch.
+    #[test]
+    fn loading_the_target_cancels_any_other_download() {
+        let mut st = AppState::default();
+        let prefetched = TrackId("prefetched".into());
+        let prefetch = st.queue.begin_load(prefetched.clone());
+        let target = TrackId("target".into());
+        st.queue.claim_target(target.clone());
+        st.queue.play_target(TrackLoadMode::Play);
+
+        assert!(matches!(
+            start_pending_play(&mut st, true),
+            TargetStart::Load(_)
+        ));
+
+        // The prefetch can't complete any more, and how it ends is ignored.
+        let outcome = complete(&mut st, &prefetch);
+        assert!(matches!(outcome, LoadOutcome::Ignored));
+        assert!(!prefetch.audio.is_complete());
+        assert!(!st.queue.is_cached(&prefetched));
+        assert!(st.queue.is_loading(&target));
+    }
+
+    #[test]
+    fn the_window_is_downloaded_one_track_at_a_time_nearest_first() {
+        let mut queue = queue_of(&["a", "b", "c", "d", "e", "f"], 2);
+        let window = queue.window(2);
+        let mut order = vec![];
+        while let Some(download) = queue.begin_window_load(&window) {
+            assert!(queue.begin_window_load(&window).is_none());
+            download.audio.complete();
+            assert!(queue.finish_load(&download));
+            order.push(download.track_id);
+        }
+        assert_eq!(order, ids(&["c", "d", "b", "e", "a"]));
+    }
+
+    #[test]
+    fn only_downloads_outside_the_window_are_cancelled() {
+        let mut queue = queue_of(&["a", "b", "c", "d", "e", "f"], 0);
+        let window = queue.window(1);
+
+        queue.begin_load(TrackId("b".into()));
+        queue.retain_window(&window);
+        assert!(queue.is_loading(&TrackId("b".into())));
+
+        let outside = TrackId("d".into());
+        queue.begin_load(outside.clone());
+        queue.retain_window(&window);
+        assert!(!queue.is_loading(&outside));
+
+        // The target is wanted wherever it is.
+        queue.claim_target(outside.clone());
+        queue.begin_load(outside.clone());
+        queue.retain_window(&window);
+        assert!(queue.is_loading(&outside));
+    }
+
+    /// The target is sent to the playback thread while the server is still
+    /// sending it, and the download is abandoned once it isn't wanted.
+    #[test]
+    fn a_target_plays_before_its_download_completes() {
+        let server = MockServer::spawn();
+        let (wav, playable_len) = wav();
+        server.respond_stalling("stream", "audio/wav", &wav, playable_len);
+        let track_id = TrackId("t".into());
+        let (st, _, download) = state_targeting(&track_id, TrackLoadMode::Play);
+        let state = Arc::new(RwLock::new(st));
+        let (errors_tx, errors_rx) = mpsc::channel();
+        let (tasks, events, _playback_events) = TaskContext::new(
+            Client::new(server.base_url(), "user", "password", "blackbird-test"),
+            false,
+            state.clone(),
+            ErrorReporter::new(errors_tx),
+        );
+        let (playback_tx, playback_rx) = PlaybackThreadSendHandle::for_test();
+        let loader = TrackLoader { tasks, playback_tx };
+
+        block_on(async {
+            let loading = tokio::spawn(loader.load(download));
+            let message = loop {
+                match playback_rx.try_recv() {
+                    Ok(message) => break message,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            };
+            let LogicToPlaybackMessage::LoadTrack { track, mode } = message else {
+                panic!("expected a load, got {message:?}");
+            };
+            assert_eq!(track.track_id, track_id);
+            assert_eq!(mode, TrackLoadMode::Play);
+            assert!(track.audio.is_playable());
+            assert!(!track.audio.is_complete());
+
+            state.write().unwrap().queue.begin_load(TrackId("u".into()));
+            loading.await.unwrap();
+        });
+
+        assert!(events.try_recv().is_err());
+        assert!(errors_rx.try_recv().is_err());
     }
 }

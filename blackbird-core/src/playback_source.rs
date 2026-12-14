@@ -11,8 +11,8 @@
 //!
 //! [`PlaybackSource`] is attached once to the audio mixer; the playback
 //! thread drives it via [`PlaybackController`]. The source always emits
-//! samples (silence when nothing is loaded or when paused) so that the
-//! mixer never drops it.
+//! samples (silence when nothing is loaded, when paused, or while the track
+//! is waiting for its download) so that the mixer never drops it.
 
 use std::sync::{
     Arc, Mutex,
@@ -27,6 +27,7 @@ use rodio::{ChannelCount, SampleRate, Source};
 
 use crate::{
     audio::{AudioSettings, ReplayGainTrackInfo, db_to_linear, volume_to_amplitude},
+    audio_buffer::ReadAhead,
     playback_thread::{
         PlaybackState, PlaybackToLogicMessage, PlaybackToLogicTx, TrackLoadMode, TrackPlayback,
     },
@@ -48,6 +49,8 @@ type BoxedSource = Box<dyn Source<Item = f32> + Send>;
 struct LoadedTrack {
     track_id: TrackId,
     inner: rodio::source::TrackPosition<BoxedSource>,
+    /// How far the track's download is ahead of `inner`.
+    read_ahead: ReadAhead,
 }
 
 impl LoadedTrack {
@@ -77,7 +80,9 @@ struct State {
     next: Option<LoadedTrack>,
     paused: bool,
     /// Set by [`PlaybackController::seek`] and applied at the start of the
-    /// next frame. Coalesces multiple seeks issued until then.
+    /// next frame, or once the track has been downloaded, as finding a
+    /// position can involve reading any part of it. Coalesces multiple seeks
+    /// issued until then.
     seek_request: Option<Duration>,
     /// The channel that the next sample is for. Playback only switches to or
     /// from silence, and only seeks, at the start of a frame, as the channels
@@ -269,7 +274,7 @@ impl PlaybackController {
         }
     }
 
-    /// Records a seek to be applied on the next audio-thread poll.
+    /// Records a seek to be applied by the audio thread once it can be.
     pub fn seek(&self, position: Duration) {
         let mut state = self.state.lock().unwrap();
         state.seek_request = Some(position);
@@ -293,12 +298,13 @@ impl PlaybackController {
         self.replaygain.set_preamp_db(preamp_db);
     }
 
-    /// Snapshots the currently playing track and its position, if any.
+    /// Snapshots the currently playing track and its position, if any. While
+    /// a seek is waiting to be applied, that is the position it is to.
     pub fn current_position(&self) -> Option<TrackAndPosition> {
         let state = self.state.lock().unwrap();
         state.current.as_ref().map(|t| TrackAndPosition {
             track_id: t.track_id.clone(),
-            position: t.position(),
+            position: state.seek_request.unwrap_or_else(|| t.position()),
         })
     }
 
@@ -317,19 +323,23 @@ fn derive_state(has_current: bool, paused: bool) -> PlaybackState {
 }
 
 impl State {
-    /// Applies a pending seek, and returns whether the frame
+    /// Applies a pending seek if it can be, and returns whether the frame
     /// that is about to start is silent.
     fn start_frame(&mut self) -> bool {
         let Some(track) = self.current.as_mut() else {
             self.seek_request = None;
             return true;
         };
-        if let Some(pos) = self.seek_request.take()
-            && let Err(e) = track.inner.try_seek(pos)
-        {
-            tracing::debug!("Failed to seek {} to {pos:?}: {e}", track.track_id);
+        if let Some(pos) = self.seek_request {
+            if !track.read_ahead.has_ended() {
+                return true;
+            }
+            self.seek_request = None;
+            if let Err(e) = track.inner.try_seek(pos) {
+                tracing::debug!("Failed to seek {} to {pos:?}: {e}", track.track_id);
+            }
         }
-        self.paused
+        self.paused || !track.read_ahead.is_ready()
     }
 
     /// The next sample of the current track, moving on to the next track when
@@ -449,14 +459,15 @@ fn decode_track(
 ) -> Result<LoadedTrack, DecoderError> {
     let TrackPlayback {
         track_id,
-        data,
+        audio,
         replaygain,
     } = track;
-    let bytes = data.len();
+    let (reader, read_ahead) = audio.reader();
+    let bytes = audio.byte_len();
     let started_at = Instant::now();
     let decoder = rodio::decoder::DecoderBuilder::new()
-        .with_byte_len(data.len() as u64)
-        .with_data(std::io::Cursor::new(data))
+        .with_byte_len(bytes)
+        .with_data(reader)
         .build()?;
     tracing::debug!(
         target: PROFILE_TARGET,
@@ -474,7 +485,11 @@ fn decode_track(
         None => Box::new(decoder),
     };
     let inner = boxed.track_position();
-    Ok(LoadedTrack { track_id, inner })
+    Ok(LoadedTrack {
+        track_id,
+        inner,
+        read_ahead,
+    })
 }
 
 /// Shared, lock-free settings read per sample by every queued
@@ -574,6 +589,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_buffer::AudioBuffer;
     use rodio::buffer::SamplesBuffer;
     use rodio::math::nz;
 
@@ -588,6 +604,7 @@ mod tests {
         LoadedTrack {
             track_id: TrackId(track_id.into()),
             inner: boxed.track_position(),
+            read_ahead: AudioBuffer::from([].as_slice()).reader().1,
         }
     }
 
@@ -693,18 +710,109 @@ mod tests {
         (data, samples)
     }
 
+    /// Loads a track from `audio`, as the playback thread does.
+    fn load(ctrl: &PlaybackController, audio: &AudioBuffer, mode: TrackLoadMode) {
+        let track = TrackPlayback {
+            track_id: TrackId("t".into()),
+            audio: audio.clone(),
+            replaygain: None,
+        };
+        ctrl.load_track(track, mode).unwrap();
+    }
+
+    /// Takes `len` samples from `src`, and returns those that aren't silence,
+    /// checking that each is for the channel it is played on.
+    fn audible(src: &mut PlaybackSource, len: usize) -> Vec<f32> {
+        assert_eq!(len % 2, 0);
+        src.take(len)
+            .enumerate()
+            .filter(|(_, sample)| *sample != 0.0)
+            .inspect(|(index, sample)| assert_eq!(*sample > 0.0, index % 2 == 0))
+            .map(|(_, sample)| sample)
+            .collect()
+    }
+
+    /// The playback position isn't lost, nor are the channels swapped, when a
+    /// track catches up with its download.
+    #[test]
+    fn a_track_pauses_where_its_download_is_behind() {
+        let (wav, samples) = stereo_wav(500_000);
+        let half = wav.len() / 2;
+        let audio = AudioBuffer::new();
+        audio.expect_len(Some(wav.len() as u64));
+        assert!(audio.append(&wav[..half]));
+        let (ctrl, mut src) =
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), ev_channel());
+        load(&ctrl, &audio, TrackLoadMode::Play);
+
+        let mut played = audible(&mut src, samples.len());
+        assert!(!played.is_empty());
+        // It stops before it runs out, as the audio thread would otherwise
+        // have to wait for the rest.
+        assert!(played.len() < half / 2);
+        assert!(audible(&mut src, 1000).is_empty());
+
+        audio.append(&wav[half..]);
+        audio.complete();
+        played.extend(audible(&mut src, samples.len()));
+        assert!(played == samples, "the samples differ");
+    }
+
+    #[test]
+    fn a_seek_waits_for_the_download() {
+        let (wav, samples) = stereo_wav(500_000);
+        let audio = AudioBuffer::new();
+        audio.expect_len(Some(wav.len() as u64));
+        audio.append(&wav[..wav.len() / 2]);
+        let (ctrl, mut src) =
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), ev_channel());
+        let position = Duration::from_secs(5);
+        load(&ctrl, &audio, TrackLoadMode::Paused(position));
+        ctrl.play();
+
+        assert!(audible(&mut src, 1000).is_empty());
+        // The position is where it will play from, not where it waits.
+        assert_eq!(ctrl.current_position().unwrap().position, position);
+
+        audio.append(&wav[wav.len() / 2..]);
+        audio.complete();
+        let start = position.as_secs() as usize * WAV_RATE as usize * 2;
+        assert_eq!(audible(&mut src, 1000), samples[start..start + 1000]);
+    }
+
+    /// A track whose download fails plays what has arrived, and then ends.
+    #[test]
+    fn a_track_ends_where_its_download_failed() {
+        let (wav, samples) = stereo_wav(500_000);
+        let half = wav.len() / 2;
+        let audio = AudioBuffer::new();
+        audio.expect_len(Some(wav.len() as u64));
+        audio.append(&wav[..half]);
+        let (event_tx, events) = std::sync::mpsc::channel();
+        let (ctrl, mut src) =
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), event_tx);
+        load(&ctrl, &audio, TrackLoadMode::Play);
+        audio.fail();
+
+        let played = audible(&mut src, samples.len());
+
+        // All but at most the packet that the end falls in.
+        assert!(played.len() > half / 2 - 10_000);
+        assert!(played == samples[..played.len()], "the samples differ");
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, PlaybackToLogicMessage::TrackEnded))
+        );
+    }
+
     /// Pausing mid-frame mustn't swap the channels of what follows.
     #[test]
     fn pausing_takes_effect_between_frames() {
         let (wav, samples) = stereo_wav(1000);
         let (ctrl, mut src) =
             PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), ev_channel());
-        let track = TrackPlayback {
-            track_id: TrackId("t".into()),
-            data: wav.into(),
-            replaygain: None,
-        };
-        ctrl.load_track(track, TrackLoadMode::Play).unwrap();
+        load(&ctrl, &wav.as_slice().into(), TrackLoadMode::Play);
 
         assert_eq!(src.next(), Some(samples[0]));
         ctrl.pause();

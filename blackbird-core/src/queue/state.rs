@@ -3,10 +3,10 @@
 //!
 //! The fields are private to this module, so that the rules tying them
 //! together (request ids, wraparound, the gapless next track, and one
-//! download per track) are kept here, whatever else shares the queue module.
+//! download at a time) are kept here, whatever else shares the queue module.
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
+    collections::HashMap,
+    iter,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,6 +14,7 @@ use blackbird_state::TrackId;
 
 use crate::{
     PlaybackMode,
+    audio_buffer::AudioBuffer,
     library::Library,
     playback_thread::{LogicToPlaybackMessage, TrackLoadMode},
 };
@@ -45,11 +46,28 @@ struct PendingPlay {
 pub(crate) enum TargetStart {
     /// Hand the target to the playback thread with this message.
     Send(LogicToPlaybackMessage),
-    /// Download the target, which has been registered as loading.
-    Load(TrackId),
+    /// Carry out this download of the target.
+    Load(Download),
     /// Nothing to do: there is no pending play, or the target is already on
     /// its way.
     Wait,
+}
+
+/// A download of a track's audio, which fills `audio` as it arrives.
+#[derive(Debug, Clone)]
+pub(crate) struct Download {
+    pub track_id: TrackId,
+    pub audio: AudioBuffer,
+}
+
+/// The download in progress, which is cancelled when this is dropped, unless
+/// it has ended.
+struct ActiveDownload(Download);
+
+impl Drop for ActiveDownload {
+    fn drop(&mut self) {
+        self.0.audio.cancel();
+    }
 }
 
 /// The seeds the shuffle modes order the queue with. Each shuffle axis has
@@ -98,15 +116,30 @@ impl QueueWindow {
     pub fn current(&self) -> Option<&TrackId> {
         self.current.map(|index| &self.tracks[index])
     }
+
+    /// The tracks in the order their audio is wanted: the current track, then
+    /// the others by their distance from it, with the upcoming one first.
+    fn by_priority(&self) -> impl Iterator<Item = &TrackId> {
+        self.current.into_iter().flat_map(|current| {
+            let upcoming = self.tracks[current..].iter().map(Some);
+            let previous = self.tracks[..current].iter().rev().map(Some);
+            // The window reaches equally far either side.
+            upcoming
+                .zip(iter::once(None).chain(previous))
+                .flat_map(|(upcoming, previous)| [upcoming, previous])
+                .flatten()
+        })
+    }
 }
 
 /// The queue's part of the [`AppState`](crate::AppState).
 pub(crate) struct QueueState {
     seeds: ShuffleSeeds,
-    audio_cache: HashMap<TrackId, Arc<[u8]>>,
-    /// The tracks being downloaded. A track is only ever downloaded once at a
-    /// time, whoever asked for it.
-    loading: HashSet<TrackId>,
+    /// The audio of tracks that have been downloaded completely.
+    audio_cache: HashMap<TrackId, AudioBuffer>,
+    /// The track being downloaded. There is one at a time, so that the target
+    /// doesn't share the connection with tracks that are wanted later.
+    loading: Option<ActiveDownload>,
     request_counter: u64,
     /// The track that should be playing, once it has loaded.
     current_target: Option<TrackId>,
@@ -137,7 +170,7 @@ impl QueueState {
                 groups: next_seed(seed),
             },
             audio_cache: HashMap::new(),
-            loading: HashSet::new(),
+            loading: None,
             request_counter: 0,
             current_target: None,
             current_target_request_id: None,
@@ -356,20 +389,11 @@ impl QueueState {
         Some((self.pending_play?.mode, self.current_target_request_id?))
     }
 
-    /// Whether `track_id` is the target, and its play is still waiting for
-    /// its audio.
-    pub fn is_waiting_for_audio(&self, track_id: &TrackId) -> bool {
-        self.current_target.as_ref() == Some(track_id)
-            && self
-                .pending_play
-                .is_some_and(|pending| !pending.handed_over)
-    }
-
     /// Works out how to get the target's pending play going: hand the target
-    /// to the playback thread if its audio is cached, or download it if it
-    /// isn't being downloaded already. Without a playback thread there is
-    /// nothing to hand it to, so it waits. A download is registered as
-    /// loading.
+    /// to the playback thread if enough of its audio has arrived to play, or
+    /// download it if it isn't being downloaded already, in place of any
+    /// other download. Without a playback thread there is nothing to hand it
+    /// to, so it waits.
     pub fn start_pending_play(
         &mut self,
         library: &Library,
@@ -381,21 +405,28 @@ impl QueueState {
         if pending.handed_over || !has_playback_thread {
             return TargetStart::Wait;
         }
-        if let Some(data) = self.audio_cache.get(track_id) {
-            pending.handed_over = true;
-            let mode = pending.mode;
-            tracing::debug!("Handing {track_id} to the playback thread as {mode:?}");
-            return TargetStart::Send(LogicToPlaybackMessage::LoadTrack {
-                track: super::playback_for(library, track_id.clone(), data.clone()),
-                mode,
-            });
+        let loading = self.loading.as_ref().map(|active| &active.0);
+        let audio = self.audio_cache.get(track_id).or_else(|| {
+            loading
+                .filter(|download| download.track_id == *track_id)
+                .map(|download| &download.audio)
+        });
+        match audio {
+            Some(audio) if audio.is_playable() => {
+                pending.handed_over = true;
+                let mode = pending.mode;
+                tracing::debug!("Handing {track_id} to the playback thread as {mode:?}");
+                TargetStart::Send(LogicToPlaybackMessage::LoadTrack {
+                    track: super::playback_for(library, track_id.clone(), audio.clone()),
+                    mode,
+                })
+            }
+            Some(_) => TargetStart::Wait,
+            None => {
+                let track_id = track_id.clone();
+                TargetStart::Load(self.begin_load(track_id))
+            }
         }
-        if self.loading.contains(track_id) {
-            return TargetStart::Wait;
-        }
-        let track_id = track_id.clone();
-        self.loading.insert(track_id.clone());
-        TargetStart::Load(track_id)
     }
 
     /// Updates the queue for `track_id` having started on the playback
@@ -424,36 +455,64 @@ impl QueueState {
 
 /// The audio cache, downloads, and the gapless next track.
 impl QueueState {
-    /// Whether `track_id`'s audio is cached, or being downloaded.
-    pub fn is_cached_or_loading(&self, track_id: &TrackId) -> bool {
-        self.audio_cache.contains_key(track_id) || self.loading.contains(track_id)
+    /// Begins a download of `track_id`, in place of any other, and returns it
+    /// to be carried out.
+    pub fn begin_load(&mut self, track_id: TrackId) -> Download {
+        let download = Download {
+            track_id,
+            audio: AudioBuffer::new(),
+        };
+        self.loading = Some(ActiveDownload(download.clone()));
+        download
     }
 
-    /// Records that `track_id` is being downloaded, so that nothing requests
-    /// it again meanwhile.
-    pub fn begin_load(&mut self, track_id: TrackId) {
-        self.loading.insert(track_id);
-    }
-
-    /// Records that the download of `track_id` finished, with its audio if
-    /// it succeeded. Either way, the track can be requested again.
-    pub fn finish_load(&mut self, track_id: &TrackId, data: Option<Arc<[u8]>>) {
-        self.loading.remove(track_id);
-        if let Some(data) = data {
-            self.audio_cache.insert(track_id.clone(), data);
+    /// Begins a download of the track in `window` whose audio is wanted next,
+    /// if nothing is being downloaded and there is one.
+    pub fn begin_window_load(&mut self, window: &QueueWindow) -> Option<Download> {
+        if self.loading.is_some() {
+            return None;
         }
+        let track_id = window
+            .by_priority()
+            .find(|track_id| !self.audio_cache.contains_key(track_id))?;
+        Some(self.begin_load(track_id.clone()))
     }
 
-    /// Drops the cached audio of every track outside `window`.
-    pub fn retain_cache(&mut self, window: &QueueWindow) {
+    /// Records that `download` has ended, caching its audio if it is
+    /// complete. Either way, the track can be requested again. Returns `false`
+    /// if another download has taken its place, so that its outcome no longer
+    /// matters.
+    pub fn finish_load(&mut self, download: &Download) -> bool {
+        let is_active = self
+            .loading
+            .as_ref()
+            .is_some_and(|active| active.0.audio.is_same(&download.audio));
+        if is_active {
+            self.loading = None;
+            if download.audio.is_complete() {
+                self.audio_cache
+                    .insert(download.track_id.clone(), download.audio.clone());
+            }
+        }
+        is_active
+    }
+
+    /// Drops the cached audio of every track outside `window`, and cancels
+    /// the download of one, unless it is the target.
+    pub fn retain_window(&mut self, window: &QueueWindow) {
         self.audio_cache
             .retain(|track_id, _| window.tracks().contains(track_id));
+        let target = self.current_target.as_ref();
+        self.loading.take_if(|active| {
+            let track_id = &active.0.track_id;
+            !window.tracks().contains(track_id) && target != Some(track_id)
+        });
     }
 
     /// Stages the next track for gapless playback after `playing`, returning
     /// it and its audio, if `playing` is the target, the next track's audio
     /// is cached, and it isn't staged already.
-    pub fn stage_next(&mut self, playing: &TrackId) -> Option<(TrackId, Arc<[u8]>)> {
+    pub fn stage_next(&mut self, playing: &TrackId) -> Option<(TrackId, AudioBuffer)> {
         if self.current_target.as_ref() != Some(playing) {
             return None;
         }
@@ -461,9 +520,9 @@ impl QueueState {
         if self.next_track_appended.as_ref() == Some(&next_id) {
             return None;
         }
-        let data = self.audio_cache.get(&next_id)?.clone();
+        let audio = self.audio_cache.get(&next_id)?.clone();
         self.next_track_appended = Some(next_id.clone());
-        Some((next_id, data))
+        Some((next_id, audio))
     }
 
     /// Forgets the gapless next track. The returned message must be sent to
@@ -476,7 +535,9 @@ impl QueueState {
 
     #[cfg(test)]
     pub fn is_loading(&self, track_id: &TrackId) -> bool {
-        self.loading.contains(track_id)
+        self.loading
+            .as_ref()
+            .is_some_and(|active| active.0.track_id == *track_id)
     }
 
     #[cfg(test)]

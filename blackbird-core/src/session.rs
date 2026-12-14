@@ -51,7 +51,8 @@ pub(crate) enum Internal {
     /// The queue target failed to load, and should be skipped if it still is
     /// the target.
     LoadFailed(LoadFailure),
-    /// A track's audio was added to the cache.
+    /// A track's audio was added to the cache, so that the next download can
+    /// begin.
     TrackCached,
 }
 

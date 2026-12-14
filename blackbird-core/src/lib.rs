@@ -21,6 +21,7 @@ use std::{
 };
 
 mod audio;
+mod audio_buffer;
 pub use audio::{AudioSettings, ReplayGainSettings};
 
 #[cfg(feature = "audio")]
@@ -391,8 +392,7 @@ impl Logic {
                 }
                 Internal::LibraryReplaced => self.refresh_after_library_replaced(),
                 Internal::LoadFailed(failure) => self.skip_failed_target(failure),
-                // Only the gapless next track below depends on the cache.
-                Internal::TrackCached => {}
+                Internal::TrackCached => self.ensure_cache_window(),
             }
         }
 
@@ -1800,6 +1800,28 @@ mod tests {
         assert_eq!(st.current_track_and_position, Some(late));
     }
 
+    /// The tracks around the target are only downloaded once it has been, one
+    /// after the other.
+    #[test]
+    fn the_next_track_is_downloaded_once_the_target_is_cached() {
+        let target = TrackId("t1".into());
+        let (mut logic, _quiet, _) = logic_playing(&target, PlaybackState::Playing);
+        logic.replace_library(raw_library(&[("a1", &["t1", "t2", "t3"])]));
+        logic.request_play_track(&target, PlayPick::Anchor);
+        assert!(logic.read_state().queue.is_loading(&target));
+
+        {
+            let mut st = logic.write_state();
+            let download = st.queue.begin_load(target.clone());
+            download.audio.complete();
+            assert!(st.queue.finish_load(&download));
+        }
+        logic.session.tasks.notify(Internal::TrackCached);
+        logic.update();
+
+        assert!(logic.read_state().queue.is_loading(&TrackId("t2".into())));
+    }
+
     #[test]
     fn a_decode_failure_of_a_track_no_longer_the_target_does_not_skip() {
         let (mut logic, quiet, _) = logic_playing(&TrackId("t1".into()), PlaybackState::Playing);
@@ -1878,7 +1900,7 @@ mod tests {
     fn playing_a_track_that_is_loading_waits_for_its_download() {
         let (logic, _quiet, _) = logic_playing(&TrackId("t".into()), PlaybackState::Playing);
         let next = TrackId("next".into());
-        logic.write_state().queue.begin_load(next.clone());
+        let download = logic.write_state().queue.begin_load(next.clone());
 
         logic.schedule_play_track(&next);
         let mut st = logic.write_state();
@@ -1887,7 +1909,9 @@ mod tests {
             queue::TargetStart::Wait
         ));
 
-        st.queue.cache(next.clone(), &[1, 2, 3]);
+        download.audio.append(&[1, 2, 3]);
+        download.audio.complete();
+        assert!(st.queue.finish_load(&download));
         assert!(matches!(
             queue::start_pending_play(&mut st, true),
             queue::TargetStart::Send(LogicToPlaybackMessage::LoadTrack { track, mode: TrackLoadMode::Play })

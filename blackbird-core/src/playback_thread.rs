@@ -2,10 +2,7 @@
 //! messages exchanged with it: requests from the logic, and the events it
 //! sends back.
 use std::{
-    sync::{
-        Arc,
-        mpsc::{Receiver, Sender},
-    },
+    sync::mpsc::{Receiver, Sender},
     time::Duration,
 };
 
@@ -13,6 +10,7 @@ use blackbird_state::TrackId;
 
 use crate::{
     audio::{AudioSettings, ReplayGainTrackInfo},
+    audio_buffer::AudioBuffer,
     types::TrackAndPosition,
 };
 
@@ -36,9 +34,9 @@ pub(crate) enum TrackLoadMode {
 )]
 pub(crate) struct TrackPlayback {
     pub track_id: TrackId,
-    /// Shared with the audio cache, as a track's audio can be tens of
-    /// megabytes.
-    pub data: Arc<[u8]>,
+    /// Playable, but possibly still being downloaded. Shared with the audio
+    /// cache, as a track's audio can be tens of megabytes.
+    pub audio: AudioBuffer,
     /// ReplayGain coefficients. `None` means the track has no metadata and
     /// is played back untouched (no preamp or clipping clamp applied).
     pub replaygain: Option<ReplayGainTrackInfo>,
@@ -53,6 +51,13 @@ pub(crate) struct PlaybackThread {
 #[derive(Clone)]
 pub(crate) struct PlaybackThreadSendHandle(Sender<LogicToPlaybackMessage>);
 impl PlaybackThreadSendHandle {
+    /// A handle whose messages go to the returned receiver.
+    #[cfg(test)]
+    pub fn for_test() -> (Self, Receiver<LogicToPlaybackMessage>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self(tx), rx)
+    }
+
     /// Sends a message to the playback thread.
     ///
     /// The thread shuts down when its `PlaybackThread` is dropped (e.g. when
@@ -61,7 +66,6 @@ impl PlaybackThreadSendHandle {
     /// go, so they are dropped.
     pub fn send(&self, message: LogicToPlaybackMessage) {
         if self.0.send(message).is_err() {
-            // The message isn't logged, as it may contain a whole track's audio.
             tracing::debug!("Dropping a message for a playback thread that has shut down");
         }
     }
@@ -265,12 +269,21 @@ fn run(
         let timeout = next_position_update.saturating_duration_since(std::time::Instant::now());
         match playback_rx.recv_timeout(timeout) {
             Ok(message) => match message {
+                // The logic has moved on from a track whose download was
+                // cancelled, and does so itself when one fails.
+                LTPM::LoadTrack { track, .. } if track.audio.is_interrupted() => {
+                    tracing::debug!("Not loading {}: its download ended early", track.track_id);
+                }
                 LTPM::LoadTrack { track, mode } => {
                     let track_id = track.track_id.clone();
+                    let audio = track.audio.clone();
                     match controller.load_track(track, mode) {
                         Ok(()) => {
                             inaudible = (mode == TrackLoadMode::Play)
                                 .then(|| (track_id, std::time::Instant::now()));
+                        }
+                        Err(_) if audio.is_interrupted() => {
+                            tracing::debug!("Not loading {track_id}: its download ended early");
                         }
                         Err(e) => {
                             controller.stop();
@@ -389,7 +402,7 @@ mod tests {
             .send(LogicToPlaybackMessage::LoadTrack {
                 track: TrackPlayback {
                     track_id: TrackId("t".into()),
-                    data: Arc::from([]),
+                    audio: AudioBuffer::new(),
                     replaygain: None,
                 },
                 mode: TrackLoadMode::Play,

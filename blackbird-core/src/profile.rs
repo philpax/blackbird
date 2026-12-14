@@ -7,15 +7,20 @@
 //! 1. `play requested`: the queue was prepared around the track.
 //! 2. `play scheduled`: the track became the queue target, and its audio was
 //!    found to be cached, or a download of it was started.
-//! 3. `request sent` and `request finished`: the download itself, logged for
-//!    every request to the server, as the others compete with it.
-//! 4. `download applied`: the audio was cached, and sent to the playback thread
-//!    if the track is the target.
+//! 3. `request sent`: the download began. Requests are logged whatever they are
+//!    for, as the others compete with it.
+//! 4. `download playable`: enough of the audio arrived to play the track, which
+//!    was sent to the playback thread if it is the target. Not every format can
+//!    be played early; see [`crate::audio_buffer`].
 //! 5. `track decoded` and `track loaded`: the playback thread opened the audio
 //!    and made it the current track.
 //! 6. `track started`: the main thread learned of it, which ends the wait shown
 //!    to the user.
 //! 7. `track audible`: the audio device has consumed some of the track.
+//! 8. `request finished` and `download applied`: the rest of the audio arrived,
+//!    and was cached. If the track couldn't be played early, this comes before
+//!    the playback thread opens it. A download that is no longer wanted ends
+//!    with `download cancelled` instead.
 use blackbird_subsonic as bs;
 
 /// The log target of the steps of loading a track.
