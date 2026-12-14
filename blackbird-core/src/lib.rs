@@ -1771,6 +1771,35 @@ mod tests {
         assert_eq!(logic.read_state().queue.current_target(), Some(&pick));
     }
 
+    /// A track can start just as another is picked, in which case the main
+    /// thread only learns of it after the pick. The pick must still play.
+    #[test]
+    fn a_track_that_starts_late_does_not_replace_a_newer_pick() {
+        let (mut logic, _quiet, _) = logic_playing(&TrackId("t1".into()), PlaybackState::Playing);
+        logic.replace_library(raw_library(&[("a1", &["t1", "t2", "t3"])]));
+        let pick = TrackId("t3".into());
+        logic.request_play_track(&pick, PlayPick::Anchor);
+        let late = TrackAndPosition {
+            track_id: TrackId("t2".into()),
+            position: Duration::ZERO,
+        };
+        logic
+            .session
+            .tasks
+            .playback_events
+            .send(PlaybackToLogicMessage::TrackStarted(late.clone()))
+            .unwrap();
+
+        logic.update();
+
+        let st = logic.read_state();
+        assert_eq!(st.queue.current_target(), Some(&pick));
+        assert_eq!(st.queue.current(), Some(&pick));
+        assert!(st.queue.has_pending_play());
+        // What is heard is still shown until then.
+        assert_eq!(st.current_track_and_position, Some(late));
+    }
+
     #[test]
     fn a_decode_failure_of_a_track_no_longer_the_target_does_not_skip() {
         let (mut logic, quiet, _) = logic_playing(&TrackId("t1".into()), PlaybackState::Playing);

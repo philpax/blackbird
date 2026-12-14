@@ -401,6 +401,11 @@ impl QueueState {
     /// Updates the queue for `track_id` having started on the playback
     /// thread.
     pub fn track_started(&mut self, track_id: &TrackId) {
+        // Another track was picked while this one was on its way. The queue is
+        // positioned at the pick, which is still to start.
+        if self.pending_play.is_some() && self.current_target.as_ref() != Some(track_id) {
+            return;
+        }
         self.current_target = Some(track_id.clone());
         self.pending_play = None;
         // A gapless transition moves to the next track without going through
