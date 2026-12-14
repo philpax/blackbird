@@ -76,9 +76,15 @@ struct State {
     /// Gapless next slot. Promoted to `current` when `current` exhausts.
     next: Option<LoadedTrack>,
     paused: bool,
-    /// Set by [`PlaybackController::seek`] and applied on the next sample
-    /// poll. Coalesces multiple seeks issued between polls.
+    /// Set by [`PlaybackController::seek`] and applied at the start of the
+    /// next frame. Coalesces multiple seeks issued until then.
     seek_request: Option<Duration>,
+    /// The channel that the next sample is for. Playback only switches to or
+    /// from silence, and only seeks, at the start of a frame, as the channels
+    /// would otherwise be swapped from there on.
+    channel: u16,
+    /// Whether the current frame is silent.
+    silent: bool,
     /// The amplitude multiplier derived from the user-facing volume.
     /// Applied per sample.
     amplitude: f32,
@@ -122,6 +128,8 @@ impl PlaybackController {
             next: None,
             paused: false,
             seek_request: None,
+            channel: 0,
+            silent: true,
             amplitude: volume_to_amplitude(audio.volume),
             silence_channels: target_channels,
             silence_sample_rate: target_sample_rate,
@@ -157,6 +165,8 @@ impl PlaybackController {
             let track_id = loaded.track_id.clone();
             state.current = Some(loaded);
             state.next = None;
+            // The rest of the previous track's frame.
+            state.silent = true;
             let (paused, seek) = match mode {
                 TrackLoadMode::Play => (false, None),
                 TrackLoadMode::Paused(pos) => (true, Some(pos)),
@@ -306,54 +316,79 @@ fn derive_state(has_current: bool, paused: bool) -> PlaybackState {
     }
 }
 
-impl Iterator for PlaybackSource {
-    type Item = f32;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut state = self.state.lock().unwrap();
-
-        if let Some(pos) = state.seek_request.take()
-            && let Some(t) = state.current.as_mut()
-            && let Err(e) = t.inner.try_seek(pos)
+impl State {
+    /// Applies a pending seek, and returns whether the frame
+    /// that is about to start is silent.
+    fn start_frame(&mut self) -> bool {
+        let Some(track) = self.current.as_mut() else {
+            self.seek_request = None;
+            return true;
+        };
+        if let Some(pos) = self.seek_request.take()
+            && let Err(e) = track.inner.try_seek(pos)
         {
-            tracing::debug!("Failed to seek {} to {pos:?}: {e}", t.track_id);
+            tracing::debug!("Failed to seek {} to {pos:?}: {e}", track.track_id);
         }
+        self.paused
+    }
 
-        if state.paused {
-            return Some(0.0);
-        }
-
-        let amplitude = state.amplitude;
+    /// The next sample of the current track, moving on to the next track when
+    /// it ends.
+    fn next_sample(&mut self) -> f32 {
         loop {
-            let Some(track) = state.current.as_mut() else {
-                return Some(0.0);
+            let Some(track) = self.current.as_mut() else {
+                return 0.0;
             };
             if let Some(sample) = track.inner.next() {
-                return Some(sample * amplitude);
+                return sample * self.amplitude;
             }
-            state.current = None;
-            let Some(next) = state.next.take() else {
-                let _ = state.event_tx.send(PlaybackToLogicMessage::TrackEnded);
-                let _ = state
+            self.current = None;
+            let Some(next) = self.next.take() else {
+                let _ = self.event_tx.send(PlaybackToLogicMessage::TrackEnded);
+                let _ = self
                     .event_tx
                     .send(PlaybackToLogicMessage::PlaybackStateChanged(
                         PlaybackState::Stopped,
                     ));
-                return Some(0.0);
+                return 0.0;
             };
             let track_id = next.track_id.clone();
             let position = next.position();
-            state.silence_channels = next.channels();
-            state.silence_sample_rate = next.sample_rate();
-            state.current = Some(next);
-            let _ = state
+            self.silence_channels = next.channels();
+            self.silence_sample_rate = next.sample_rate();
+            self.current = Some(next);
+            let _ = self
                 .event_tx
                 .send(PlaybackToLogicMessage::TrackStarted(TrackAndPosition {
                     track_id,
                     position,
                 }));
         }
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.current
+            .as_ref()
+            .map_or(self.silence_channels, |track| track.channels())
+    }
+}
+
+impl Iterator for PlaybackSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut state = self.state.lock().unwrap();
+        if state.channel == 0 {
+            state.silent = state.start_frame();
+        }
+        let sample = if state.silent {
+            0.0
+        } else {
+            state.next_sample()
+        };
+        state.channel = (state.channel + 1) % state.channels();
+        Some(sample)
     }
 }
 
@@ -369,12 +404,7 @@ impl Source for PlaybackSource {
 
     #[inline]
     fn channels(&self) -> ChannelCount {
-        let state = self.state.lock().unwrap();
-        state
-            .current
-            .as_ref()
-            .map(|t| t.channels())
-            .unwrap_or(state.silence_channels)
+        self.state.lock().unwrap().channels()
     }
 
     #[inline]
@@ -631,6 +661,59 @@ mod tests {
         ctrl.clear_next();
         assert_eq!(src.next(), Some(1.0));
         assert_eq!(src.next(), Some(0.0));
+    }
+
+    /// The sample rate of [`stereo_wav`].
+    const WAV_RATE: u32 = 48000;
+
+    /// A stereo WAV file of `frames` frames, whose left channel is always
+    /// positive and whose right channel is the left one negated, so that each
+    /// sample tells which channel it is for. Returns its samples too.
+    fn stereo_wav(frames: usize) -> (Vec<u8>, Vec<f32>) {
+        let samples: Vec<i16> = (0..frames)
+            .map(|frame| (frame % 1000 + 1) as i16)
+            .flat_map(|left| [left, -left])
+            .collect();
+        let data_len = samples.len() as u32 * 2;
+        let mut data = vec![];
+        data.extend(b"RIFF");
+        data.extend((36 + data_len).to_le_bytes());
+        data.extend(b"WAVEfmt ");
+        data.extend(16u32.to_le_bytes());
+        data.extend(1u16.to_le_bytes());
+        data.extend(2u16.to_le_bytes());
+        data.extend(WAV_RATE.to_le_bytes());
+        data.extend((WAV_RATE * 4).to_le_bytes());
+        data.extend(4u16.to_le_bytes());
+        data.extend(16u16.to_le_bytes());
+        data.extend(b"data");
+        data.extend(data_len.to_le_bytes());
+        data.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        let samples = samples.iter().map(|s| f32::from(*s) / 32768.0).collect();
+        (data, samples)
+    }
+
+    /// Pausing mid-frame mustn't swap the channels of what follows.
+    #[test]
+    fn pausing_takes_effect_between_frames() {
+        let (wav, samples) = stereo_wav(1000);
+        let (ctrl, mut src) =
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), ev_channel());
+        let track = TrackPlayback {
+            track_id: TrackId("t".into()),
+            data: wav.into(),
+            replaygain: None,
+        };
+        ctrl.load_track(track, TrackLoadMode::Play).unwrap();
+
+        assert_eq!(src.next(), Some(samples[0]));
+        ctrl.pause();
+        assert_eq!(src.next(), Some(samples[1]));
+        assert_eq!(src.next(), Some(0.0));
+        ctrl.play();
+        assert_eq!(src.next(), Some(0.0));
+        assert_eq!(src.next(), Some(samples[2]));
+        assert_eq!(src.next(), Some(samples[3]));
     }
 
     #[test]
