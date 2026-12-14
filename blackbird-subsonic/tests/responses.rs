@@ -83,6 +83,46 @@ fn binary_data_is_returned_as_is() {
     assert_eq!(block_on(client.download("t")).unwrap(), [6]);
 }
 
+/// A server that only implements the Subsonic API doesn't say when it last
+/// scanned.
+#[test]
+fn the_time_of_the_last_scan_is_optional() {
+    let server = MockServer::spawn();
+    let client = client(&server);
+
+    server.respond(
+        "getScanStatus",
+        r#""scanStatus":{"scanning":true,"count":3}"#,
+    );
+    let status = block_on(client.get_scan_status()).unwrap();
+    assert!(status.scanning);
+    assert_eq!((status.count, status.last_scan), (Some(3), None));
+
+    server.respond(
+        "getScanStatus",
+        r#""scanStatus":{"scanning":false,"count":3,"lastScan":"2026-01-01T00:00:00Z"}"#,
+    );
+    let status = block_on(client.get_scan_status()).unwrap();
+    assert!(!status.scanning);
+    assert_eq!(status.last_scan.as_deref(), Some("2026-01-01T00:00:00Z"));
+}
+
+/// The kinds of item that nothing is starred of are left out.
+#[test]
+fn starred_items_of_each_kind_are_optional() {
+    let server = MockServer::spawn();
+    server.respond(
+        "getStarred2",
+        r#""starred2":{"song":[{"id":"t","isDir":false,"title":"Track"}]}"#,
+    );
+
+    let starred = block_on(client(&server).get_starred_2()).unwrap();
+
+    assert_eq!(starred.song[0].id, "t");
+    assert!(starred.album.is_empty());
+    assert!(starred.artist.is_empty());
+}
+
 /// Audio can be read as it arrives, rather than once all of it has.
 #[test]
 fn a_stream_is_returned_before_all_of_it_has_arrived() {

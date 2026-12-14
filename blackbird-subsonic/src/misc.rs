@@ -1,4 +1,6 @@
-use crate::{Client, ClientResult};
+use serde::Deserialize;
+
+use crate::{AlbumID3, ArtistID3, Child, Client, ClientResult};
 
 /// An item that can be starred or unstarred.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -20,11 +22,67 @@ impl StarTarget {
     }
 }
 
+/// Where the server's scans of its media files stand.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanStatus {
+    /// Whether a scan is running.
+    pub scanning: bool,
+    /// The number of items scanned so far, or in total if no scan is running.
+    #[serde(default)]
+    pub count: Option<u64>,
+    /// When the last scan finished, as an ISO 8601 timestamp. This isn't part
+    /// of the Subsonic API, but Navidrome reports it.
+    #[serde(default)]
+    pub last_scan: Option<String>,
+}
+
+/// Everything the user has starred, organised by ID3 tags.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Starred2 {
+    /// The starred artists.
+    #[serde(default)]
+    pub artist: Vec<ArtistID3>,
+    /// The starred albums.
+    #[serde(default)]
+    pub album: Vec<AlbumID3>,
+    /// The starred songs.
+    #[serde(default)]
+    pub song: Vec<Child>,
+}
+
 impl Client {
     /// Ping the server and verify the connection.
     pub async fn ping(&self) -> ClientResult<()> {
         self.request::<()>("ping", &[]).await?;
         Ok(())
+    }
+
+    /// Get the status of the server's scans of its media files.
+    pub async fn get_scan_status(&self) -> ClientResult<ScanStatus> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ScanStatusResponse {
+            scan_status: ScanStatus,
+        }
+
+        Ok(self
+            .request::<ScanStatusResponse>("getScanStatus", &[])
+            .await?
+            .scan_status)
+    }
+
+    /// Get everything the user has starred.
+    pub async fn get_starred_2(&self) -> ClientResult<Starred2> {
+        #[derive(Deserialize)]
+        struct Starred2Response {
+            starred2: Starred2,
+        }
+
+        Ok(self
+            .request::<Starred2Response>("getStarred2", &[])
+            .await?
+            .starred2)
     }
 
     /// Get the cover art image with the given ID. `size` asks the server to
