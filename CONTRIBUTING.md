@@ -39,14 +39,14 @@
 
 ## Development environment
 
-A `flake.nix` is provided for Linux development. Use `nix develop` to get a shell with all required system dependencies (ALSA, D-Bus, Wayland, etc.). The shell intentionally does not build the binary, so bring your own Rust toolchain (e.g. via rustup). The `--all-features` checks below require these dependencies, so run them inside `nix develop`:
+A `flake.nix` is provided for Linux development. Use `nix develop` to get a shell with all required system dependencies (ALSA and D-Bus). The shell intentionally does not build the binary, so bring your own Rust toolchain (e.g. via rustup). The `--all-features` checks below require these dependencies, so run them inside `nix develop`:
 
 ```sh
 nix develop --command cargo clippy --workspace --all-targets --all-features -- -D warnings
 nix develop --command cargo test --workspace
 ```
 
-The `--no-default-features` checks do not require system libraries and can be run outside of `nix develop`.
+The `--no-default-features` checks do not require ALSA or D-Bus and can be run outside of `nix develop`, but on x86_64 Linux they still need clang and lld installed, as `.cargo/config.toml` links with them.
 
 The flake also exposes the binary itself: `nix build .#blackbird` builds it, `nix run .` runs it, and `overlays.default` lets you include blackbird in a wider Nix configuration.
 
@@ -59,23 +59,24 @@ The flake also exposes the binary itself: `nix build .#blackbird` builds it, `ni
   - `cargo fmt --all -- --check`
   - `nix develop --command cargo clippy --workspace --all-targets --all-features -- -D warnings`
   - `cargo clippy --workspace --all-targets --no-default-features -- -D warnings`
+  - `cargo clippy -p blackbird-subsonic --all-targets --no-default-features -- -D warnings` (the workspace checks unify features, so they never build `blackbird-subsonic` without `opensubsonic`)
   - `nix develop --command cargo test --workspace`
   - `cargo test --workspace --no-default-features`
 
 ### Type system patterns
 
-- **Builder patterns** for complex construction (e.g., `TestRunnerBuilder`)
+- **Builder patterns** for complex construction
 - **Type states** encoded in generics when state transitions matter
-- **Lifetimes** used extensively to avoid cloning (e.g., `TestInstance<'a>`)
+- **Lifetimes** used extensively to avoid cloning (e.g., `TrackLine<'a>`)
 - **Restricted visibility**: Use `pub(crate)` and `pub(super)` liberally
 
 ### Error handling
 
-- Do not use `thiserror`. Instead, manually implement `std::fmt::Error` for a given error `struct` or `enum`.
-- Group errors by category with an `ErrorKind` enum when appropriate.
+- Do not use `thiserror`. Instead, manually implement `std::error::Error` (and `std::fmt::Display`) for a given error `struct` or `enum`.
+- Group errors by category with an `ErrorKind` enum when appropriate (e.g., `ConfigErrorKind`).
 - Provide rich error context using structured error types.
 - Two-tier error model:
-  - `ExpectedError`: User/external errors with semantic exit codes.
+  - Expected errors: user and external errors (a bad config, an unreachable or misbehaving server), modelled as structured error types and reported to the user.
   - Internal errors: Programming errors that may panic or use internal error types.
 - Error display messages should be lowercase sentence fragments suitable for "failed to {error}".
 
@@ -111,12 +112,10 @@ When a client needs a setting that only it uses, create a wrapper struct in the 
 - Careful attention to cloning referencing. Avoid cloning if code has a natural tree structure.
 - Stream data (e.g. iterators) where possible rather than buffering.
 
-## Testing 
+## Testing
 
 ### Testing tools
 
-- **test-case**: For parameterized tests.
 - **proptest**: For property-based testing.
 - **insta**: For snapshot testing.
-- **libtest-mimic**: For custom test harnesses.
-- **pretty_assertions**: For better assertion output.
+- **blackbird-test-support**: For a mock Subsonic server, canned response envelopes, and temporary directories.

@@ -1,26 +1,50 @@
-//! Media controls (MPRIS / Windows SMTC) shared between the blackbird clients.
-use std::sync::{Arc, RwLock};
-
+//! Media controls (MPRIS on Linux, SMTC on Windows) for global playback keys
+//! and the system's now-playing display.
+//!
+//! The controls forward media keys to [`Logic`] as transport requests and
+//! mirror playback events back to the system. Windows SMTC needs a window to
+//! attach to; [`Controls::new`] creates a hidden one for frontends that have
+//! no native window of their own, while [`Controls::with_hwnd`] attaches to an
+//! existing window.
 use blackbird_core::{
-    AppState, LogicRequestHandle, LogicRequestMessage, PlaybackState, PlaybackToLogicMessage,
+    Logic, LogicRequestHandle, LogicRequestMessage, PlaybackState, PlaybackToLogicMessage,
     PlaybackToLogicRx, TrackDisplayDetails,
 };
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig, SeekDirection,
 };
 
+use crate::SEEK_STEP_SECS;
+
 pub struct Controls {
     controls: MediaControls,
     playback_to_logic_rx: PlaybackToLogicRx,
-    state: Arc<RwLock<AppState>>,
+    /// The last playback state reported, which a position change is
+    /// reported under: a seek while paused stays paused.
+    state: PlaybackState,
 }
 
 impl Controls {
+    /// Creates the controls for a frontend without a native window. On
+    /// Windows this creates a hidden window for SMTC to attach to, as console
+    /// windows don't support SMTC.
     pub fn new(
+        playback_to_logic_rx: PlaybackToLogicRx,
+        logic_request: LogicRequestHandle,
+    ) -> Result<Self, souvlaki::Error> {
+        #[cfg(target_os = "windows")]
+        let hwnd = create_hidden_window();
+        #[cfg(not(target_os = "windows"))]
+        let hwnd = None;
+        Self::with_hwnd(hwnd, playback_to_logic_rx, logic_request)
+    }
+
+    /// Creates the controls attached to the window `hwnd`, which SMTC requires
+    /// on Windows and other platforms ignore.
+    pub fn with_hwnd(
         hwnd: Option<*mut std::ffi::c_void>,
         playback_to_logic_rx: PlaybackToLogicRx,
         logic_request: LogicRequestHandle,
-        state: Arc<RwLock<AppState>>,
     ) -> Result<Self, souvlaki::Error> {
         let mut controls = MediaControls::new(PlatformConfig {
             dbus_name: "blackbird",
@@ -49,7 +73,7 @@ impl Controls {
             }
             MediaControlEvent::Seek(direction) => {
                 logic_request.send(LogicRequestMessage::SeekBy {
-                    seconds: 10 * seek_direction_to_sign(direction),
+                    seconds: SEEK_STEP_SECS * seek_direction_to_sign(direction),
                 });
             }
             MediaControlEvent::SeekBy(direction, duration) => {
@@ -68,24 +92,26 @@ impl Controls {
         Ok(Self {
             controls,
             playback_to_logic_rx,
-            state,
+            state: PlaybackState::Stopped,
         })
     }
 
-    pub fn update(&mut self) {
+    /// Updates the controls from the playback events since the last call,
+    /// looking tracks up in `logic`'s library.
+    pub fn update(&mut self, logic: &Logic) {
         while let Ok(event) = self.playback_to_logic_rx.try_recv() {
             let result = match event {
                 PlaybackToLogicMessage::TrackStarted(track_and_position) => {
                     let display_details = TrackDisplayDetails::from_track_and_position(
                         &track_and_position,
-                        &self.state.read().unwrap(),
+                        &logic.library(),
                     );
                     if let Some(display_details) = display_details {
                         self.controls.set_metadata(MediaMetadata {
                             title: Some(&display_details.track_title),
                             artist: Some(&display_details.album_artist),
                             album: Some(&display_details.album_name),
-                            duration: Some(display_details.track_duration),
+                            duration: display_details.track_duration,
                             ..Default::default()
                         })
                     } else {
@@ -93,31 +119,43 @@ impl Controls {
                     }
                 }
                 PlaybackToLogicMessage::PlaybackStateChanged(state) => {
-                    let playback_status = match state {
-                        PlaybackState::Playing => MediaPlayback::Playing { progress: None },
-                        PlaybackState::Paused => MediaPlayback::Paused { progress: None },
-                        PlaybackState::Stopped => {
-                            self.controls.set_metadata(MediaMetadata::default()).ok();
-                            MediaPlayback::Stopped
-                        }
-                    };
-                    self.controls.set_playback(playback_status)
+                    self.state = state;
+                    if state == PlaybackState::Stopped
+                        && let Err(e) = self.controls.set_metadata(MediaMetadata::default())
+                    {
+                        tracing::warn!("failed to clear the media controls' metadata: {e:?}");
+                    }
+                    self.controls.set_playback(playback(state, None))
                 }
-                PlaybackToLogicMessage::PositionChanged(track_and_position) => {
-                    self.controls.set_playback(MediaPlayback::Playing {
-                        progress: Some(souvlaki::MediaPosition(track_and_position.position)),
-                    })
+                PlaybackToLogicMessage::PositionChanged(track_and_position)
+                | PlaybackToLogicMessage::Seeked(track_and_position) => {
+                    self.controls.set_playback(playback(
+                        self.state,
+                        Some(souvlaki::MediaPosition(track_and_position.position)),
+                    ))
                 }
                 PlaybackToLogicMessage::TrackEnded
-                | PlaybackToLogicMessage::FailedToPlayTrack(..) => {
-                    // PlaybackStateChanged will take care of this
+                | PlaybackToLogicMessage::FailedToPlayTrack(..)
+                | PlaybackToLogicMessage::FailedToQueueNextTrack(..)
+                | PlaybackToLogicMessage::AudioUnavailable(..) => {
+                    // The state change that follows these is reported.
                     Ok(())
                 }
             };
             if let Err(e) = result {
-                tracing::warn!("Failed to update media controls: {:?}", e);
+                tracing::warn!("failed to update the media controls: {e:?}");
             }
         }
+    }
+}
+
+/// The system's playback status for `state`, at `progress` into the track.
+/// The system has no position while stopped.
+fn playback(state: PlaybackState, progress: Option<souvlaki::MediaPosition>) -> MediaPlayback {
+    match state {
+        PlaybackState::Playing => MediaPlayback::Playing { progress },
+        PlaybackState::Paused => MediaPlayback::Paused { progress },
+        PlaybackState::Stopped => MediaPlayback::Stopped,
     }
 }
 
@@ -126,5 +164,58 @@ fn seek_direction_to_sign(direction: SeekDirection) -> i64 {
         1
     } else {
         -1
+    }
+}
+
+/// Creates a hidden Win32 window to act as a proxy for SMTC media controls.
+#[cfg(target_os = "windows")]
+fn create_hidden_window() -> Option<*mut std::ffi::c_void> {
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let hinstance = HINSTANCE(instance.0);
+        let class_name = w!("BlackbirdMediaHidden");
+
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            w!("Blackbird"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .ok()?;
+
+        Some(hwnd.0)
     }
 }

@@ -6,7 +6,7 @@ use crate::{Client, ClientResult};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
-    /// The timestamp in milliseconds when this line should be displayed.
+    /// When the line starts, in milliseconds. Absent for unsynced lyrics.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<i64>,
     /// The lyric text for this line.
@@ -17,7 +17,7 @@ pub struct LyricLine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StructuredLyrics {
-    /// The display name for the lyrics source.
+    /// The artist name to display with the lyrics.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_artist: Option<String>,
     /// The display title for the lyrics.
@@ -26,7 +26,7 @@ pub struct StructuredLyrics {
     /// The language of the lyrics (ISO 639 code).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
-    /// The offset in milliseconds to apply to all timestamps.
+    /// The offset to apply to every line's start, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<i64>,
     /// Whether the lyrics are synced (have timing information).
@@ -36,30 +36,25 @@ pub struct StructuredLyrics {
     pub line: Vec<LyricLine>,
 }
 
-/// Response from the getLyricsBySongId endpoint.
+/// The lyrics of a song, as returned by `getLyricsBySongId`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricsList {
-    /// The list of structured lyrics for the song.
+    /// The song's lyrics. Servers may return several entries, e.g. one per
+    /// language, or both synced and unsynced lyrics.
     #[serde(default)]
     pub structured_lyrics: Vec<StructuredLyrics>,
 }
 
-/// Lyrics-related functionality.
 impl Client {
     /// Get lyrics for a song by ID.
     ///
     /// This is an OpenSubsonic extension endpoint that returns structured lyrics
     /// with timing information if available.
     ///
-    /// # Arguments
-    ///
-    /// * `id` - The song ID to get lyrics for
-    ///
     /// # Errors
     ///
     /// Returns an error if the request fails or the response is not valid.
-    #[cfg(feature = "opensubsonic")]
     pub async fn get_lyrics_by_song_id(&self, id: impl Into<String>) -> ClientResult<LyricsList> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]

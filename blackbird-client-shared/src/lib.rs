@@ -1,16 +1,21 @@
-/// Volume adjustment step (5%).
+//! The frontend-agnostic layer shared by blackbird frontends: configuration,
+//! styles, the cover art byte cache, the data fetched for the playing track
+//! (lyrics and the like), the layout of virtualised lists, media controls,
+//! and the small helpers every frontend needs.
+
+/// How much one volume step changes the volume by, as a fraction of full
+/// volume.
 pub const VOLUME_STEP: f32 = 0.05;
 
-/// Seek step in seconds.
+/// Seek step in seconds, for keyboard and media-control seeks alike.
 pub const SEEK_STEP_SECS: i64 = 5;
-
-/// Fraction of the window/terminal width used for the album art overlay.
-pub const OVERLAY_WIDTH_FRACTION: f32 = 0.9;
 
 pub mod config;
 pub mod cover_art_cache;
+pub mod group_layout;
 pub mod library_scroll;
 pub mod lyrics;
+pub mod per_track;
 pub mod style;
 pub mod thread_pool;
 
@@ -36,7 +41,6 @@ pub fn cycle<T: Copy + PartialEq>(values: &[T], current: T, direction: Direction
     values[next]
 }
 
-/// Load the application icon as an RGBA image.
 pub fn load_icon() -> image::RgbaImage {
     image::load_from_memory(include_bytes!("../assets/icon.png"))
         .expect("failed to load embedded icon")

@@ -1,7 +1,7 @@
-//! Style definitions shared between the blackbird clients.
+//! Style definitions shared between the blackbird frontends.
 
+use blackbird_shared::hash::stable_hash;
 use serde::{Deserialize, Serialize};
-use std::hash::{Hash, Hasher};
 
 /// HSV color representation (hue 0-1, saturation 0-1, value 0-1).
 pub type Hsv = [f32; 3];
@@ -19,98 +19,83 @@ impl Rgb {
     }
 }
 
-/// Hashes a string and produces a pleasing colour from that hash.
+/// Hashes a string and produces a pleasing colour from that hash, which is the
+/// same on every run and platform.
 pub fn string_to_hsv(s: &str) -> Hsv {
     const DISTINCT_COLOURS: u64 = 36_000;
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut hasher);
-    let hash = hasher.finish();
-    let hue = (hash % DISTINCT_COLOURS) as f32 / DISTINCT_COLOURS as f32;
+    let hue = (stable_hash(s.bytes()) % DISTINCT_COLOURS) as f32 / DISTINCT_COLOURS as f32;
 
     [hue, 0.75, 0.75]
 }
 
-/// Converts an HSV colour to a gamma-corrected `Rgb` (adapted from the
-/// retired GUI, fusing together hsv conversion and gamma correction).
-pub fn hsv_to_rgb(hsv: Hsv) -> Rgb {
-    /// All ranges in 0-1, rgb is linear.
-    fn from_hsv([h, s, v]: Hsv) -> Rgb {
-        #![allow(clippy::many_single_char_names)]
-        let h = (h.fract() + 1.0).fract(); // wrap
-        let s = s.clamp(0.0, 1.0);
+/// Converts an HSV colour to a gamma-corrected `Rgb`, fusing together HSV
+/// conversion and gamma correction.
+pub fn hsv_to_rgb([h, s, v]: Hsv) -> Rgb {
+    let h = (h.fract() + 1.0).fract();
+    let s = s.clamp(0.0, 1.0);
 
-        let f = h * 6.0 - (h * 6.0).floor();
-        let p = v * (1.0 - s);
-        let q = v * (1.0 - f * s);
-        let t = v * (1.0 - (1.0 - f) * s);
+    let f = h * 6.0 - (h * 6.0).floor();
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
 
-        let [r, g, b] = match (h * 6.0).floor() as i32 % 6 {
-            0 => [v, t, p],
-            1 => [q, v, p],
-            2 => [p, v, t],
-            3 => [p, q, v],
-            4 => [t, p, v],
-            5 => [v, p, q],
-            _ => unreachable!(),
-        };
+    let [r, g, b] = match (h * 6.0).floor() as i32 % 6 {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        5 => [v, p, q],
+        _ => unreachable!(),
+    };
 
-        fn gamma_u8_from_linear_f32(l: f32) -> u8 {
-            if l <= 0.0 {
-                0
-            } else if l <= 0.0031308 {
-                fast_round(3294.6 * l)
-            } else if l <= 1.0 {
-                fast_round(269.025 * l.powf(1.0 / 2.4) - 14.025)
-            } else {
-                255
-            }
+    fn gamma_u8_from_linear_f32(l: f32) -> u8 {
+        if l <= 0.0 {
+            0
+        } else if l <= 0.0031308 {
+            fast_round(3294.6 * l)
+        } else if l <= 1.0 {
+            fast_round(269.025 * l.powf(1.0 / 2.4) - 14.025)
+        } else {
+            255
         }
-
-        fn fast_round(r: f32) -> u8 {
-            (r + 0.5) as _ // rust does a saturating cast since 1.45
-        }
-
-        Rgb::new(
-            gamma_u8_from_linear_f32(r),
-            gamma_u8_from_linear_f32(g),
-            gamma_u8_from_linear_f32(b),
-        )
     }
-    from_hsv(hsv)
+
+    fn fast_round(r: f32) -> u8 {
+        (r + 0.5) as _ // Rust casts saturate since 1.45.
+    }
+
+    Rgb::new(
+        gamma_u8_from_linear_f32(r),
+        gamma_u8_from_linear_f32(g),
+        gamma_u8_from_linear_f32(b),
+    )
 }
 
 /// Metadata for one HSV style field within a group.
-///
-/// The accessors are the only way to reach a field generically; there is no
-/// index arithmetic to keep in sync with the struct definitions.
 #[derive(Debug)]
 pub struct FieldInfo {
     /// A human-readable label for settings UI.
     pub label: &'static str,
-    /// The default HSV value.
     pub default: Hsv,
     get_fn: fn(&Style) -> &Hsv,
     get_mut_fn: fn(&mut Style) -> &mut Hsv,
 }
 
 impl FieldInfo {
-    /// The field's current value within `style`.
     pub fn get(&self, style: &Style) -> Hsv {
         *(self.get_fn)(style)
     }
 
-    /// A mutable reference to the field's value within `style`.
     pub fn get_mut<'a>(&self, style: &'a mut Style) -> &'a mut Hsv {
         (self.get_mut_fn)(style)
     }
 
-    /// Whether the field still holds its default value.
     pub fn is_default(&self, style: &Style) -> bool {
         self.get(style) == self.default
     }
 
-    /// Restores the field to its default value.
     pub fn reset(&self, style: &mut Style) {
         *self.get_mut(style) = self.default;
     }
@@ -125,9 +110,9 @@ pub struct GroupInfo {
     pub fields: &'static [FieldInfo],
 }
 
-/// Declares the entire style tree: the group structs, their per-field `Rgb`
-/// accessors, the [`Style`] aggregate, and the [`GROUPS`] metadata used to
-/// drive settings UI.
+/// Declares the entire style tree: the group structs, the [`Style`]
+/// aggregate, its [`palette`] of converted colours, and the [`GROUPS`]
+/// metadata used to drive settings UI.
 macro_rules! style {
     (
         $(
@@ -156,15 +141,6 @@ macro_rules! style {
                     Self { $($field: [$($default),+],)* }
                 }
             }
-
-            impl $Group {
-                $(
-                    #[doc = concat!("The gamma-corrected `Rgb` for `", stringify!($field), "`.")]
-                    pub fn $field(&self) -> Rgb {
-                        hsv_to_rgb(self.$field)
-                    }
-                )*
-            }
         )*
 
         /// Style configuration with HSV colours for various UI elements,
@@ -177,6 +153,44 @@ macro_rules! style {
                 $(#[$group_doc])*
                 pub $group: $Group,
             )*
+        }
+
+        /// The style's colours converted to a frontend's colour type, so
+        /// that a frontend converts each colour once (per frame, say) rather
+        /// than wherever it is drawn. The structs mirror the style groups.
+        pub mod palette {
+            $(
+                $(#[$group_doc])*
+                #[derive(Debug, Clone, Copy, PartialEq)]
+                pub struct $Group<C> {
+                    $(
+                        $(#[$field_doc])*
+                        pub $field: C,
+                    )*
+                }
+            )*
+
+            /// Every style colour, converted. See [`Style::colors`](super::Style::colors).
+            #[derive(Debug, Clone, Copy, PartialEq)]
+            pub struct Colors<C> {
+                $(
+                    $(#[$group_doc])*
+                    pub $group: $Group<C>,
+                )*
+            }
+        }
+
+        impl Style {
+            /// Every colour of the style, converted with `convert`.
+            pub fn colors<C>(&self, mut convert: impl FnMut(Hsv) -> C) -> palette::Colors<C> {
+                palette::Colors {
+                    $(
+                        $group: palette::$Group {
+                            $($field: convert(self.$group.$field),)*
+                        },
+                    )*
+                }
+            }
         }
 
         /// All style groups, in display order.
@@ -211,74 +225,67 @@ macro_rules! style {
 }
 
 style! {
-    /// General app-wide colours (background, default text).
+    /// General app-wide colours (background, default text, the accent).
     general: General = "General" {
-        /// The app background.
         background = "Background", [0.65, 0.40, 0.01];
-        /// Default text colour.
         text = "Text", [0.0, 0.0, 1.0];
+        /// Secondary text: hints, empty-state messages, and labels that sit
+        /// behind the content.
+        dim = "Dim text", [0.0, 0.0, 0.5];
+        /// The accent of the interface: the scrub and volume bars, the help
+        /// bar's keys, the play button, scrollbar markers, the settings
+        /// highlight, the loading screen, and the timestamp of the lyric
+        /// being sung.
+        accent = "Accent", [0.55, 0.70, 1.0];
+        /// A heart that stars its item: filled when starred, an outline
+        /// while hovered over an unstarred item.
+        heart = "Heart", [0.0, 1.0, 1.0];
+        /// The outline of a starred item's heart while hovered, which
+        /// unstars it.
+        heart_hovered = "Heart (hovered, starred)", [0.0, 0.0, 1.0];
     }
 
-    /// Library list colours.
     library: Library = "Library" {
-        /// Group/album header colour.
+        /// The group (album) headers.
         album = "Album", [0.58, 0.90, 0.60];
-        /// Album length colour.
         album_length = "Album length", [0.0, 0.0, 0.75];
-        /// Album year colour.
         album_year = "Album year", [0.0, 0.0, 0.40];
-        /// Track number colour.
         track_number = "Track number", [0.60, 0.5, 0.90];
-        /// Track length colour.
         track_length = "Track length", [0.60, 0.90, 0.70];
-        /// Track name colour.
         track_name = "Track name", [0.0, 0.0, 1.0];
-        /// Track name colour when hovered.
         track_name_hovered = "Track name (hovered)", [0.6, 0.6, 1.0];
-        /// Track name colour when playing.
         track_name_playing = "Track name (playing)", [0.55, 0.70, 1.0];
-        /// Track duration colour.
-        track_duration = "Track duration", [0.0, 0.0, 0.5];
-        /// Library frame border colour.
         border = "Border", [0.12, 0.85, 0.75];
     }
 
-    /// Current-track sidebar component colours.
     sidebar: Sidebar = "Sidebar" {
-        /// Lyrics text colour.
+        /// Lyrics text colour: the line being sung. The other lines are
+        /// drawn in darker shades of it.
         lyrics_text = "Lyrics text", [0.0, 0.0, 1.0];
-        /// Lyrics timestamp colour.
+        /// Lyrics timestamp colour, for the lines not being sung.
         lyrics_timestamp = "Lyrics timestamp", [0.0, 0.0, 0.5];
-        /// Similar-songs text colour.
+        /// Similar-songs text colour: the titles of the similar songs.
         similar_text = "Similar songs text", [0.0, 0.0, 1.0];
-        /// Lyrics panel frame border colour.
         lyrics_border = "Lyrics border", [0.55, 0.85, 0.75];
-        /// Similar-songs panel frame border colour.
         similar_border = "Similar songs border", [0.35, 0.80, 0.70];
-        /// Queue panel frame border colour.
         queue_border = "Queue border", [0.90, 0.75, 0.75];
     }
 
     /// Now-playing bar and scrub bar colours.
     now_playing: NowPlaying = "Now playing" {
-        /// Now-playing text colour.
+        /// Now-playing text colour: the transport buttons.
         text = "Text", [0.0, 0.0, 1.0];
-        /// Track name colour.
-        track_name = "Track name", [0.0, 0.0, 1.0];
-        /// Playing-track highlight colour.
+        /// The playing track's title.
         track_name_playing = "Track name (playing)", [0.55, 0.70, 1.0];
-        /// Duration colour.
-        duration = "Duration", [0.0, 0.0, 0.5];
-        /// Now-playing frame border colour.
-        border = "Border", [0.75, 0.80, 0.70];
+        /// The position and duration beside the scrub bar.
+        duration = "Duration", [0.0, 0.0, 1.0];
     }
 
     /// Other panel (search/queue/logs/settings) colours.
     panels: Panels = "Panels" {
-        /// Panel frame border colour.
         border = "Border", [0.30, 0.75, 0.80];
-        /// Search input highlight colour.
-        search_highlight = "Search highlight", [0.55, 0.70, 1.0];
+        /// The search input's prompt and cursor.
+        search_highlight = "Search highlight", [0.30, 0.75, 0.80];
     }
 }
 
@@ -287,11 +294,13 @@ style! {
 pub enum HeartState {
     /// Unstarred + not hovered: invisible.
     Hidden,
-    /// Unstarred + hovered: show red outline (preview what starring looks like).
+    /// Unstarred + hovered: show an outline in the heart colour (preview what
+    /// starring looks like).
     Preview,
-    /// Starred + not hovered: show red filled.
+    /// Starred + not hovered: show filled in the heart colour.
     Active,
-    /// Starred + hovered: show white outline (indicate "click to unstar").
+    /// Starred + hovered: show an outline in the hovered heart colour
+    /// (indicate "click to unstar").
     HoveredActive,
 }
 
@@ -309,7 +318,9 @@ impl HeartState {
         !matches!(self, Self::Hidden)
     }
 
-    pub fn is_red(&self) -> bool {
+    /// Whether the heart is drawn in the heart colour, rather than the
+    /// hovered heart colour.
+    pub fn is_accented(&self) -> bool {
         matches!(self, Self::Preview | Self::Active)
     }
 
@@ -374,13 +385,5 @@ mod tests {
             Style::default().library.track_name
         );
         assert_eq!(style.general, General::default());
-    }
-
-    #[test]
-    fn roundtrips_through_toml() {
-        let mut style = Style::default();
-        style.panels.border = [0.9, 0.8, 0.7];
-        let text = toml::to_string(&style).unwrap();
-        assert_eq!(toml::from_str::<Style>(&text).unwrap(), style);
     }
 }

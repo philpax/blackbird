@@ -10,14 +10,52 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 
+/// Defines an ID newtype over a [`SmolStr`], which serializes as the bare
+/// string and displays as it.
+macro_rules! id_type {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            Hash,
+            PartialOrd,
+            Ord,
+            serde::Serialize,
+            serde::Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub smol_str::SmolStr);
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
 mod album;
 pub use album::{Album, AlbumId};
 
-mod artist;
-pub use artist::ArtistId;
+/// The artist shown for an album or track whose artist the server omits.
+pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
 
-mod cover_art;
-pub use cover_art::CoverArtId;
+/// The artist that Navidrome gives for an album or track without one, which is
+/// taken as the artist being omitted.
+const SERVER_UNKNOWN_ARTIST: &str = "[Unknown Artist]";
+
+id_type! {
+    /// An artist ID.
+    ArtistId
+}
+
+id_type! {
+    /// A cover art ID.
+    CoverArtId
+}
 
 mod group;
 pub use group::Group;
@@ -25,14 +63,12 @@ pub use group::Group;
 mod track;
 pub use track::{Track, TrackId};
 
-/// Creates a collator configured for sorting artist and album names.
-///
-/// The collator is configured with:
-/// - Primary strength (ignores case and diacritics)
-/// - Numeric ordering enabled
-/// - Case level off
-///
-/// This means "E" and "È" will compare as equal, and "Track 2" will sort before "Track 10".
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
+/// Creates a collator for sorting artist and album names. It ignores case and
+/// diacritics, and orders numbers numerically, so "E" and "È" compare as equal,
+/// and "Track 2" sorts before "Track 10".
 pub fn create_collator() -> icu_collator::CollatorBorrowed<'static> {
     let mut collator_preferences = icu_collator::CollatorPreferences::default();
     collator_preferences.numeric_ordering =
@@ -80,7 +116,7 @@ impl AlphabeticalOrder {
                 if self.is_various_artists(a) {
                     std::cmp::Ordering::Equal
                 } else {
-                    compare_years(a.year, b.year)
+                    compare_years(a.year, b.year, YearOrder::OldestFirst)
                 }
             })
             .then_with(|| self.collator.compare(&a.album, &b.album))
@@ -92,14 +128,30 @@ impl AlphabeticalOrder {
     /// equally (e.g. differing only in accents), which would make
     /// [`Self::compare`] inconsistent.
     fn is_various_artists(&self, group: &Group) -> bool {
-        self.collator.compare(&group.sort_artist, "various artists") == std::cmp::Ordering::Equal
+        self.collator.compare(&group.sort_artist, VARIOUS_ARTISTS) == std::cmp::Ordering::Equal
     }
 }
 
-/// Compares years in ascending order, with a missing year last.
-fn compare_years(a: Option<i32>, b: Option<i32>) -> std::cmp::Ordering {
+/// The sort artist of compilations, compared with the collator.
+const VARIOUS_ARTISTS: &str = "various artists";
+
+/// The direction in which [`compare_years`] orders years.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YearOrder {
+    /// Ascending: the oldest year first.
+    OldestFirst,
+    /// Descending: the newest year first.
+    NewestFirst,
+}
+
+/// Compares two optional years in the given direction. A missing year sorts
+/// last in either direction.
+pub fn compare_years(a: Option<i32>, b: Option<i32>, order: YearOrder) -> std::cmp::Ordering {
     match (a, b) {
-        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(a), Some(b)) => match order {
+            YearOrder::OldestFirst => a.cmp(&b),
+            YearOrder::NewestFirst => b.cmp(&a),
+        },
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
@@ -123,30 +175,19 @@ pub struct RawLibrary {
     pub artist_sort_names: BTreeMap<ArtistId, SmolStr>,
 }
 
-/// The output of [`fetch_all`] and [`RawLibrary::build`].
-pub struct FetchAllOutput {
+/// The library built from a [`RawLibrary`] by [`RawLibrary::build`].
+pub struct BuiltLibrary {
     /// The albums that were fetched.
     pub albums: FxHashMap<AlbumId, Album>,
     /// The tracks that were fetched.
     pub track_map: FxHashMap<TrackId, Track>,
-    /// The sorted track IDs.
-    pub track_ids: Vec<TrackId>,
-    /// The groups that were constructed.
+    /// The groups that were constructed, in no particular order. Ordering
+    /// them is up to the user, e.g. with [`AlphabeticalOrder`]; the tracks
+    /// within each group are in disc and track order.
     pub groups: Vec<Arc<Group>>,
     /// Tracks that were dropped because they have no album, or their album
     /// wasn't fetched (e.g. because a server scan ran during the fetch).
     pub orphaned_track_ids: Vec<TrackId>,
-}
-
-/// Fetches all albums and tracks from the server, and constructs groups.
-///
-/// `on_tracks_fetched` is called with the number of tracks that were just fetched,
-/// as well as the total number of tracks fetched so far.
-pub async fn fetch_all(
-    client: &bs::Client,
-    on_tracks_fetched: impl Fn(u32, u32),
-) -> bs::ClientResult<FetchAllOutput> {
-    Ok(fetch_raw(client, on_tracks_fetched).await?.build())
 }
 
 /// Fetches all albums, tracks, and artists from the server, without building
@@ -158,8 +199,6 @@ pub async fn fetch_raw(
     client: &bs::Client,
     on_tracks_fetched: impl Fn(u32, u32),
 ) -> bs::ClientResult<RawLibrary> {
-    // The three walks are independent, so run them concurrently; the total
-    // time is then bounded by the slowest walk rather than their sum.
     let (albums, tracks, artist_sort_names) = futures::try_join!(
         Album::fetch_all(client),
         fetch_all_tracks(client, on_tracks_fetched),
@@ -173,8 +212,10 @@ pub async fn fetch_raw(
 }
 
 impl RawLibrary {
-    /// Sorts the tracks and groups them into albums.
-    pub fn build(self) -> FetchAllOutput {
+    /// Groups the tracks into albums, ordering the tracks within each group.
+    /// Tracks without a fetched album are left out of the groups and listed in
+    /// [`BuiltLibrary::orphaned_track_ids`].
+    pub fn build(self) -> BuiltLibrary {
         let RawLibrary {
             albums,
             tracks,
@@ -197,98 +238,91 @@ impl RawLibrary {
             })
             .collect();
 
-        build_library(albums, tracks, &artist_sort_names, orphaned_track_ids)
-    }
-}
+        let album_sort_artists: FxHashMap<&AlbumId, SmolStr> = albums
+            .iter()
+            .map(|(id, album)| (id, normalized_artist_sort_name(album, &artist_sort_names)))
+            .collect();
+        let album_of = |track: &Track| {
+            let album_id = track
+                .album_id
+                .as_ref()
+                .unwrap_or_else(|| panic!("Album ID not found in track: {track:?}"));
+            let album = albums
+                .get(album_id)
+                .unwrap_or_else(|| panic!("Album not found in album map: {album_id:?}"));
+            (album, &album_sort_artists[album_id])
+        };
 
-/// Groups `tracks` into albums and sorts them alphabetically (see
-/// [`AlphabeticalOrder`]). Every track must have an album in `albums`.
-fn build_library(
-    albums: FxHashMap<AlbumId, Album>,
-    tracks: FxHashMap<TrackId, Track>,
-    artists: &BTreeMap<ArtistId, SmolStr>,
-    orphaned_track_ids: Vec<TrackId>,
-) -> FetchAllOutput {
-    // The artist sort name belongs to the album, but is needed for every
-    // track, so compute it once per album.
-    let album_sort_artists: FxHashMap<&AlbumId, SmolStr> = albums
-        .iter()
-        .map(|(id, album)| (id, normalized_artist_sort_name(album, artists)))
-        .collect();
-    let album_of = |track: &Track| {
-        let album_id = track
-            .album_id
-            .as_ref()
-            .unwrap_or_else(|| panic!("Album ID not found in track: {track:?}"));
-        let album = albums
-            .get(album_id)
-            .unwrap_or_else(|| panic!("Album not found in album map: {album_id:?}"));
-        (album, &album_sort_artists[album_id])
-    };
+        // Albums that share an artist, a name, and a year (e.g. a release split
+        // across several album entries on the server) form a single group.
+        let mut group_indices: FxHashMap<(&str, &str, Option<i32>), usize> = FxHashMap::default();
+        let mut group_members: Vec<Vec<&TrackId>> = vec![];
+        for (track_id, track) in &tracks {
+            let (album, sort_artist) = album_of(track);
+            let index = *group_indices
+                .entry((sort_artist.as_str(), album.name.as_str(), album.year))
+                .or_insert_with(|| {
+                    group_members.push(vec![]);
+                    group_members.len() - 1
+                });
+            group_members[index].push(track_id);
+        }
 
-    // Group tracks by (sort artist, album name, year). Albums that share
-    // these (e.g. a release split across several album entries on the server)
-    // form a single group.
-    let mut group_indices: FxHashMap<(&str, &str, Option<i32>), usize> = FxHashMap::default();
-    let mut group_members: Vec<Vec<&TrackId>> = vec![];
-    for (track_id, track) in &tracks {
-        let (album, sort_artist) = album_of(track);
-        let index = *group_indices
-            .entry((sort_artist.as_str(), album.name.as_str(), album.year))
-            .or_insert_with(|| {
-                group_members.push(vec![]);
-                group_members.len() - 1
-            });
-        group_members[index].push(track_id);
-    }
+        let collator = create_collator();
+        let groups: Vec<Arc<Group>> = group_members
+            .into_iter()
+            .map(|mut members| {
+                // Tracks that are otherwise equal are ordered by ID, so that the
+                // order doesn't depend on `HashMap` iteration order.
+                members.sort_unstable_by(|a, b| {
+                    let (track_a, track_b) = (&tracks[*a], &tracks[*b]);
+                    (track_a.disc_number.unwrap_or_default())
+                        .cmp(&track_b.disc_number.unwrap_or_default())
+                        .then_with(|| {
+                            (track_a.track.unwrap_or_default())
+                                .cmp(&track_b.track.unwrap_or_default())
+                        })
+                        .then_with(|| collator.compare(&track_a.title, &track_b.title))
+                        .then_with(|| a.cmp(b))
+                });
 
-    let order = AlphabeticalOrder::new();
-    let mut groups: Vec<Arc<Group>> = group_members
-        .into_iter()
-        .map(|mut members| {
-            // Tracks that are otherwise equal are ordered by ID, so that the
-            // order doesn't depend on `HashMap` iteration order.
-            members.sort_unstable_by(|a, b| {
-                let (track_a, track_b) = (&tracks[*a], &tracks[*b]);
-                (track_a.disc_number.unwrap_or_default())
-                    .cmp(&track_b.disc_number.unwrap_or_default())
-                    .then_with(|| {
-                        (track_a.track.unwrap_or_default()).cmp(&track_b.track.unwrap_or_default())
-                    })
-                    .then_with(|| order.collator.compare(&track_a.title, &track_b.title))
-                    .then_with(|| a.cmp(b))
-            });
+                let mut album_ids: Vec<&AlbumId> = members
+                    .iter()
+                    .filter_map(|id| tracks[*id].album_id.as_ref())
+                    .collect();
+                album_ids.sort_unstable();
+                album_ids.dedup();
+                let duration = album_ids.iter().map(|id| albums[*id].duration).sum();
 
-            // The group takes its details from the album of its first track.
-            let (album, sort_artist) = album_of(&tracks[members[0]]);
-            Arc::new(Group {
-                artist: album.artist.clone(),
-                sort_artist: sort_artist.clone(),
-                album: album.name.clone(),
-                year: album.year,
-                duration: album.duration,
-                tracks: members.into_iter().cloned().collect(),
-                cover_art_id: album.cover_art_id.clone(),
-                album_id: album.id.clone(),
-                starred: album.starred,
+                let (album, sort_artist) = album_of(&tracks[members[0]]);
+                Arc::new(Group {
+                    artist: album.artist.clone(),
+                    sort_artist: sort_artist.clone(),
+                    album: album.name.clone(),
+                    year: album.year,
+                    duration,
+                    tracks: members.into_iter().cloned().collect(),
+                    cover_art_id: album.cover_art_id.clone(),
+                    album_id: album.id.clone(),
+                    starred: album.starred,
+                })
             })
-        })
-        .collect();
-    groups.sort_by(|a, b| order.compare(a, b));
+            .collect();
 
-    let track_ids = groups
-        .iter()
-        .flat_map(|group| group.tracks.iter().cloned())
-        .collect();
-
-    FetchAllOutput {
-        albums,
-        track_map: tracks,
-        track_ids,
-        groups,
-        orphaned_track_ids,
+        BuiltLibrary {
+            albums,
+            track_map: tracks,
+            groups,
+            orphaned_track_ids,
+        }
     }
 }
+
+/// Leading articles that are kept in front of an artist's sort name when the
+/// album artist starts with them, so that e.g. "The Beatles" sorts under "the"
+/// rather than under the server's article-less sort name. Each prefix includes
+/// its trailing space.
+const ARTICLE_PREFIXES: [&str; 7] = ["the ", "an ", "a ", "el ", "los ", "las ", "les "];
 
 fn normalized_artist_sort_name(album: &Album, artists: &BTreeMap<ArtistId, SmolStr>) -> SmolStr {
     let album_artist = album.artist.to_lowercase();
@@ -297,60 +331,48 @@ fn normalized_artist_sort_name(album: &Album, artists: &BTreeMap<ArtistId, SmolS
         .as_ref()
         .and_then(|id| {
             let raw_artist_sort_name = artists.get(id)?;
-            Some(if album_artist.starts_with("the ") {
-                format_smolstr!("the {raw_artist_sort_name}")
-            } else if album_artist.starts_with("an ") {
-                format_smolstr!("an {raw_artist_sort_name}")
-            } else if album_artist.starts_with("a ") {
-                format_smolstr!("a {raw_artist_sort_name}")
-            } else if album_artist.starts_with("el ") {
-                format_smolstr!("el {raw_artist_sort_name}")
-            } else if album_artist.starts_with("los ") {
-                format_smolstr!("los {raw_artist_sort_name}")
-            } else if album_artist.starts_with("las ") {
-                format_smolstr!("las {raw_artist_sort_name}")
-            } else if album_artist.starts_with("les ") {
-                format_smolstr!("les {raw_artist_sort_name}")
-            } else {
-                raw_artist_sort_name.clone()
-            })
+            Some(
+                match ARTICLE_PREFIXES
+                    .iter()
+                    .find(|prefix| album_artist.starts_with(*prefix))
+                {
+                    Some(prefix) => format_smolstr!("{prefix}{raw_artist_sort_name}"),
+                    None => raw_artist_sort_name.clone(),
+                },
+            )
         })
         .unwrap_or_else(|| album_artist.into())
 }
+
+const SEARCH_PAGE_SIZE: u32 = 10_000;
 
 /// Fetches all tracks from the server by paging through an empty `search3` query.
 async fn fetch_all_tracks(
     client: &bs::Client,
     on_tracks_fetched: impl Fn(u32, u32),
 ) -> bs::ClientResult<BTreeMap<TrackId, Track>> {
-    let mut offset = 0;
     let mut tracks = BTreeMap::new();
-    loop {
-        let response = client
-            .search3(&bs::Search3Request {
-                query: "".to_string(),
-                artist_count: Some(0),
-                album_count: Some(0),
-                song_count: Some(10000),
-                song_offset: Some(offset),
-                ..Default::default()
-            })
-            .await?;
-
-        if response.song.is_empty() {
-            break;
-        }
-
-        let track_count = response.song.len();
-        tracks.extend(
-            response
-                .song
-                .into_iter()
-                .map(|s| (TrackId(s.id.as_str().into()), Track::from(s))),
-        );
-        offset += track_count as u32;
-        on_tracks_fetched(track_count as u32, offset);
-    }
+    page_search3(
+        client,
+        |offset| bs::Search3Request {
+            artist_count: Some(0),
+            album_count: Some(0),
+            song_count: Some(SEARCH_PAGE_SIZE),
+            song_offset: Some(offset),
+            ..Default::default()
+        },
+        |response| response.song,
+        |songs, total| {
+            let count = songs.len() as u32;
+            tracks.extend(
+                songs
+                    .into_iter()
+                    .map(|s| (TrackId(s.id.as_str().into()), Track::from(s))),
+            );
+            on_tracks_fetched(count, total);
+        },
+    )
+    .await?;
     Ok(tracks)
 }
 
@@ -359,31 +381,50 @@ async fn fetch_all_tracks(
 async fn fetch_all_artist_sort_names(
     client: &bs::Client,
 ) -> bs::ClientResult<BTreeMap<ArtistId, SmolStr>> {
-    let mut offset = 0;
     let mut artists = BTreeMap::new();
-    loop {
-        let response = client
-            .search3(&bs::Search3Request {
-                query: "".to_string(),
-                artist_count: Some(10000),
-                artist_offset: Some(offset),
-                ..Default::default()
-            })
-            .await?;
-
-        if response.artist.is_empty() {
-            break;
-        }
-
-        let artist_count = response.artist.len();
-        artists.extend(response.artist.into_iter().filter_map(|a| {
-            let sort_name = a.sort_name?;
-            Some((ArtistId(a.id.into()), SmolStr::from(sort_name)))
-        }));
-
-        offset += artist_count as u32;
-    }
+    page_search3(
+        client,
+        |offset| bs::Search3Request {
+            artist_count: Some(SEARCH_PAGE_SIZE),
+            artist_offset: Some(offset),
+            album_count: Some(0),
+            song_count: Some(0),
+            ..Default::default()
+        },
+        |response| response.artist,
+        |page, _| {
+            artists.extend(page.into_iter().filter_map(|a| {
+                let sort_name = a.sort_name?;
+                Some((ArtistId(a.id.into()), SmolStr::from(sort_name)))
+            }));
+        },
+    )
+    .await?;
     Ok(artists)
+}
+
+/// Pages through an empty `search3` query until a page comes back empty.
+///
+/// `request` builds the request for the given offset, `items` extracts the
+/// paged results from a response, and `on_page` receives each non-empty page
+/// along with the number of items fetched so far. An empty page, rather than
+/// a short one, ends the walk, as servers may cap the page size below
+/// [`SEARCH_PAGE_SIZE`].
+async fn page_search3<T>(
+    client: &bs::Client,
+    request: impl Fn(u32) -> bs::Search3Request,
+    items: impl Fn(bs::Search3Response) -> Vec<T>,
+    mut on_page: impl FnMut(Vec<T>, u32),
+) -> bs::ClientResult<()> {
+    let mut offset = 0;
+    loop {
+        let page = items(client.search3(&request(offset)).await?);
+        if page.is_empty() {
+            return Ok(());
+        }
+        offset += page.len() as u32;
+        on_page(page, offset);
+    }
 }
 
 #[cfg(test)]
@@ -394,34 +435,17 @@ mod tests {
 
     fn album(id: &str, name: &str) -> Album {
         Album {
-            id: AlbumId(id.into()),
             name: name.into(),
-            artist: "Artist".into(),
-            artist_id: None,
-            cover_art_id: None,
-            track_count: 1,
-            duration: 180,
             year: Some(2001),
-            _genre: None,
-            starred: false,
-            created: "2024-01-01T00:00:00Z".into(),
+            ..test_support::album(id)
         }
     }
 
     fn track(id: &str, album_id: Option<&str>, number: u32) -> Track {
         Track {
-            id: TrackId(id.into()),
-            title: format!("Track {id}").into(),
-            artist: None,
             track: Some(number),
-            year: None,
-            _genre: None,
-            duration: Some(180),
-            disc_number: None,
             album_id: album_id.map(|id| AlbumId(id.into())),
-            starred: false,
-            play_count: None,
-            replay_gain: None,
+            ..test_support::track(id)
         }
     }
 
@@ -431,11 +455,7 @@ mod tests {
             sort_artist: sort_artist.into(),
             album: album.into(),
             year,
-            duration: 0,
-            tracks: vec![],
-            cover_art_id: None,
-            album_id: AlbumId(album_id.into()),
-            starred: false,
+            ..test_support::group(album_id)
         }
     }
 
@@ -581,14 +601,16 @@ mod tests {
         }
 
         let output = raw.build();
-        let groups: Vec<Vec<&str>> = output
+        let mut groups: Vec<(Vec<&str>, u32)> = output
             .groups
             .iter()
-            .map(|g| g.tracks.iter().map(|t| t.0.as_str()).collect())
+            .map(|g| (g.tracks.iter().map(|t| t.0.as_str()).collect(), g.duration))
             .collect();
-        assert_eq!(groups, [vec!["d1t1", "d1t2", "d2t1"], vec!["b1"]]);
-        let flat: Vec<&str> = output.track_ids.iter().map(|t| t.0.as_str()).collect();
-        assert_eq!(flat, ["d1t1", "d1t2", "d2t1", "b1"]);
+        groups.sort();
+        assert_eq!(
+            groups,
+            [(vec!["b1"], 180), (vec!["d1t1", "d1t2", "d2t1"], 360)]
+        );
     }
 
     #[test]
@@ -607,16 +629,15 @@ mod tests {
         }
 
         let output = raw.build();
-        assert_eq!(
-            output.track_ids,
-            vec![TrackId("t2".into()), TrackId("t1".into())]
-        );
         assert_eq!(output.track_map.len(), 2);
         assert_eq!(
             output.orphaned_track_ids,
             vec![TrackId("t3".into()), TrackId("t4".into())]
         );
         assert_eq!(output.groups.len(), 1);
-        assert_eq!(output.groups[0].tracks, output.track_ids);
+        assert_eq!(
+            output.groups[0].tracks,
+            [TrackId("t2".into()), TrackId("t1".into())]
+        );
     }
 }

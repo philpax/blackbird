@@ -15,3 +15,6 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+blackbird-state = { path = "../blackbird-state", features = ["test-support"] }

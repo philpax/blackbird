@@ -1,390 +1,253 @@
-use blackbird_client_shared::style as shared_style;
+//! The search panel: a query line over the matching tracks.
+
+use std::borrow::Cow;
+
 use blackbird_core::{self as bc, blackbird_state::TrackId};
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    layout::Rect,
+    style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
 use crate::keys::Action;
 
-use super::{ToColor, TrackIndicator};
+use super::{
+    list_view::{ListLook, ListView},
+    palette::Colors,
+    text_input::TextInput,
+    track_line::{RowSource, TrackRows},
+    view::{FocusedPanel, Handled, ListBacked, ViewContext, ViewRequest},
+    widgets::dim_message,
+};
 
-pub enum SearchAction {
-    ToggleSearch,
-    GotoTrack(TrackId),
-}
+/// The shortest query that is searched for, in characters.
+const MIN_QUERY_CHARS: usize = 3;
 
+#[derive(Default)]
 pub struct SearchState {
-    pub query: String,
+    pub query: TextInput,
     pub results: Vec<TrackId>,
-    pub selected_index: usize,
-
-    /// Shared scroll/drag/inertia mechanism. Each result is one line, so
-    /// `viewport.line` doubles as the index of the first visible result.
-    pub viewport: super::scroll::Scroller,
-
-    // Mouse interaction
-    /// Pending click at `(x, y, result_index)`. Resolved on mouse-up: if no
-    /// drag intervened, the track is played.
-    pub click_pending: Option<(u16, u16, usize)>,
+    pub list: ListView,
 }
 
 impl SearchState {
-    pub fn new() -> Self {
-        Self {
-            query: String::new(),
-            results: Vec::new(),
-            selected_index: 0,
-            viewport: super::scroll::Scroller::new(),
-            click_pending: None,
-        }
-    }
-
     pub fn reset(&mut self) {
         self.query.clear();
         self.results.clear();
-        self.selected_index = 0;
-        self.viewport = super::scroll::Scroller::new();
-        self.click_pending = None;
+        self.list.reset();
+    }
+
+    /// Whether the query is long enough to be searched for.
+    fn query_is_searchable(&self) -> bool {
+        self.query.text().chars().count() >= MIN_QUERY_CHARS
     }
 
     pub fn update(&mut self, logic: &bc::Logic) {
-        if self.query.len() >= 3 {
-            let state = logic.get_state();
-            let mut state = state.write().unwrap();
-            self.results = state.library.search(&self.query);
+        if self.query_is_searchable() {
+            self.results = logic.library().search(self.query.text());
         } else {
             self.results.clear();
         }
-        self.selected_index = 0;
-        self.viewport.line = 0;
-        self.viewport.cancel_inertia();
+        self.list.reset();
     }
 
     /// Re-runs the search after the library changed, keeping the selected
     /// result selected if it is still among the results.
     pub fn refresh(&mut self, logic: &bc::Logic) {
-        if self.query.len() < 3 {
+        if !self.query_is_searchable() {
             return;
         }
-        let selected = self.results.get(self.selected_index).cloned();
-        self.results = {
-            let state = logic.get_state();
-            let mut state = state.write().unwrap();
-            state.library.search(&self.query)
-        };
-        self.selected_index = selected
-            .and_then(|selected| self.results.iter().position(|id| *id == selected))
-            .unwrap_or(self.selected_index)
-            .min(self.results.len().saturating_sub(1));
-        self.click_pending = None;
-        self.ensure_selection_visible();
-    }
-
-    /// Adjust the viewport so `selected_index` is in the visible window.
-    fn ensure_selection_visible(&mut self) {
-        let visible_height = self.viewport.visible_height;
-        if visible_height == 0 {
-            return;
+        let selected = self.results.get(self.list.selected()).cloned();
+        self.results = logic.library().search(self.query.text());
+        match selected.and_then(|selected| self.results.iter().position(|id| *id == selected)) {
+            Some(index) => self.list.select(index, self.results.len()),
+            None => self.list.clamp_selection(self.results.len()),
         }
-        if self.selected_index < self.viewport.line {
-            self.viewport.line = self.selected_index;
-        } else if self.selected_index >= self.viewport.line + visible_height {
-            self.viewport.line = self.selected_index + 1 - visible_height;
-        }
-    }
-
-    /// Handle a left-mouse-down inside the search panel. Either starts a
-    /// scrollbar drag (click in the rightmost column) or records a pending
-    /// click that `handle_mouse_up` will resolve as a track play.
-    pub fn handle_mouse_click(&mut self, area: Rect, x: u16, y: u16) {
-        let results = results_area(area);
-        if y < results.y || y >= results.y + results.height || self.results.is_empty() {
-            return;
-        }
-
-        // Click on the scrollbar column → start a scrollbar drag (only when
-        // the scrollbar is actually visible, so the rightmost result column
-        // remains clickable when it isn't).
-        if self.viewport.needs_scrollbar(self.results.len())
-            && super::scroll::is_in_scrollbar_column(results, x, 1)
-        {
-            self.viewport
-                .apply_scrollbar_drag(y, self.results.len(), results.y, results.height);
-            self.click_pending = None;
-            return;
-        }
-
-        let row_in_list = (y - results.y) as usize;
-        let clicked_index = self.viewport.line + row_in_list;
-        if clicked_index < self.results.len() {
-            self.selected_index = clicked_index;
-            self.click_pending = Some((x, y, clicked_index));
-            self.viewport.drag_last_y = Some(y);
-        }
-    }
-
-    /// Handle a left-mouse-drag inside the search panel. Routes scrollbar
-    /// drags to `apply_scrollbar_drag` and content drags to
-    /// `apply_content_drag`. Promotes a pending click to a drag so mouse-up
-    /// won't play a track.
-    pub fn handle_mouse_drag(&mut self, area: Rect, x: u16, y: u16) {
-        let results = results_area(area);
-        let total = self.results.len();
-
-        // Continue an in-progress scrollbar drag regardless of x.
-        if self.viewport.scrollbar_dragging && y >= results.y && y < results.y + results.height {
-            self.viewport
-                .apply_scrollbar_drag(y, total, results.y, results.height);
-            self.click_pending = None;
-            return;
-        }
-
-        // Start a scrollbar drag from the scrollbar column (only when visible).
-        if self.viewport.needs_scrollbar(total)
-            && super::scroll::is_in_scrollbar_column(results, x, 1)
-            && y >= results.y
-            && y < results.y + results.height
-        {
-            self.viewport
-                .apply_scrollbar_drag(y, total, results.y, results.height);
-            self.click_pending = None;
-            return;
-        }
-
-        if self.click_pending.is_none() && !self.viewport.dragging {
-            return;
-        }
-        self.click_pending = None;
-        self.viewport.apply_content_drag(y, total);
-    }
-
-    /// Handle a left-mouse-up inside the search panel. If a click is still
-    /// pending (no drag intervened), play the clicked track and close search.
-    pub fn handle_mouse_up(&mut self, logic: &bc::Logic) -> Option<SearchAction> {
-        let pending = self.click_pending.take();
-        let outcome = self.viewport.end_drag();
-
-        if outcome != super::scroll::EndDragOutcome::Idle {
-            return None;
-        }
-
-        if let Some((_x, _y, index)) = pending
-            && let Some(track_id) = self.results.get(index)
-        {
-            logic.request_play_track(track_id, bc::PlayPick::Anchor);
-            return Some(SearchAction::ToggleSearch);
-        }
-        None
-    }
-
-    /// Handle a mouse-wheel scroll inside the search panel. `direction` is
-    /// -1 for up, 1 for down; `steps` is the number of rows to move.
-    pub fn handle_scroll(&mut self, direction: i32, steps: usize) {
-        self.viewport
-            .apply_wheel(direction, steps, self.results.len());
-    }
-
-    /// Advance inertia for the search panel by one tick. Returns true if the
-    /// viewport moved (caller should redraw).
-    pub fn tick_inertia(&mut self) -> bool {
-        matches!(
-            self.viewport.tick_inertia(self.results.len()),
-            super::scroll::InertiaTick::Moved
-        )
-    }
-
-    pub fn handle_key(&mut self, logic: &bc::Logic, action: Action) -> Option<SearchAction> {
-        match action {
-            Action::Back => return Some(SearchAction::ToggleSearch),
-            Action::Select => {
-                if let Some(track_id) = self.results.get(self.selected_index) {
-                    logic.request_play_track(track_id, bc::PlayPick::Anchor);
-                    return Some(SearchAction::ToggleSearch);
-                }
-            }
-            Action::GotoSelected => {
-                if let Some(track_id) = self.results.get(self.selected_index) {
-                    return Some(SearchAction::GotoTrack(track_id.clone()));
-                }
-            }
-            Action::MoveUp if self.selected_index > 0 => {
-                self.selected_index -= 1;
-                self.ensure_selection_visible();
-            }
-            Action::MoveDown
-                if !self.results.is_empty() && self.selected_index < self.results.len() - 1 =>
-            {
-                self.selected_index += 1;
-                self.ensure_selection_visible();
-            }
-            Action::DeleteChar => {
-                self.query.pop();
-                self.update(logic);
-            }
-            Action::ClearLine => {
-                self.query.clear();
-                self.update(logic);
-            }
-            Action::Char(c) => {
-                self.query.push(c);
-                self.update(logic);
-            }
-            _ => {}
-        }
-        None
     }
 }
 
-pub fn draw(
-    frame: &mut Frame,
-    search: &mut SearchState,
-    style: &shared_style::Style,
-    logic: &bc::Logic,
-    hovered_index: Option<usize>,
-    area: Rect,
-) {
-    let block = Block::default()
-        .title(" Search ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(style.panels.border().to_color()));
+impl ListBacked for SearchState {
+    fn title(&self, _cx: &ViewContext) -> Cow<'static, str> {
+        " Search ".into()
+    }
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    fn border_color(&self, colors: &Colors) -> Color {
+        colors.panels.border
+    }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
+    /// Draws the query on the first row of `area`, and the results below it.
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
+        let colors = &cx.palette.colors;
+        let query_line = Rect {
+            height: area.height.min(1),
+            ..area
+        };
+        let highlight = Style::default().fg(colors.panels.search_highlight);
+        let mut input = vec![Span::styled("> ", highlight)];
+        input.extend(
+            self.query
+                .spans(Style::default().fg(colors.general.text), highlight),
+        );
+        frame.render_widget(Line::from(input), query_line);
+        let area = self.list_area(area);
 
-    search.viewport.visible_height = chunks[1].height as usize;
-    search.viewport.clamp(search.results.len());
-
-    // Search input
-    let input = Paragraph::new(Line::from(vec![
-        Span::styled("> ", Style::default().fg(style.panels.border().to_color())),
-        Span::styled(
-            &search.query,
-            Style::default().fg(style.general.text().to_color()),
-        ),
-        Span::styled(
-            "\u{2588}",
-            Style::default().fg(style.panels.border().to_color()),
-        ),
-    ]));
-    frame.render_widget(input, chunks[0]);
-
-    // Search results
-    if search.query.len() < 3 {
-        let hint = if search.query.is_empty() {
-            "Type to search..."
+        let hint = if self.query.text().is_empty() {
+            Some("Type to search...".to_string())
+        } else if !self.query_is_searchable() {
+            Some(format!("Enter at least {MIN_QUERY_CHARS} characters..."))
+        } else if self.results.is_empty() {
+            Some("No results found.".to_string())
         } else {
-            "Enter at least 3 characters..."
+            None
         };
-        let hint_widget = Paragraph::new(hint)
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(hint_widget, chunks[1]);
-        return;
+        if let Some(hint) = hint {
+            frame.render_widget(dim_message(hint, cx.palette), area);
+            return;
+        }
+
+        let library = cx.logic.library();
+        let rows = TrackRows {
+            tracks: RowSource::Library(&self.results),
+            current: None,
+            library: &library,
+            palette: cx.palette,
+            title: |colors| colors.library.track_name,
+        };
+        self.list.draw(
+            frame,
+            area,
+            self.results.len(),
+            ListLook::new(cx.palette, cx.mouse, focused),
+            |row| rows.line(row),
+        );
     }
 
-    if search.results.is_empty() {
-        let no_results = Paragraph::new("No results found.")
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(no_results, chunks[1]);
-        return;
+    /// Everything below the query line.
+    fn list_area(&self, area: Rect) -> Rect {
+        let query_rows = area.height.min(1);
+        Rect {
+            y: area.y + query_rows,
+            height: area.height - query_rows,
+            ..area
+        }
     }
 
-    let state_arc = logic.get_state();
-    let app_state = state_arc.read().unwrap();
+    fn list(&self) -> &ListView {
+        &self.list
+    }
 
-    let items: Vec<ListItem> = search
-        .results
-        .iter()
-        .enumerate()
-        .map(|(i, track_id)| {
-            let is_selected = i == search.selected_index;
-            let is_hovered = hovered_index == Some(i);
-            let line = super::render_track_line(
-                track_id,
-                &app_state,
-                style,
-                is_selected,
-                if is_selected {
-                    TrackIndicator::Selected
-                } else {
-                    TrackIndicator::None
-                },
-                false,
-                chunks[1].width.saturating_sub(1), // -1 for the scrollbar column
-            );
+    fn list_mut(&mut self) -> &mut ListView {
+        &mut self.list
+    }
 
-            // Underline the hovered row (like the library), except when it is
-            // the keyboard-selected row.
-            let line = if is_hovered && !is_selected {
-                let spans: Vec<Span> = line
-                    .spans
-                    .into_iter()
-                    .map(|s| {
-                        let mut s = s;
-                        s.style = s.style.add_modifier(Modifier::UNDERLINED);
-                        s
-                    })
-                    .collect();
-                Line::from(spans)
-            } else {
-                line
-            };
+    fn len(&self, _cx: &ViewContext) -> usize {
+        self.results.len()
+    }
 
-            ListItem::new(line)
-        })
-        .collect();
+    /// Plays the result and closes search.
+    fn activate(&mut self, cx: &mut ViewContext, index: usize) {
+        if let Some(track_id) = self.results.get(index) {
+            cx.logic.request_play_track(track_id, bc::PlayPick::Anchor);
+            cx.requests.push(ViewRequest::Focus(FocusedPanel::Library));
+        }
+    }
 
-    let list = List::new(items);
-    let mut list_state = ListState::default();
-    // Drive the viewport manually so wheel/drag scrolling pans independently
-    // of the keyboard selection. Leaving `select` as `None` prevents ratatui's
-    // auto-scroll from clobbering our offset when the selection is off-screen.
-    *list_state.offset_mut() = search.viewport.line;
-
-    frame.render_stateful_widget(list, chunks[1], &mut list_state);
-
-    search.viewport.render_scrollbar(
-        frame,
-        chunks[1],
-        search.results.len(),
-        style.library.track_duration().to_color(),
-        style.library.track_name_playing().to_color(),
-    );
-}
-
-/// `(start_y, end_y)` row range covered by the results list, mirroring the
-/// layout in `draw` (border + 1-row input + content + border).
-fn results_y_range(area: Rect) -> (u16, u16) {
-    let start = area.y + 2;
-    let end = area.y + area.height.saturating_sub(1);
-    (start, end)
-}
-
-/// `Rect` covering the results list, matching the layout in `draw`.
-fn results_area(area: Rect) -> Rect {
-    let (start, end) = results_y_range(area);
-    Rect {
-        x: area.x + 1,
-        y: start,
-        width: area.width.saturating_sub(2),
-        height: end.saturating_sub(start),
+    /// `GotoSelected` shows the selected result in the library and closes
+    /// search; text edits the query.
+    fn handle_other(&mut self, cx: &mut ViewContext, action: Action) -> Handled {
+        match action {
+            Action::GotoSelected => {
+                if let Some(track_id) = self.results.get(self.list.selected()) {
+                    cx.logic.set_scroll_target(track_id);
+                    cx.requests.push(ViewRequest::Focus(FocusedPanel::Library));
+                }
+            }
+            _ if self.query.edit(action) => self.update(cx.logic),
+            _ => return Handled::No,
+        }
+        Handled::Yes
     }
 }
 
-/// Computes which search result row the mouse is hovering over, if any.
-/// `scroll_line` is the viewport's first visible row (`SearchState.viewport.line`).
-pub fn hovered_result_index(
-    mouse: Option<(u16, u16)>,
-    area: Rect,
-    scroll_line: usize,
-) -> Option<usize> {
-    super::panel::hovered_row(mouse, results_area(area), scroll_line)
+#[cfg(test)]
+mod tests {
+    use blackbird_core::test_support::raw_library;
+
+    use super::*;
+    use crate::{
+        test_support::{screen_text, test_app},
+        ui::view::ViewId,
+    };
+
+    #[test]
+    fn refresh_keeps_the_selected_result() {
+        // Reborrowed, so that the app's fields can be borrowed separately.
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        app.logic
+            .replace_library(raw_library(&[("A", &["a1", "a2", "a3"])]));
+        app.search.query = TextInput::new("track".into());
+        app.search.update(&app.logic);
+        app.search.list.select(2, app.search.results.len());
+        assert_eq!(app.search.results[2], TrackId("a3".into()));
+
+        // A track before the selected result is removed.
+        app.logic
+            .replace_library(raw_library(&[("A", &["a2", "a3"])]));
+        app.search.refresh(&app.logic);
+        assert_eq!(
+            app.search.results,
+            [TrackId("a2".into()), TrackId("a3".into())]
+        );
+        assert_eq!(app.search.list.selected(), 1);
+    }
+
+    /// The query is drawn on the view's first row, and a click on a result
+    /// below it plays the result drawn there.
+    #[test]
+    fn a_click_below_the_query_plays_the_result_drawn_there() {
+        let mut test_app = test_app();
+        let app = &mut *test_app;
+        app.logic
+            .replace_library(raw_library(&[("A", &["a1", "a2", "a3"])]));
+        app.set_focus(FocusedPanel::Search);
+        app.search.query = TextInput::new("track".into());
+        app.search.update(&app.logic);
+        let buffer = test_app.render(80, 24);
+        let area = test_app
+            .layout
+            .view_area(ViewId::Search)
+            .expect("the search view should be shown");
+        let screen = screen_text(&buffer);
+        let rows: Vec<&str> = screen.lines().collect();
+        let query_row = usize::from(area.y);
+        assert!(rows[query_row].contains("> track"), "{screen}");
+        assert!(rows[query_row + 2].contains("Track a2"), "{screen}");
+
+        let (x, y) = (area.x + 3, area.y + 2);
+        test_app.with_view(ViewId::Search, |view, cx| {
+            view.press(cx, area, x, y);
+            view.release(cx);
+        });
+
+        assert_eq!(
+            test_app.logic.queue_window(0).current(),
+            Some(&TrackId("a2".into()))
+        );
+    }
+
+    #[test]
+    fn the_minimum_query_counts_characters_not_bytes() {
+        let mut search = SearchState {
+            query: TextInput::new("ab".into()),
+            ..Default::default()
+        };
+        assert!(!search.query_is_searchable());
+        // Two characters, though six bytes.
+        search.query = TextInput::new("日本".into());
+        assert!(!search.query_is_searchable());
+        search.query = TextInput::new("日本語".into());
+        assert!(search.query_is_searchable());
+    }
 }

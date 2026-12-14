@@ -1,221 +1,252 @@
 mod app;
 mod config;
 mod cover_art;
+mod input;
 mod keys;
 mod log_buffer;
+#[cfg(test)]
+mod test_support;
 mod ui;
 
-use std::io::Write as _;
-use std::time::{Duration, Instant};
+#[cfg(feature = "media-controls")]
+use std::mem;
+#[cfg(unix)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind, Stdout, Write as _, stdout},
+    panic,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
-use app::{App, FocusedPanel};
+use app::App;
 use blackbird_core as bc;
-use blackbird_shared::config::ConfigFile as _;
-use config::Config;
-use cover_art::CoverArtCache;
-use keys::Action;
+use blackbird_shared::{config as shared_config, paths};
+use config::{AlbumArtProtocol, Config};
 use log_buffer::{LogBuffer, LogBufferLayer};
 
 use crossterm::{
-    event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, MouseButton, MouseEvent,
-        MouseEventKind,
-    },
+    cursor::Show,
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{
         EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     },
 };
-use ratatui::layout::{Position, Rect};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
-use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
+#[cfg(unix)]
+use signal_hook::{
+    consts::{SIGHUP, SIGINT, SIGTERM},
+    flag,
+};
+use tracing_subscriber::{
+    EnvFilter, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
+};
 
 fn main() -> anyhow::Result<()> {
-    // Create log buffer for TUI display instead of stdout.
     let log_buffer = LogBuffer::new();
 
-    // Also log to a file for debugging (especially shutdown issues).
-    let log_dir = blackbird_shared::paths::data_dir();
-    std::fs::create_dir_all(&log_dir)?;
-    let log_file = std::fs::File::create(log_dir.join("blackbird.log"))?;
-    let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::sync::Mutex::new(log_file))
+    let log_dir = paths::data_dir();
+    fs::create_dir_all(&log_dir)?;
+    let log_file = File::create(log_dir.join("blackbird.log"))?;
+    let file_layer = fmt::layer()
+        .with_writer(Mutex::new(log_file))
         .with_ansi(false);
 
-    tracing_subscriber::registry()
+    registry()
         .with(LogBufferLayer::new(log_buffer.clone()))
         .with(file_layer)
         .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("blackbird=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("blackbird=info")),
         )
         .init();
 
-    let config = Config::load();
+    let config_path = shared_config::path();
+    let config: Config =
+        shared_config::load_from(&config_path).map_err(|e| anyhow::anyhow!("failed to {e}"))?;
 
-    let (cover_art_loaded_tx, cover_art_loaded_rx) = std::sync::mpsc::channel::<bc::CoverArt>();
-    let (lyrics_loaded_tx, lyrics_loaded_rx) = std::sync::mpsc::channel::<bc::LyricsData>();
-    let (similar_songs_loaded_tx, similar_songs_loaded_rx) =
-        std::sync::mpsc::channel::<bc::SimilarSongsData>();
-    let (library_populated_tx, library_populated_rx) = std::sync::mpsc::channel::<()>();
-    let (track_updated_tx, track_updated_rx) = std::sync::mpsc::channel::<()>();
-
-    let logic = bc::Logic::new(bc::LogicArgs {
-        base_url: config.server.base_url.clone(),
-        username: config.server.username.clone(),
-        password: config.server.password.clone(),
-        transcode: config.server.transcode,
-        volume: config.general.volume,
-        apply_replaygain: config.playback.apply_replaygain,
-        replaygain_preamp_db: config.playback.replaygain_preamp_db,
-        sort_order: config.last_playback.sort_order,
-        playback_mode: config.last_playback.playback_mode,
-        last_playback: config.last_playback.as_track_and_position(),
-        library_cache_dir: Some(blackbird_shared::paths::cache_dir().join("library")),
-        cover_art_loaded_tx,
-        lyrics_loaded_tx,
-        similar_songs_loaded_tx,
-        library_populated_tx,
-        track_updated_tx,
+    let (logic, receivers) = bc::Logic::new(bc::LogicArgs {
+        server: config.shared.server.clone(),
+        audio: config.shared.audio_settings(config.general.volume),
+        sort_order: config.shared.last_playback.sort_order,
+        playback_mode: config.shared.last_playback.playback_mode,
+        last_playback: config.shared.last_playback.as_track_and_position(),
+        library_cache_dir: Some(paths::library_cache_dir()),
     });
 
-    // Initialize media controls (MPRIS on Linux, SMTC on Windows) for global playback keys.
+    // The OS's media controls (MPRIS on Linux, SMTC on Windows) deliver the
+    // global playback keys.
     #[cfg(feature = "media-controls")]
     let mut media_controls = blackbird_client_shared::controls::Controls::new(
-        {
-            #[cfg(target_os = "windows")]
-            {
-                create_hidden_media_window()
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                None
-            }
-        },
         logic.subscribe_to_playback_events(),
         logic.request_handle(),
-        logic.get_state(),
     )
-    .map_err(|e| tracing::warn!("Failed to initialize media controls: {e}"))
+    .map_err(|e| tracing::warn!("failed to initialize media controls: {e}"))
     .ok();
-
-    let playback_rx = logic.subscribe_to_playback_events();
-    let cover_art_cache = CoverArtCache::new(cover_art_loaded_rx);
 
     let mut app = App::new(
         config,
+        config_path,
         logic,
-        playback_rx,
-        cover_art_cache,
-        lyrics_loaded_rx,
-        similar_songs_loaded_rx,
-        library_populated_rx,
-        track_updated_rx,
+        receivers,
+        Some(paths::album_art_cache_dir()),
         log_buffer,
     );
 
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let _terminal_guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let quit_signal = QuitSignal::register();
 
-    // Query the terminal for graphics protocol support (Kitty/iTerm2/Sixel).
-    // This must happen after entering the alternate screen but before reading
-    // terminal events. `from_query_stdio()` writes escape sequences to stdout
-    // and reads the terminal response from stdin with an internal timeout.
-    //
-    // When `AlbumArtProtocol::Halfblock` is configured, skip the query entirely
-    // and leave the picker unset — all three art sites use the existing
-    // hand-rolled half-block rendering.
-    let picker = match app.config.layout.album_art_protocol {
-        config::AlbumArtProtocol::Halfblock => {
-            tracing::info!("album_art_protocol = halfblock, skipping graphics protocol query");
-            None
-        }
-        config::AlbumArtProtocol::Auto => {
-            // Only enable protocol rendering when a real graphics protocol is
-            // detected. If detection falls back to halfblocks, leave the picker
-            // unset so callers use the existing hand-rolled half-block rendering.
-            match Picker::from_query_stdio() {
-                Ok(p) if p.protocol_type() != ProtocolType::Halfblocks => {
-                    tracing::info!(
-                        "detected terminal graphics protocol: {:?}",
-                        p.protocol_type()
-                    );
-                    Some(p)
-                }
-                Ok(_) => {
-                    tracing::info!(
-                        "terminal supports only halfblocks, using existing half-block rendering"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::info!(
-                        "no terminal graphics protocol detected ({e}), using half-blocks"
-                    );
-                    None
-                }
-            }
-        }
-        config::AlbumArtProtocol::Image => {
-            // Always use ratatui-image. If no real protocol is detected, fall
-            // back to the halfblocks backend (higher fidelity than the quantized
-            // 4×4 / 16-row grids).
-            match Picker::from_query_stdio() {
-                Ok(p) => {
-                    tracing::info!(
-                        "detected terminal graphics protocol: {:?}",
-                        p.protocol_type()
-                    );
-                    Some(p)
-                }
-                Err(e) => {
-                    tracing::info!(
-                        "no terminal graphics protocol detected ({e}), using halfblocks backend"
-                    );
-                    Some(Picker::halfblocks())
-                }
-            }
-        }
-    };
+    // The query writes escape sequences to stdout and reads the terminal's
+    // response from stdin, so it must happen on the alternate screen and
+    // before terminal events are read.
+    let picker = detect_picker(app.config.layout().album_art_protocol);
     app.cover_art_cache
         .set_picker(picker.map(correct_picker_font_size));
-
-    // Set the initial terminal title on startup.
-    execute!(terminal.backend_mut(), SetTitle(app.terminal_title()))?;
 
     let result = run_app(
         &mut terminal,
         &mut app,
+        &quit_signal,
         #[cfg(feature = "media-controls")]
         &mut media_controls,
     );
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    app.save();
 
-    // Save state on exit.
-    app.save_state();
-
-    // Drop app first to shut down playback before media controls cleanup.
     drop(app);
 
-    // Controls cleanup can block when the GLib main context is not being iterated.
-    // Let process exit handle it instead.
+    // The controls' cleanup can block when the GLib main context is not
+    // being iterated, so the process exit cleans them up instead.
     #[cfg(feature = "media-controls")]
-    std::mem::forget(media_controls);
+    mem::forget(media_controls);
 
     result
+}
+
+/// The terminal in raw mode on the alternate screen with mouse capture,
+/// restored when the guard is dropped: on a normal exit, an early return
+/// with an error, or a panic unwinding out of `main`. A panic on the main
+/// thread also restores the terminal before the panic message is printed,
+/// so the message is readable.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        // Created before anything else can fail, so a failure below still
+        // leaves raw mode.
+        let guard = Self;
+        let main_thread = thread::current().id();
+        let previous_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            // A panic on another thread doesn't end the session, so the
+            // terminal stays as the UI needs it.
+            if thread::current().id() == main_thread {
+                restore_terminal();
+            }
+            previous_hook(info);
+        }));
+        execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Leaves raw mode, the alternate screen, and mouse capture, and shows the
+/// cursor. Each step is attempted whether or not the ones before it failed,
+/// and restoring twice is harmless.
+fn restore_terminal() {
+    if let Err(e) = disable_raw_mode() {
+        tracing::error!("failed to leave raw mode: {e}");
+    }
+    if let Err(e) = execute!(stdout(), LeaveAlternateScreen, DisableMouseCapture, Show) {
+        tracing::error!("failed to restore the terminal: {e}");
+    }
+}
+
+/// Whether the process was asked to quit by a signal (`SIGINT`, `SIGTERM`,
+/// or `SIGHUP`), which the event loop answers by quitting as the quit key
+/// does: the state is saved and the terminal restored. In raw mode Ctrl-C
+/// is a key press rather than a signal, so this covers signals sent from
+/// elsewhere, such as `kill` or a closed terminal.
+struct QuitSignal {
+    #[cfg(unix)]
+    requested: Arc<AtomicBool>,
+}
+
+impl QuitSignal {
+    #[cfg(unix)]
+    fn register() -> Self {
+        let requested = Arc::new(AtomicBool::new(false));
+        for signal in [SIGINT, SIGTERM, SIGHUP] {
+            // A second signal, sent while the first is still being handled
+            // (as when quitting hangs), ends the process at once. It is
+            // registered first, so it sees the flag the first signal set.
+            let registered = flag::register_conditional_shutdown(signal, 1, Arc::clone(&requested))
+                .and_then(|_| flag::register(signal, Arc::clone(&requested)));
+            if let Err(e) = registered {
+                tracing::warn!("failed to handle signal {signal}: {e}");
+            }
+        }
+        Self { requested }
+    }
+
+    /// Windows has no signals to quit on; a closed console ends the process.
+    #[cfg(not(unix))]
+    fn register() -> Self {
+        Self {}
+    }
+
+    #[cfg(unix)]
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Relaxed)
+    }
+
+    #[cfg(not(unix))]
+    fn requested(&self) -> bool {
+        false
+    }
+}
+
+/// Queries the terminal for a graphics protocol (Kitty, iTerm2, or Sixel)
+/// as `protocol` asks, returning the picker that draws cover art through
+/// it. Without a picker, art is drawn as blackbird's half blocks of each
+/// image's colour grid.
+fn detect_picker(protocol: AlbumArtProtocol) -> Option<Picker> {
+    if protocol == AlbumArtProtocol::Halfblock {
+        tracing::info!("album_art_protocol = halfblock, skipping the graphics protocol query");
+        return None;
+    }
+    let queried = Picker::from_query_stdio();
+    match &queried {
+        Ok(picker) => tracing::info!(
+            "detected terminal graphics protocol: {:?}",
+            picker.protocol_type()
+        ),
+        Err(e) => tracing::info!("no terminal graphics protocol detected ({e})"),
+    }
+    match protocol {
+        // Only a real graphics protocol replaces blackbird's half blocks.
+        AlbumArtProtocol::Auto => queried
+            .ok()
+            .filter(|p| p.protocol_type() != ProtocolType::Halfblocks),
+        // ratatui-image always draws the art, in its own half blocks (from
+        // the full image rather than a colour grid) without a protocol.
+        AlbumArtProtocol::Image => Some(queried.unwrap_or_else(|_| Picker::halfblocks())),
+        AlbumArtProtocol::Halfblock => None,
+    }
 }
 
 /// Corrects the picker's font size using the terminal's reported window size
@@ -232,7 +263,7 @@ fn correct_picker_font_size(picker: Picker) -> Picker {
     if cell_size_queried {
         return picker;
     }
-    let Some((cell_width, cell_height)) = ui::layout::cell_pixel_size() else {
+    let Some((cell_width, cell_height)) = ui::layout::CellMetrics::measure().cell_pixel_size else {
         tracing::warn!(
             "the terminal did not report a cell size; album art may render at the wrong scale \
              with the guessed font size {:?}",
@@ -256,14 +287,16 @@ fn correct_picker_font_size(picker: Picker) -> Picker {
 }
 
 fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
+    quit_signal: &QuitSignal,
     #[cfg(feature = "media-controls")] media_controls: &mut Option<
         blackbird_client_shared::controls::Controls,
     >,
 ) -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
     let mut last_full_redraw = Instant::now();
+    let mut title = None;
 
     /// Interval between full terminal redraws to repair damage from
     /// rogue library output (e.g. glib warnings written to stderr).
@@ -271,78 +304,49 @@ fn run_app(
 
     loop {
         if app.needs_redraw {
-            // Periodically invalidate the diff buffer so the next draw
-            // rewrites every cell, repairing any terminal corruption
-            // caused by external library output (e.g. glib warnings).
-            // Unlike `terminal.clear()`, this doesn't send a clear
-            // escape sequence, so there's no visible flicker.
-            //
-            // When using the terminal's native background, swap every frame
-            // to force full redraws. Without this, ratatui's diff skips cells
-            // that haven't changed from the default state, causing artifacts
-            // during rapid scrolling.
-            if app.config.layout.use_terminal_background
+            // Swapping the buffers invalidates the diff, so the next draw
+            // rewrites every cell. Unlike `terminal.clear()`, this sends no
+            // clear escape sequence, so there is no visible flicker.
+            if ui::needs_full_redraw(&app.config)
                 || last_full_redraw.elapsed() >= FULL_REDRAW_INTERVAL
             {
                 terminal.swap_buffers();
                 last_full_redraw = Instant::now();
             }
-            app.cover_art_cache.begin_frame();
-            app.begin_render();
-            terminal.draw(|frame| ui::draw(frame, app))?;
+            terminal.draw(|frame| app.draw(frame))?;
 
-            // Update the terminal window title with the currently playing track.
-            // Placed after draw() and before the next event poll keeps the OSC
-            // escape sequence out of the input stream.
-            execute!(terminal.backend_mut(), SetTitle(app.terminal_title()))?;
+            // Written after the draw and before the next event poll, which
+            // keeps the OSC escape sequence out of the input stream.
+            let new_title = app.terminal_title();
+            if title.as_ref() != Some(&new_title) {
+                execute!(terminal.backend_mut(), SetTitle(&new_title))?;
+                title = Some(new_title);
+            }
         }
-        let term_size = terminal.size()?;
-        let size = Rect::new(0, 0, term_size.width, term_size.height);
-
-        // Run at the shortest interval anything currently animating asked for,
-        // falling back to the configured tick rate when nothing is animating.
         let frame_interval = app.frame_interval();
         let timeout = frame_interval.saturating_sub(last_tick.elapsed());
         let mut input_arrived = false;
-        if event::poll(timeout)? {
+        if poll(timeout)? {
             input_arrived = true;
-            let mut scroll_delta: i32 = 0;
-
-            // Process the first event, then drain all remaining queued events.
-            let mut process_event = |evt: Event, app: &mut App| match evt {
-                Event::Key(key) if key.kind == event::KeyEventKind::Press => {
-                    handle_key_event(app, &key);
-                    app.needs_redraw = true;
+            let mut wheel = input::Wheel::default();
+            let mut next = Some(event::read()?);
+            while let Some(evt) = next {
+                match evt {
+                    Event::Mouse(mouse) => wheel.handle(app, &mouse),
+                    Event::Key(key) if key.kind == event::KeyEventKind::Press => {
+                        wheel.flush(app);
+                        input::handle_key(app, &key);
+                    }
+                    _ => wheel.flush(app),
                 }
-                Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::ScrollUp => {
-                        scroll_delta -= 1;
-                        app.needs_redraw = true;
-                    }
-                    MouseEventKind::ScrollDown => {
-                        scroll_delta += 1;
-                        app.needs_redraw = true;
-                    }
-                    _ => {
-                        handle_mouse_event(app, &mouse, size);
-                        app.needs_redraw = true;
-                    }
-                },
-                Event::Resize(_, _) => {
-                    app.needs_redraw = true;
-                }
-                _ => {}
-            };
-
-            process_event(event::read()?, app);
-            while event::poll(Duration::ZERO)? {
-                process_event(event::read()?, app);
+                app.needs_redraw = true;
+                next = if poll(Duration::ZERO)? {
+                    Some(event::read()?)
+                } else {
+                    None
+                };
             }
-
-            // Apply coalesced scroll as a single operation.
-            if scroll_delta != 0 {
-                apply_scroll(app, scroll_delta, size);
-            }
+            wheel.flush(app);
         }
 
         // Tick on input as well as on the interval. Input can start an
@@ -360,741 +364,32 @@ fn run_app(
             // harmless if the terminal already dropped the image.
             if let Some(deletes) = app.cover_art_cache.take_pending_deletes() {
                 let backend = terminal.backend_mut();
-                let _ = backend.write_all(deletes.as_bytes());
-                let _ = backend.flush();
+                if let Err(e) = backend
+                    .write_all(deletes.as_bytes())
+                    .and_then(|()| backend.flush())
+                {
+                    tracing::warn!("failed to delete evicted cover art images: {e}");
+                }
             }
             #[cfg(feature = "media-controls")]
             if let Some(mc) = media_controls.as_mut() {
-                mc.update();
+                mc.update(&app.logic);
             }
             last_tick = Instant::now();
         }
 
-        if app.should_quit {
+        if app.should_quit || quit_signal.requested() {
             return Ok(());
         }
     }
 }
 
-fn handle_key_event(app: &mut App, key: &event::KeyEvent) {
-    // Close album art overlay on Escape, q, or Enter.
-    if app.album_art_overlay.is_some() {
-        if keys::album_art_overlay_action(key).is_some() {
-            app.album_art_overlay = None;
-        }
-        return;
-    }
-
-    // Handle quit confirmation dialog
-    if app.quit_confirming {
-        match keys::quit_confirm_action(key) {
-            Action::Select => app.should_quit = true,
-            _ => app.quit_confirming = false,
-        }
-        return;
-    }
-
-    // Handle playback mode dropdown.
-    if app.playback_mode_dropdown {
-        if let Some(action) = keys::playback_mode_dropdown_action(key) {
-            let modes = blackbird_core::PlaybackMode::ALL;
-            match action {
-                Action::Back | Action::Select => {
-                    app.playback_mode_dropdown = false;
-                }
-                Action::MoveUp => {
-                    let current = app.logic.get_playback_mode();
-                    let idx = modes.iter().position(|m| *m == current).unwrap_or(0);
-                    let prev = if idx == 0 { modes.len() - 1 } else { idx - 1 };
-                    app.logic.set_playback_mode(modes[prev]);
-                }
-                Action::MoveDown => {
-                    let current = app.logic.get_playback_mode();
-                    let idx = modes.iter().position(|m| *m == current).unwrap_or(0);
-                    let next = (idx + 1) % modes.len();
-                    app.logic.set_playback_mode(modes[next]);
-                }
-                _ => {}
-            }
-        }
-        return;
-    }
-
-    // Handle volume editing mode first
-    if app.volume_editing {
-        if let Some(action) = keys::volume_action(key) {
-            match action {
-                Action::VolumeUp => app.adjust_volume(ui::layout::VOLUME_STEP),
-                Action::VolumeDown => app.adjust_volume(-ui::layout::VOLUME_STEP),
-                Action::Back => app.volume_editing = false,
-                _ => {}
-            }
-        }
-        return;
-    }
-
-    match app.focused_panel {
-        FocusedPanel::Library => {
-            if let Some(action) = keys::library_action(key) {
-                ui::library::handle_key(app, action);
-            }
-        }
-        FocusedPanel::Search => {
-            if let Some(action) = keys::search_action(key)
-                && let Some(sa) = app.search.handle_key(&app.logic, action)
-            {
-                match sa {
-                    ui::search::SearchAction::ToggleSearch => app.toggle_search(),
-                    ui::search::SearchAction::GotoTrack(track_id) => {
-                        app.logic.set_scroll_target(&track_id);
-                        app.library.scroll_to_track = Some(track_id);
-                        app.toggle_search();
-                    }
-                }
-            }
-        }
-        FocusedPanel::Lyrics => {
-            if let Some(action) = keys::lyrics_action(key) {
-                if action == keys::Action::ToggleSidebar {
-                    app.toggle_sidebar();
-                } else if let Some(sa) = ui::sidebar::handle_key(app, action) {
-                    match sa {
-                        ui::sidebar::SidebarKeyAction::TogglePanel => app.toggle_lyrics(),
-                        ui::sidebar::SidebarKeyAction::Quit => app.should_quit = true,
-                        ui::sidebar::SidebarKeyAction::SeekRelative(secs) => {
-                            app.seek_relative(secs)
-                        }
-                    }
-                }
-            }
-        }
-        FocusedPanel::Logs => {
-            if let Some(action) = keys::logs_action(key)
-                && let Some(la) = ui::logs::handle_key(&mut app.logs, action)
-            {
-                match la {
-                    ui::logs::LogsAction::ToggleLogs => app.toggle_logs(),
-                    ui::logs::LogsAction::Quit => app.should_quit = true,
-                }
-            }
-        }
-        FocusedPanel::Queue => {
-            if let Some(action) = keys::queue_action(key)
-                && let Some(qa) = ui::queue::handle_key(&mut app.queue, &app.logic, action)
-            {
-                match qa {
-                    ui::queue::QueueAction::ToggleQueue => app.toggle_queue(),
-                    ui::queue::QueueAction::Quit => app.should_quit = true,
-                }
-            }
-        }
-        FocusedPanel::Settings => {
-            if let Some(action) = keys::settings_action(key, app.settings.editing) {
-                apply_settings_action(app, action);
-            }
-        }
-    }
-}
-
-/// Applies a settings action with its side effects. Shared by the keyboard
-/// dispatch and the help bar click handler so both paths behave identically.
-fn apply_settings_action(app: &mut App, action: keys::Action) {
-    let (settings_action, server_changed) =
-        ui::settings::handle_key(&mut app.settings, &mut app.config, action);
-    if server_changed {
-        app.config.save();
-        app.logic.reload_library(
-            app.config.server.base_url.clone(),
-            app.config.server.username.clone(),
-            app.config.server.password.clone(),
-            app.config.server.transcode,
-        );
-    }
-    // Sync the runtime sidebar order immediately so the next draw reflects
-    // component additions/removals without waiting for the next tick.
-    app.sidebar.update_from_config(&mut app.config);
-    // Config changes are applied in-memory for live preview;
-    // disk save is deferred to settings exit or app exit.
-    if let Some(sa) = settings_action {
-        match sa {
-            ui::settings::SettingsAction::ToggleSettings => {
-                app.config.save();
-                app.toggle_settings();
-            }
-        }
-    }
-}
-
-/// Handles mouse events using the unified screen layout computed by
-/// `ui::layout::layout_for` — the same rects `ui::draw` uses, so rendering
-/// and hit-testing always agree.
-fn handle_mouse_event(app: &mut App, mouse: &MouseEvent, size: Rect) {
-    app.terminal_size = size;
-    app.dropdown_rect = ui::now_playing::playback_mode_dropdown_rect(size);
-    let layout = ui::layout::layout_for(app, size);
-
-    let now_playing_area = layout.main.now_playing;
-    let scrub_area = layout.main.scrub_bar;
-    let help_bar_area = layout.main.help_bar;
-
-    let x = mouse.column;
-    let y = mouse.row;
-
-    // Check whether the cursor is over the inline lyrics panel so we can
-    // block interactions that would otherwise reach the library above.
-    let over_inline_lyrics = layout
-        .inline_lyrics
-        .is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
-
-    // Check whether the cursor is over the lyrics sidebar.
-    let over_lyrics_sidebar = layout
-        .lyrics_sidebar
-        .is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
-
-    // Check whether the cursor is over the lyrics sidebar border (drag handle).
-    // The border is 1 column wide, so we add tolerance toward the sidebar side
-    // to make it easier to grab. Tolerance extends away from the main content
-    // so it doesn't interfere with the library's scrollbar.
-    let over_lyrics_border = layout.over_lyrics_border(x, y);
-
-    match mouse.kind {
-        MouseEventKind::Moved => {
-            // The cursor position drives hover underlines in every panel. The
-            // individual panels compute whether the cursor is over *their*
-            // area, so keep the raw position; a cursor over the sidebar still
-            // needs it for the sidebar's own hover underline.
-            app.mouse_position = Some((x, y));
-        }
-        MouseEventKind::Down(MouseButton::Left) => {
-            app.mouse_position = Some((x, y));
-
-            // --- Playback mode dropdown (handled before other areas) ---
-            if app.playback_mode_dropdown {
-                let dropdown_rect = ui::now_playing::playback_mode_dropdown_rect(size);
-                let inner = Rect::new(
-                    dropdown_rect.x + 1,
-                    dropdown_rect.y + 1,
-                    dropdown_rect.width.saturating_sub(2),
-                    dropdown_rect.height.saturating_sub(2),
-                );
-                if x >= inner.x
-                    && x < inner.x + inner.width
-                    && y >= inner.y
-                    && y < inner.y + inner.height
-                {
-                    let idx = (y - inner.y) as usize;
-                    let modes = blackbird_core::PlaybackMode::ALL;
-                    if idx < modes.len() {
-                        app.logic.set_playback_mode(modes[idx]);
-                        app.playback_mode_dropdown = false;
-                    }
-                } else {
-                    app.playback_mode_dropdown = false;
-                }
-                return;
-            }
-
-            // --- Album art overlay (handled first, on top of everything) ---
-            if app.album_art_overlay.is_some() {
-                let aspect_ratio = app
-                    .cover_art_cache
-                    .get_aspect_ratio(app.album_art_overlay.as_ref().map(|o| &o.cover_art_id));
-                let rect = ui::layout::overlay_rect(size, aspect_ratio);
-                if ui::album_art_overlay::is_x_button_click(size, aspect_ratio, x, y) {
-                    app.album_art_overlay = None;
-                } else if x >= rect.x
-                    && x < rect.x + rect.width
-                    && y >= rect.y
-                    && y < rect.y + rect.height
-                {
-                    // Click inside overlay but not on X → ignore
-                } else {
-                    app.album_art_overlay = None;
-                }
-                return;
-            }
-
-            // --- Now Playing area ---
-            if y >= now_playing_area.y && y < now_playing_area.y + now_playing_area.height {
-                ui::now_playing::handle_mouse_click(app, now_playing_area, x, y);
-                return;
-            }
-
-            // --- Scrub bar / Volume area ---
-            if y == scrub_area.y && x >= scrub_area.x && x < scrub_area.x + scrub_area.width {
-                ui::handle_scrub_volume_click(app, scrub_area, x);
-                app.scrub_dragging = true;
-                return;
-            }
-
-            // --- Lyrics sidebar border (start drag-to-resize) ---
-            if over_lyrics_border {
-                app.lyrics_sidebar_dragging = true;
-                return;
-            }
-
-            // --- Settings sidebar border (start drag-to-resize) ---
-            if app.focused_panel == FocusedPanel::Settings
-                && let Some(settings_rect) = layout.settings
-            {
-                // Anchor the 2-column grab band to the rendered settings
-                // border so the drag handle matches the drawn border.
-                let border_x = settings_rect.x + settings_rect.width - 1;
-                if x >= border_x && x <= border_x + 1 {
-                    app.settings_sidebar_dragging = true;
-                    return;
-                }
-            }
-
-            // --- Sidebar content (click to focus + dispatch to component) ---
-            if over_lyrics_sidebar && let Some(sidebar_rect) = layout.lyrics_sidebar {
-                // Focus the sidebar if not already focused, mirroring
-                // toggle_lyrics for the sidebar case (no reset_view —
-                // preserve scroll position).
-                if app.focused_panel != FocusedPanel::Lyrics {
-                    app.focus_lyrics_panel(false);
-                }
-                // If the click is on a component boundary, start a drag to
-                // resize the two adjacent components' proportions.
-                if let Some(boundary) = ui::sidebar::boundary_at_y(app, sidebar_rect, y) {
-                    app.sidebar_component_drag = Some(boundary);
-                } else {
-                    ui::sidebar::handle_mouse_click(app, sidebar_rect, x, y);
-                }
-                return;
-            }
-
-            // --- Inline lyrics overlay (display-only; blocks clicks) ---
-            if over_inline_lyrics {
-                return;
-            }
-
-            // --- Library area ---
-            if y >= layout.library.y
-                && y < layout.library.y + layout.library.height
-                && x >= layout.library.x
-                && x < layout.library.x + layout.library.width
-            {
-                // When the sidebar is focused, clicking the library area
-                // switches focus to the library and handles the click as a
-                // library click (play track, star, etc.). When the full lyrics
-                // panel is active (no sidebar), the lyrics are rendered in
-                // this area, so clicks route to the lyrics handler.
-                if app.focused_panel == FocusedPanel::Lyrics && layout.show_sidebar {
-                    app.focused_panel = FocusedPanel::Library;
-                    ui::library::handle_mouse_click(app, layout.library, x, y);
-                } else if app.focused_panel == FocusedPanel::Library {
-                    ui::library::handle_mouse_click(app, layout.library, x, y);
-                } else if app.focused_panel == FocusedPanel::Search {
-                    app.search.handle_mouse_click(layout.library, x, y);
-                } else if app.focused_panel == FocusedPanel::Lyrics {
-                    // Full-panel case (no sidebar visible): the components are
-                    // rendered in this area, so clicks route through the
-                    // sidebar dispatcher with the content rect.
-                    ui::sidebar::handle_mouse_click(app, layout.library, x, y);
-                } else if app.focused_panel == FocusedPanel::Queue {
-                    ui::queue::handle_mouse_click(&mut app.queue, &app.logic, layout.library, x, y);
-                }
-                // FocusedPanel::Settings intentionally falls through: the
-                // library preview is display-only, so clicks to the right of
-                // the settings panel are a true no-op.
-                return;
-            }
-
-            // --- Settings sidebar (x-scoped dispatch) ---
-            if app.focused_panel == FocusedPanel::Settings
-                && let Some(settings_rect) = layout.settings
-                && x >= settings_rect.x
-                && x < settings_rect.x + settings_rect.width
-                && y >= settings_rect.y
-                && y < settings_rect.y + settings_rect.height
-            {
-                let server_changed =
-                    ui::settings::handle_mouse_click(&mut app.settings, &mut app.config, y);
-                if server_changed {
-                    app.config.save();
-                    app.logic.reload_library(
-                        app.config.server.base_url.clone(),
-                        app.config.server.username.clone(),
-                        app.config.server.password.clone(),
-                        app.config.server.transcode,
-                    );
-                }
-                return;
-            }
-
-            // --- Help bar area ---
-            if y >= help_bar_area.y && y < help_bar_area.y + help_bar_area.height {
-                handle_help_bar_click(app, x);
-            }
-        }
-        MouseEventKind::Up(MouseButton::Left) => {
-            // Commit the scrub bar position on release with an immediate
-            // (non-debounced) seek so it always takes effect.
-            if app.scrub_dragging
-                && let Some(preview) = app.scrub_preview_ratio
-                && let Some(details) = app.logic.get_track_display_details()
-            {
-                let seek_pos = std::time::Duration::from_secs_f32(
-                    details.track_duration.as_secs_f32() * preview,
-                );
-                app.logic.seek_current_immediate(seek_pos);
-            }
-            app.scrub_dragging = false;
-            app.scrub_preview_ratio = None;
-            // Save config if the sidebar was being resized.
-            if app.lyrics_sidebar_dragging {
-                app.lyrics_sidebar_dragging = false;
-                app.config.save();
-            }
-            // Save config if a sidebar component boundary was being dragged.
-            if app.sidebar_component_drag.take().is_some() {
-                app.config.save();
-            }
-            // Save config if the settings sidebar border was being dragged.
-            if app.settings_sidebar_dragging {
-                app.settings_sidebar_dragging = false;
-                app.config.save();
-            }
-            ui::library::handle_mouse_up(app);
-            // Resolve a pending similar-songs click (sidebar or panel): a
-            // fresh pick from outside the queue, so re-anchor on it.
-            if let Some(track_id) = app.similar_songs.handle_mouse_up() {
-                app.logic
-                    .request_play_track(&track_id, bc::PlayPick::Anchor);
-            }
-            // Resolve a pending queue click (sidebar component); the queue
-            // sidebar plays it as in-queue navigation, preserving the order.
-            app.queue_sidebar.handle_mouse_up(&app.logic);
-            if app.focused_panel == FocusedPanel::Search
-                && let Some(sa) = app.search.handle_mouse_up(&app.logic)
-            {
-                match sa {
-                    ui::search::SearchAction::ToggleSearch => app.toggle_search(),
-                    ui::search::SearchAction::GotoTrack(track_id) => {
-                        app.logic.set_scroll_target(&track_id);
-                        app.library.scroll_to_track = Some(track_id);
-                        app.toggle_search();
-                    }
-                }
-            }
-        }
-        MouseEventKind::Drag(MouseButton::Left) => {
-            app.mouse_position = Some((x, y));
-
-            // Continue scrub bar / volume drag regardless of Y position.
-            if app.scrub_dragging {
-                let clamped_x = x.clamp(scrub_area.x, scrub_area.x + scrub_area.width - 1);
-                ui::handle_scrub_volume_click(app, scrub_area, clamped_x);
-                return;
-            }
-
-            // Continue lyrics sidebar border drag.
-            if app.lyrics_sidebar_dragging {
-                if let Some(sidebar_rect) = layout.lyrics_sidebar {
-                    let is_left = layout.sidebar_position
-                        == blackbird_client_shared::config::SidebarPosition::Left;
-                    // For a left sidebar, the outer edge is sidebar_rect.x.
-                    // For a right sidebar, the outer edge is sidebar_rect.x + sidebar_rect.width - 1.
-                    let sidebar_outer_x = if is_left {
-                        sidebar_rect.x
-                    } else {
-                        sidebar_rect.x + sidebar_rect.width
-                    };
-                    let content_width = layout.main.content.width;
-                    let max_width = (content_width / 2).max(ui::layout::LYRICS_SIDEBAR_MIN_WIDTH);
-                    let new_width = ui::lyrics::compute_sidebar_width_from_drag(
-                        x,
-                        sidebar_outer_x,
-                        is_left,
-                        ui::layout::LYRICS_SIDEBAR_MIN_WIDTH,
-                        max_width,
-                    );
-                    app.config.layout.sidebar_width = new_width;
-                }
-                return;
-            }
-
-            // Continue a sidebar component-boundary drag (adjust the heights
-            // of the two adjacent components, and keep scrolling the
-            // similar-songs component under the boundary).
-            if let Some(boundary) = app.sidebar_component_drag {
-                if let Some(sidebar_rect) = layout.lyrics_sidebar {
-                    ui::sidebar::adjust_component_heights(app, sidebar_rect, boundary, y);
-                    ui::sidebar::handle_boundary_drag(app, sidebar_rect, boundary, x, y);
-                }
-                return;
-            }
-
-            // Continue the settings sidebar border drag. The new width uses
-            // the same clamp as the render (via `ui::layout::settings_width`),
-            // so the border tracks the rendered border while dragging and the
-            // 20-column library minimum is preserved.
-            if app.settings_sidebar_dragging {
-                if let Some(settings_rect) = layout.settings {
-                    // The main-column width available to the settings sidebar
-                    // (after the lyrics sidebar, before settings).
-                    let main_column_width = settings_rect.width + layout.panel.width;
-                    let width = ui::layout::settings_width(
-                        main_column_width,
-                        x.saturating_sub(settings_rect.x),
-                    );
-                    app.config.layout.settings_sidebar_width = width;
-                }
-                return;
-            }
-
-            if app.focused_panel == FocusedPanel::Library {
-                ui::library::handle_mouse_drag(app, layout.library, x, y);
-            } else if app.focused_panel == FocusedPanel::Search {
-                app.search.handle_mouse_drag(layout.library, x, y);
-            } else if app.focused_panel == FocusedPanel::Lyrics
-                && app.sidebar.similar_songs_enabled()
-            {
-                // Route content drags in the sidebar (or full panel) to the
-                // similar-songs component if it's under the cursor and enabled.
-                // When the sidebar is visible but the similar-songs component
-                // isn't in the order, there's nothing to drag. The lyrics
-                // component handles its own drag-less scroll.
-                let sidebar_area = layout.lyrics_sidebar.unwrap_or(layout.library);
-                ui::sidebar::handle_mouse_drag(app, sidebar_area, x, y);
-            }
-        }
-        // ScrollUp and ScrollDown are handled by the coalesced scroll path
-        // in run_app (via apply_scroll), not here.
-        _ => {}
-    }
-}
-
-fn handle_help_bar_click(app: &mut App, x: u16) {
-    let Some(&(_, _, action)) = app
-        .help_bar_items
-        .iter()
-        .find(|(x_start, x_end, _)| x >= *x_start && x < *x_end)
-    else {
-        return;
-    };
-
-    match action {
-        Action::Quit => app.quit_confirming = true,
-        Action::PlayPause => app.logic.toggle_current(),
-        Action::Next => app.logic.next(),
-        Action::Previous => app.logic.previous(),
-        Action::NextGroup => app.logic.next_group(),
-        Action::PreviousGroup => app.logic.previous_group(),
-        Action::Stop => app.logic.stop_current(),
-        Action::Search => app.toggle_search(),
-        Action::Lyrics => app.toggle_lyrics(),
-        Action::ToggleSidebar => app.toggle_sidebar(),
-        Action::Queue => app.toggle_queue(),
-        Action::Logs => app.toggle_logs(),
-        Action::VolumeMode => app.volume_editing = !app.volume_editing,
-        Action::Star => {
-            if let Some(track_id) = app.logic.get_playing_track_id() {
-                let state = app.logic.get_state();
-                let starred = state
-                    .read()
-                    .unwrap()
-                    .library
-                    .track_map
-                    .get(&track_id)
-                    .is_some_and(|t| t.starred);
-                app.logic.set_track_starred(&track_id, !starred);
-                app.library.mark_dirty();
-            }
-        }
-        Action::SeekForward => app.seek_relative(ui::layout::SEEK_STEP_SECS),
-        Action::SeekBackward => app.seek_relative(-ui::layout::SEEK_STEP_SECS),
-        Action::GotoPlaying => {
-            if let Some(track_id) = app.logic.get_playing_track_id() {
-                app.logic.set_scroll_target(&track_id);
-                app.library.scroll_to_track = Some(track_id);
-            }
-        }
-        Action::CyclePlaybackMode(dir) => app.cycle_playback_mode(dir),
-        Action::ToggleSortOrder(dir) => {
-            let scroll_target = app.library.selected_track_id().cloned();
-            let next = blackbird_client_shared::cycle(
-                &bc::SortOrder::ALL,
-                app.logic.get_sort_order(),
-                dir,
-            );
-            app.logic.set_sort_order(next);
-            app.library.mark_dirty();
-            app.library.scroll_to_track = scroll_target;
-        }
-        Action::Settings => app.toggle_settings(),
-        // In the settings panel, the help bar entries are the same actions the
-        // keyboard dispatches; run them through the shared handler so clicks
-        // and keys behave identically. `Char` is used for the component-list
-        // "add" binding ('a').
-        Action::Select
-        | Action::Back
-        | Action::MoveLeft
-        | Action::MoveRight
-        | Action::ResetField
-        | Action::ResetSection
-        | Action::DeleteChar
-        | Action::Char('a')
-            if app.focused_panel == FocusedPanel::Settings =>
-        {
-            apply_settings_action(app, action);
-        }
-        Action::Select if app.focused_panel == FocusedPanel::Library => {
-            ui::library::handle_key(app, Action::Select);
-        }
-        Action::Back if app.focused_panel != FocusedPanel::Library => {
-            app.focused_panel = FocusedPanel::Library;
-        }
-        _ => {}
-    }
-}
-
-/// Applies a coalesced scroll delta. If the mouse cursor is over a scrollable
-/// region (library, sidebar component, search, queue, logs, settings), scrolls
-/// that region; otherwise falls back to the currently focused panel.
-fn apply_scroll(app: &mut App, scroll_delta: i32, size: Rect) {
-    app.terminal_size = size;
-    app.dropdown_rect = ui::now_playing::playback_mode_dropdown_rect(size);
-
-    // The dropdown owns its region: a wheel event over it is a no-op rather
-    // than falling back to the focused panel.
-    if app.playback_mode_dropdown
-        && app
-            .mouse_position
-            .is_some_and(|pos| app.dropdown_rect.contains(Position::new(pos.0, pos.1)))
-    {
-        return;
-    }
-
-    let steps = scroll_delta.unsigned_abs() as usize * ui::layout::SCROLL_WHEEL_STEPS;
-    let direction = scroll_delta.signum();
-
-    let layout = ui::layout::layout_for(app, size);
-    let sidebar_visible = layout.show_sidebar;
-
-    let region = ui::panel::scroll_region_at(
-        app.panel_mouse_position(),
-        layout.library,
-        layout.lyrics_sidebar,
-        app,
-    );
-
-    // Cursor over the sidebar: scroll the component under the cursor, not the
-    // keyboard-focused component.
-    if let ui::panel::ScrollRegion::Sidebar { component } = region {
-        app.sidebar.focused_component = component;
-        ui::sidebar::handle_scroll(app, direction, steps);
-        return;
-    }
-
-    // Cursor over the library region: scroll it only when the library is
-    // actually rendered there — Library focused, or Lyrics-with-sidebar (which
-    // renders the library). When Search/Queue/Logs/Settings is focused, the
-    // cursor is over *their* content, so fall through and scroll that panel
-    // instead of the hidden library. The Lyrics full panel (no sidebar) renders
-    // the components, so scroll the focused component.
-    if region == ui::panel::ScrollRegion::Library {
-        if app.focused_panel == FocusedPanel::Lyrics {
-            if sidebar_visible {
-                ui::library::handle_scroll(app, direction, steps);
-            } else {
-                ui::sidebar::handle_scroll(app, direction, steps);
-            }
-            return;
-        }
-        if app.focused_panel == FocusedPanel::Library {
-            ui::library::handle_scroll(app, direction, steps);
-            return;
-        }
-    }
-
-    // Otherwise (cursor not over a region, or over the now-playing/scrub/help
-    // bars) fall back to the focused panel.
-    match app.focused_panel {
-        FocusedPanel::Library => {
-            ui::library::handle_scroll(app, direction, steps);
-        }
-        FocusedPanel::Lyrics if sidebar_visible || !app.sidebar.is_empty() => {
-            // Sidebar focused (or full panel with components): scroll the
-            // focused component via the sidebar dispatcher.
-            ui::sidebar::handle_scroll(app, direction, steps);
-        }
-        FocusedPanel::Lyrics => {
-            // Empty component list — nothing to scroll.
-        }
-        FocusedPanel::Queue => {
-            ui::queue::scroll_selection(&mut app.queue, &app.logic, direction * steps as i32);
-        }
-        FocusedPanel::Logs => {
-            if direction < 0 {
-                app.logs.scroll_offset = app.logs.scroll_offset.saturating_sub(steps);
-            } else {
-                let log_len = app.logs.log_buffer.len();
-                if log_len > 0 {
-                    app.logs.scroll_offset = (app.logs.scroll_offset + steps).min(log_len - 1);
-                }
-            }
-        }
-        FocusedPanel::Search => {
-            app.search.handle_scroll(direction, steps);
-        }
-        FocusedPanel::Settings => {
-            ui::settings::scroll_selection(&mut app.settings, direction * steps as i32);
-        }
-    }
-}
-
-/// Create a hidden Win32 window to act as a proxy for SMTC media controls.
-/// Console windows don't support SMTC, so we create our own invisible window.
-#[cfg(all(target_os = "windows", feature = "media-controls"))]
-fn create_hidden_media_window() -> Option<*mut std::ffi::c_void> {
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
-    };
-    use windows::core::w;
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    unsafe {
-        let instance = GetModuleHandleW(None).ok()?;
-        let hinstance = HINSTANCE(instance.0);
-        let class_name = w!("BlackbirdMediaHidden");
-
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance,
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            class_name,
-            w!("Blackbird"),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        )
-        .ok()?;
-
-        Some(hwnd.0)
+/// Waits up to `timeout` for an input event, returning whether one is
+/// ready. A wait cut short by a signal is a wait with no event, so the loop
+/// goes on to notice the signal.
+fn poll(timeout: Duration) -> io::Result<bool> {
+    match event::poll(timeout) {
+        Err(e) if e.kind() == ErrorKind::Interrupted => Ok(false),
+        result => result,
     }
 }

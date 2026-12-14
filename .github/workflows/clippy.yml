@@ -23,7 +23,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libasound2-dev libdbus-1-dev lld
+          sudo apt-get install -y pkg-config libasound2-dev libdbus-1-dev lld
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -37,10 +37,15 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run clippy (no default features)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
+      # The workspace checks unify features, and `blackbird-state` always
+      # enables `opensubsonic`, so they never build the crate without it.
+      - name: Run clippy (blackbird-subsonic without opensubsonic)
+        run: cargo clippy -p blackbird-subsonic --all-targets --no-default-features -- -D warnings
 
       - name: Run tests (all features)
         run: cargo test --workspace

@@ -1,4 +1,6 @@
-use blackbird_client_shared::cover_art_cache::Resolution;
+//! The album art overlay: a large view of an album's cover art over the
+//! rest of the screen, opened from the library or the now-playing bar.
+
 use blackbird_core::blackbird_state::CoverArtId;
 use ratatui::{
     Frame,
@@ -7,46 +9,59 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
-use ratatui_image::Image;
+use unicode_width::UnicodeWidthStr;
 
-use crate::app::App;
+use crate::app::{App, Modal};
 
-use super::ToColor;
+use super::{art::Art, layout::OVERLAY_BORDER_OVERHEAD};
 
 /// State for the album art overlay popup.
 #[derive(Debug, Clone)]
 pub struct AlbumArtOverlay {
     pub cover_art_id: CoverArtId,
-    pub title: String,
+    title: String,
 }
 
-/// Draws the album art overlay centered on the screen.
-/// The overlay is 90% of the window width and shows a large quantised
-/// view of the cover art using half-block characters.
-pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
-    let Some(ref overlay) = app.album_art_overlay else {
+impl AlbumArtOverlay {
+    /// The overlay for the cover art of `album` by `artist`.
+    pub fn new(cover_art_id: CoverArtId, artist: &str, album: &str) -> Self {
+        Self {
+            cover_art_id,
+            title: format!("{artist} \u{2013} {album}"),
+        }
+    }
+}
+
+/// The close button, drawn in the overlay's top border.
+const CLOSE_BUTTON: &str = "[X]";
+
+/// The close button's cell range in the top border of the overlay at `rect`,
+/// beside the corner.
+pub(crate) fn close_button(rect: Rect) -> Rect {
+    let width = CLOSE_BUTTON.width() as u16;
+    Rect::new(rect.right().saturating_sub(width + 1), rect.y, width, 1).intersection(rect)
+}
+
+/// Draws the album art overlay into `overlay_rect`, which the frame layout
+/// sizes from the art's aspect ratio (see [`super::layout::overlay_rect`]).
+/// It shows a large view of the cover art, through a graphics protocol when
+/// available and with half-block characters otherwise.
+pub fn draw(frame: &mut Frame, app: &mut App, overlay_rect: Rect) {
+    let Some(Modal::Overlay(overlay)) = app.modal() else {
         return;
     };
     let cover_art_id = overlay.cover_art_id.clone();
     let title_text = format!(" {} ", overlay.title);
 
-    let background_color = super::effective_bg(&app.config);
-    let text_color = app.config.style.general.text().to_color();
+    let background_color = app.palette.colors.general.background;
+    let text_color = app.palette.colors.general.text;
 
-    let aspect_ratio = app.cover_art_cache.get_aspect_ratio(Some(&cover_art_id));
-    let overlay_rect = super::layout::overlay_rect(size, aspect_ratio);
+    if overlay_rect.width < 2 || overlay_rect.height < OVERLAY_BORDER_OVERHEAD {
+        return;
+    }
 
-    // Art area inside border: subtract 2 for left/right border.
-    let art_cols = (overlay_rect.width - 2) as usize;
-    // Recompute actual art rows based on available height.
-    let actual_art_term_rows =
-        (overlay_rect.height - super::layout::OVERLAY_BORDER_OVERHEAD) as usize;
-    let actual_art_pixel_rows = actual_art_term_rows * 2;
-
-    // Clear the area behind the overlay.
     frame.render_widget(Clear, overlay_rect);
 
-    // Draw border.
     let border_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -54,13 +69,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
         .style(Style::default().bg(background_color));
     frame.render_widget(border_block, overlay_rect);
 
-    // Draw title bar with X button.
-    // Title on left, X on right, inside the top border row.
-    let title_y = overlay_rect.y;
+    let x_button_area = close_button(overlay_rect);
+    let title_x = overlay_rect.x + 2;
     let title_area = Rect::new(
-        overlay_rect.x + 2,
-        title_y,
-        overlay_rect.width - super::layout::OVERLAY_X_BUTTON_OFFSET,
+        title_x,
+        overlay_rect.y,
+        x_button_area.x.saturating_sub(title_x + 1),
         1,
     );
     let title_line = Line::from(vec![Span::styled(
@@ -69,77 +83,23 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
     )]);
     frame.render_widget(Paragraph::new(title_line), title_area);
 
-    // X button at top-right corner of border.
-    let x_button_area = Rect::new(
-        overlay_rect.x + overlay_rect.width - super::layout::OVERLAY_X_BUTTON_OFFSET,
-        title_y,
-        3,
-        1,
-    );
     let x_button = Line::from(vec![Span::styled(
-        "[X]",
+        CLOSE_BUTTON,
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
     )]);
     frame.render_widget(Paragraph::new(x_button), x_button_area);
 
-    // Compute art color grid using full-resolution data when available.
-    let (grid, loading) = app.cover_art_cache.get_full_res_art_grid(
+    let art_area = Block::bordered().inner(overlay_rect);
+    let (art, loading) = Art::full(
+        &mut app.cover_art_cache,
         Some(&cover_art_id),
-        art_cols,
-        actual_art_pixel_rows,
+        art_area.as_size(),
     );
+    art.draw(frame, art_area, 0, background_color);
 
-    // Request a graphics-protocol image (Kitty/iTerm2/Sixel/halfblocks).
-    // Returns None while computing or when no picker is configured.
-    let protocol = app.cover_art_cache.get_protocol(
-        Some(&cover_art_id),
-        Resolution::Full,
-        art_cols as u16,
-        actual_art_term_rows as u16,
-    );
-
-    // Render art using half-block characters inside the border.
-    let art_x = overlay_rect.x + 1; // inside left border
-    let art_y = overlay_rect.y + 1; // below top border
-
-    let art_area = Rect::new(art_x, art_y, art_cols as u16, actual_art_term_rows as u16);
-
-    if let Some(ref protocol) = protocol {
-        // Graphics protocol available — render the actual image.
-        // Clear first to erase any previous half-block content.
-        frame.render_widget(Clear, art_area);
-        frame.render_widget(Image::new(protocol).allow_clipping(true), art_area);
-    } else {
-        // Fall back to half-block character rendering.
-        for term_row in 0..actual_art_term_rows {
-            let color_row_top = term_row * 2;
-            let color_row_bot = color_row_top + 1;
-
-            let mut spans = Vec::with_capacity(art_cols);
-            for col in 0..art_cols {
-                let fg = if color_row_top < grid.rows {
-                    grid.colors[color_row_top][col]
-                } else {
-                    background_color
-                };
-                let bg = if color_row_bot < grid.rows {
-                    grid.colors[color_row_bot][col]
-                } else {
-                    background_color
-                };
-
-                spans.push(Span::styled("\u{2580}", Style::default().fg(fg).bg(bg)));
-            }
-
-            let row_rect = Rect::new(art_x, art_y + term_row as u16, art_cols as u16, 1);
-            frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
-        }
-    }
-
-    // Show loading indicator centered over the art while high-res is computing.
     if loading {
         let label = " Loading\u{2026} ";
-        let label_len = label.len() as u16;
+        let label_len = label.width() as u16;
         if label_len < overlay_rect.width - 2 {
             let label_x = overlay_rect.x + (overlay_rect.width - label_len) / 2;
             let label_y = overlay_rect.y + overlay_rect.height / 2;
@@ -154,12 +114,4 @@ pub fn draw(frame: &mut Frame, app: &mut App, size: Rect) {
             frame.render_widget(label_widget, label_rect);
         }
     }
-}
-
-/// Returns true if the given coordinates hit the X button of the overlay.
-pub fn is_x_button_click(size: Rect, aspect_ratio: f64, x: u16, y: u16) -> bool {
-    let rect = super::layout::overlay_rect(size, aspect_ratio);
-    let x_start = rect.x + rect.width - super::layout::OVERLAY_X_BUTTON_OFFSET;
-    let x_end = x_start + 3;
-    y == rect.y && x >= x_start && x < x_end
 }

@@ -1,35 +1,32 @@
-#[allow(unused_imports)]
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)]
 use crate::{AlbumID3, ArtistID3, Child, Client, ClientResult};
 
 /// A request to the `search3` endpoint.
 #[derive(Debug, Clone, Default)]
-#[cfg(feature = "opensubsonic")]
 pub struct Search3Request {
     /// The search query.
     pub query: String,
     /// The maximum number of artists to return.
     pub artist_count: Option<u32>,
-    /// The search result offset for artists. Used for paging.
+    /// The number of artists to skip, for paging.
     pub artist_offset: Option<u32>,
     /// The maximum number of albums to return.
     pub album_count: Option<u32>,
-    /// The search result offset for albums. Used for paging.
+    /// The number of albums to skip, for paging.
     pub album_offset: Option<u32>,
     /// The maximum number of songs to return.
     pub song_count: Option<u32>,
-    /// The search result offset for songs. Used for paging.
+    /// The number of songs to skip, for paging.
     pub song_offset: Option<u32>,
-    /// The ID of the music folder to return results from.
+    /// The ID of the music folder to return results from, or all folders if
+    /// absent.
     pub music_folder_id: Option<u32>,
 }
 
 /// A response from the `search3` endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg(feature = "opensubsonic")]
 pub struct Search3Response {
     /// The artists found.
     #[serde(default)]
@@ -42,10 +39,12 @@ pub struct Search3Response {
     pub song: Vec<Child>,
 }
 
-/// Search-related functionality.
 impl Client {
-    /// Search for an album.
-    #[cfg(feature = "opensubsonic")]
+    /// Search for artists, albums, and songs, organised by ID3 tags.
+    ///
+    /// Each result kind is paged independently with its own count and
+    /// offset. OpenSubsonic servers return every item for an empty query, so
+    /// paging through an empty query enumerates the whole library.
     pub async fn search3(&self, request: &Search3Request) -> ClientResult<Search3Response> {
         let mut parameters = vec![("query", request.query.clone())];
         if let Some(artist_count) = request.artist_count {

@@ -6,11 +6,14 @@ use std::{
     hash::Hash,
     sync::{
         Arc,
-        mpsc::{Receiver, Sender},
+        mpsc::{self, Receiver, Sender},
     },
 };
 
-use blackbird_client_shared::{cover_art_cache::Resolution, thread_pool::ThreadPool};
+use blackbird_client_shared::{
+    cover_art_cache::{Resolution, ResolutionSet},
+    thread_pool::ThreadPool,
+};
 
 /// A cache of artifacts derived from encoded cover art bytes in background
 /// threads, keyed by `K`.
@@ -42,15 +45,14 @@ struct ComputeResult<K, V> {
 /// source resolution is tracked to recompute when a higher one arrives.
 struct DerivedEntry<V> {
     /// The best value computed so far, with the resolution of the source
-    /// image it was computed from. `Arc` allows cheap cloning for rendering
-    /// without copying the artifact.
+    /// image it was computed from.
     value: Option<(Arc<V>, Resolution)>,
     /// The source resolution of the in-flight compute, if any.
     computing: Option<Resolution>,
-    /// The source resolution of the most recent failed compute. A compute
-    /// from this exact resolution is not retried; a different resolution
-    /// becoming the best available source clears the way for a retry.
-    failed: Option<Resolution>,
+    /// The source resolutions whose computes have failed, which aren't tried
+    /// again. Another resolution still is, once it is the best available
+    /// source.
+    failed: ResolutionSet,
 }
 
 impl<V> Default for DerivedEntry<V> {
@@ -58,7 +60,7 @@ impl<V> Default for DerivedEntry<V> {
         Self {
             value: None,
             computing: None,
-            failed: None,
+            failed: ResolutionSet::default(),
         }
     }
 }
@@ -79,7 +81,7 @@ where
     V: Send + 'static,
 {
     pub(super) fn new(name: &'static str) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         Self {
             entries: HashMap::new(),
             tx,
@@ -105,7 +107,7 @@ where
         let cached_resolution = entry.value.as_ref().map(|(_, resolution)| *resolution);
         let wants_compute = source.as_ref().is_some_and(|(source_resolution, _)| {
             let better = cached_resolution.is_none_or(|cached| *source_resolution > cached);
-            better && entry.failed != Some(*source_resolution)
+            better && !entry.failed.contains(*source_resolution)
         });
 
         if wants_compute
@@ -130,33 +132,37 @@ where
         }
     }
 
-    /// Returns `true` if a value has been computed for `key`.
-    pub(super) fn has_value(&self, key: &K) -> bool {
-        self.entries
-            .get(key)
-            .is_some_and(|entry| entry.value.is_some())
+    /// Returns `true` if `key` has been looked up or seeded since it was
+    /// last evicted.
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
     }
 
-    /// Returns the cached value for `key`, if one has been computed, without
-    /// considering upgrades or spawning computes.
-    pub(super) fn get(&self, key: &K) -> Option<Arc<V>> {
-        self.entries
-            .get(key)
-            .and_then(|entry| entry.value.as_ref())
-            .map(|(value, _)| value.clone())
-    }
-
-    /// Inserts an externally computed value, unless a value from a higher
-    /// source resolution is already cached. Used to seed the cache with a
-    /// synchronously computed low-resolution artifact.
-    pub(super) fn insert(&mut self, key: K, source_resolution: Resolution, value: Arc<V>) {
-        let entry = self.entries.entry(key).or_default();
-        let dominated = entry
-            .value
-            .as_ref()
-            .is_some_and(|(_, cached)| *cached > source_resolution);
-        if !dominated {
-            entry.value = Some((value, source_resolution));
+    /// Seeds `key` with a value computed synchronously on the calling thread
+    /// from a `source_resolution` image, used for artifacts cheap enough to
+    /// show on the first frame. Does nothing once a value is cached or a
+    /// compute from that resolution has failed; a failure is recorded like a
+    /// background one, so it is neither cached as a value nor retried.
+    pub(super) fn seed(
+        &mut self,
+        key: &K,
+        source_resolution: Resolution,
+        compute: impl FnOnce() -> Result<V, String>,
+    ) {
+        let entry = self.entries.entry(key.clone()).or_default();
+        if entry.value.is_some() || entry.failed.contains(source_resolution) {
+            return;
+        }
+        match compute() {
+            Ok(value) => entry.value = Some((Arc::new(value), source_resolution)),
+            Err(e) => {
+                tracing::warn!(
+                    "{} compute failed for {key:?} from {source_resolution:?}: {e}",
+                    self.name
+                );
+                entry.failed.insert(source_resolution);
+            }
         }
     }
 
@@ -196,7 +202,7 @@ where
                         "{} compute failed for {key:?} from {source_resolution:?}: {e}",
                         self.name
                     );
-                    entry.failed = Some(source_resolution);
+                    entry.failed.insert(source_resolution);
                 }
             }
         }
@@ -222,7 +228,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::slice;
 
     use blackbird_core::blackbird_state::CoverArtId;
 
@@ -238,45 +244,33 @@ mod tests {
         Arc::from(&[0u8; 4][..])
     }
 
-    /// Polls `drain` until it reports a change or the timeout elapses.
-    /// Returns `true` if a change was observed.
-    fn drain_within(cache: &mut DerivedCache<TestKey, u32>, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            if cache.drain() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        false
+    fn source(resolution: Resolution) -> Option<(Resolution, Arc<[u8]>)> {
+        Some((resolution, test_bytes()))
     }
 
-    /// A compute spawned through the pool completes, is cached, and is
-    /// served on subsequent lookups without recomputing.
+    /// Looks `key` up without offering a source, so nothing is computed.
+    fn cached(cache: &mut DerivedCache<TestKey, u32>, key: &TestKey) -> Lookup<u32> {
+        cache.get_or_compute(&ThreadPool::inline(), key, None, |_| {
+            panic!("nothing is computed without a source")
+        })
+    }
+
+    /// A compute is cached once drained, and served on later lookups without
+    /// recomputing.
     #[test]
-    fn test_derived_cache_computes_and_caches() {
-        let pool = ThreadPool::new(1);
+    fn a_computed_value_is_cached() {
+        let pool = ThreadPool::inline();
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let key = test_key("compute");
 
-        let lookup = cache.get_or_compute(
-            &pool,
-            &key,
-            Some((Resolution::Library, test_bytes())),
-            |_bytes| Ok(42),
-        );
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Library), |_| Ok(42));
         assert!(lookup.value.is_none());
         assert!(lookup.stale);
 
-        assert!(drain_within(&mut cache, Duration::from_secs(5)));
-
-        // The cached value is now served, and no further compute is wanted.
-        let lookup = cache.get_or_compute(
-            &pool,
-            &key,
-            Some((Resolution::Library, test_bytes())),
-            |_bytes| Ok(1),
-        );
+        assert!(cache.drain());
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Library), |_| {
+            panic!("a cached value is not recomputed")
+        });
         assert_eq!(lookup.value.as_deref(), Some(&42));
         assert!(!lookup.stale);
     }
@@ -284,162 +278,131 @@ mod tests {
     /// A cached lower-resolution value keeps being served while a
     /// higher-resolution recompute runs, and is replaced when it lands.
     #[test]
-    fn test_derived_cache_serves_stale_while_upgrading() {
-        let pool = ThreadPool::new(1);
+    fn a_stale_value_is_served_while_upgrading() {
+        let pool = ThreadPool::inline();
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let key = test_key("upgrade");
 
-        cache.insert(key.clone(), Resolution::Low, Arc::new(1));
-
-        let lookup = cache.get_or_compute(
-            &pool,
-            &key,
-            Some((Resolution::Full, test_bytes())),
-            |_bytes| Ok(2),
-        );
-        // The stale low-res value is served while the upgrade decodes.
+        cache.seed(&key, Resolution::Low, || Ok(1));
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Full), |_| Ok(2));
         assert_eq!(lookup.value.as_deref(), Some(&1));
         assert!(lookup.stale);
 
-        assert!(drain_within(&mut cache, Duration::from_secs(5)));
-
-        let lookup = cache.get_or_compute(
-            &pool,
-            &key,
-            Some((Resolution::Full, test_bytes())),
-            |_bytes| Ok(3),
-        );
+        assert!(cache.drain());
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Full), |_| Ok(3));
         assert_eq!(lookup.value.as_deref(), Some(&2));
         assert!(!lookup.stale);
     }
 
-    /// A late lower-resolution result must not replace a cached
-    /// higher-resolution value.
+    /// A lower-resolution result landing after a higher-resolution value was
+    /// cached doesn't replace it.
     #[test]
-    fn test_derived_cache_no_downgrade() {
+    fn a_late_lower_resolution_result_does_not_downgrade() {
+        let pool = ThreadPool::inline();
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let key = test_key("downgrade");
 
-        cache.entries.insert(
-            key.clone(),
-            DerivedEntry {
-                value: Some((Arc::new(5), Resolution::Full)),
-                computing: Some(Resolution::Library),
-                failed: None,
-            },
-        );
-        let _ = cache.tx.send(ComputeResult {
-            key: key.clone(),
-            source_resolution: Resolution::Library,
-            result: Ok(3),
-        });
+        cache.get_or_compute(&pool, &key, source(Resolution::Library), |_| Ok(3));
+        cache.seed(&key, Resolution::Full, || Ok(5));
 
         assert!(!cache.drain());
-        let entry = cache.entries.get(&key).unwrap();
-        assert_eq!(
-            entry.value.as_ref().map(|(v, r)| (**v, *r)),
-            Some((5, Resolution::Full))
-        );
-        assert_eq!(entry.computing, None);
+        assert_eq!(cached(&mut cache, &key).value.as_deref(), Some(&5));
     }
 
-    /// A failed compute records the failed source resolution, does not
-    /// report a change (which would force a redraw and respawn the failing
-    /// compute in a loop), and is not retried from the same source.
+    /// A failed compute doesn't report a change (which would force a redraw
+    /// and respawn the failing compute in a loop), and isn't retried from the
+    /// same source; a better source is computed.
     #[test]
-    fn test_derived_cache_failure_not_retried() {
-        let pool = ThreadPool::new(1);
+    fn a_failed_compute_is_not_retried_from_the_same_source() {
+        let pool = ThreadPool::inline();
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let key = test_key("failure");
 
-        cache.entries.insert(
-            key.clone(),
-            DerivedEntry {
-                value: None,
-                computing: Some(Resolution::Low),
-                failed: None,
-            },
-        );
-        let _ = cache.tx.send(ComputeResult {
-            key: key.clone(),
-            source_resolution: Resolution::Low,
-            result: Err("decode error".to_string()),
+        cache.get_or_compute(&pool, &key, source(Resolution::Low), |_| {
+            Err("decode error".to_string())
         });
-
         assert!(!cache.drain());
-        assert_eq!(
-            cache.entries.get(&key).unwrap().failed,
-            Some(Resolution::Low)
-        );
 
-        // The same source must not be retried…
-        let lookup = cache.get_or_compute(
-            &pool,
-            &key,
-            Some((Resolution::Low, test_bytes())),
-            |_bytes| Ok(1),
-        );
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Low), |_| {
+            panic!("the failed compute must not be retried")
+        });
+        assert!(lookup.value.is_none());
         assert!(!lookup.stale);
-        assert_eq!(cache.entries.get(&key).unwrap().computing, None);
 
-        // …but a better source clears the way for a retry.
-        let lookup = cache.get_or_compute(
-            &pool,
-            &key,
-            Some((Resolution::Library, test_bytes())),
-            |_bytes| Ok(1),
-        );
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Library), |_| Ok(1));
         assert!(lookup.stale);
-        assert!(drain_within(&mut cache, Duration::from_secs(5)));
+        assert!(cache.drain());
+        assert_eq!(cached(&mut cache, &key).value.as_deref(), Some(&1));
     }
 
-    /// Results whose entry was evicted while the compute was in flight are
-    /// dropped rather than resurrected as zombie entries.
+    /// A result whose entry was evicted while the compute was in flight is
+    /// dropped rather than resurrected.
     #[test]
-    fn test_derived_cache_untracked_result_dropped() {
+    fn a_result_for_an_evicted_entry_is_dropped() {
+        let pool = ThreadPool::inline();
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
-        let key = test_key("untracked");
+        let key = test_key("evicted");
 
-        // No entry exists — as if it was evicted mid-decode.
-        let _ = cache.tx.send(ComputeResult {
-            key: key.clone(),
-            source_resolution: Resolution::Full,
-            result: Ok(9),
-        });
+        cache.get_or_compute(&pool, &key, source(Resolution::Full), |_| Ok(9));
+        cache.evict_matching(|_| true);
 
         assert!(!cache.drain());
-        assert!(!cache.entries.contains_key(&key));
+        let lookup = cached(&mut cache, &key);
+        assert!(lookup.value.is_none());
+        assert!(!lookup.stale);
     }
 
-    /// Eviction removes exactly the entries whose keys match.
+    /// Eviction removes exactly the entries whose keys match, and returns
+    /// their keys.
     #[test]
-    fn test_derived_cache_evict_matching() {
+    fn eviction_removes_the_matching_entries() {
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
         let keep = test_key("keep");
         let evict = test_key("evict");
-        cache.insert(keep.clone(), Resolution::Low, Arc::new(1));
-        cache.insert(evict.clone(), Resolution::Low, Arc::new(2));
+        cache.seed(&keep, Resolution::Low, || Ok(1));
+        cache.seed(&evict, Resolution::Low, || Ok(2));
 
-        let (evict_id, _, _) = evict.clone();
-        cache.evict_matching(|(id, _, _)| *id == evict_id);
+        let removed = cache.evict_matching(|(id, _, _)| *id == evict.0);
 
-        assert!(cache.has_value(&keep));
-        assert!(!cache.entries.contains_key(&evict));
+        assert_eq!(removed, slice::from_ref(&evict));
+        assert_eq!(cached(&mut cache, &keep).value.as_deref(), Some(&1));
+        assert!(cached(&mut cache, &evict).value.is_none());
     }
 
-    /// `insert` seeds a value but never overwrites a higher-resolution one.
+    /// A failed seed caches no value, and is not retried from the same
+    /// source, neither synchronously nor in the background.
     #[test]
-    fn test_derived_cache_insert_respects_dominance() {
+    fn a_failed_seed_is_not_retried() {
+        let pool = ThreadPool::inline();
         let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
-        let key = test_key("insert");
+        let key = test_key("seed-failure");
 
-        cache.insert(key.clone(), Resolution::Library, Arc::new(1));
-        cache.insert(key.clone(), Resolution::Low, Arc::new(2));
+        cache.seed(&key, Resolution::Low, || Err("decode error".to_string()));
+        cache.seed(&key, Resolution::Low, || {
+            panic!("the seed must not be retried")
+        });
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Low), |_| {
+            panic!("the failed seed must not be retried in the background")
+        });
+        assert!(lookup.value.is_none());
+        assert!(!lookup.stale);
+    }
 
-        let entry = cache.entries.get(&key).unwrap();
-        assert_eq!(
-            entry.value.as_ref().map(|(v, r)| (**v, *r)),
-            Some((1, Resolution::Library))
-        );
+    /// A seed never overwrites a cached value, nor lowers the resolution it
+    /// was computed from.
+    #[test]
+    fn a_seed_keeps_the_cached_value() {
+        let pool = ThreadPool::inline();
+        let mut cache: DerivedCache<TestKey, u32> = DerivedCache::new("test");
+        let key = test_key("seeded");
+
+        cache.seed(&key, Resolution::Library, || Ok(1));
+        cache.seed(&key, Resolution::Low, || Ok(2));
+
+        let lookup = cache.get_or_compute(&pool, &key, source(Resolution::Library), |_| {
+            panic!("the library-resolution value is cached")
+        });
+        assert_eq!(lookup.value.as_deref(), Some(&1));
+        assert!(!lookup.stale);
     }
 }

@@ -5,42 +5,24 @@ use std::io::Cursor;
 
 use ratatui::style::Color;
 
-/// 4 columns × 4 rows of colours extracted from album art.
-/// This allows 2 terminal lines of album art (each half-block shows 2 rows).
-#[derive(Debug, Clone, Copy)]
-pub struct ArtColors {
-    /// Colors arranged as [row][col], where row 0 is top, col 0 is left.
-    pub colors: [[Color; 4]; 4],
-}
-
-impl Default for ArtColors {
-    fn default() -> Self {
-        Self {
-            colors: [[Color::DarkGray; 4]; 4],
-        }
-    }
-}
-
-// Keep the old name as an alias for compatibility during transition.
-pub type QuadrantColors = ArtColors;
-
-/// Variable-size grid of colours for the album art overlay.
+/// A grid of colours averaged from regions of album art, for half-block
+/// rendering: each terminal cell shows two vertically stacked grid cells.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct ArtColorGrid {
     /// Colors arranged row-major: `colors[row][col]`.
     pub colors: Vec<Vec<Color>>,
-    pub cols: usize,
-    pub rows: usize,
 }
 
 impl ArtColorGrid {
+    /// A `cols`×`rows` grid of placeholder grey, shown before the art loads.
     pub fn empty(cols: usize, rows: usize) -> Self {
         Self {
             colors: vec![vec![Color::DarkGray; cols]; rows],
-            cols,
-            rows,
         }
+    }
+
+    pub fn cols(&self) -> usize {
+        self.colors.first().map_or(0, Vec::len)
     }
 }
 
@@ -57,79 +39,25 @@ pub(super) fn image_aspect_ratio(data: &[u8]) -> Option<f64> {
     Some(h as f64 / w as f64)
 }
 
-/// Computes the average colour of each region in a 4×4 grid (4 cols, 4 rows).
-pub fn compute_quadrant_colors(image_data: &[u8]) -> ArtColors {
-    let Ok(img) = image::load_from_memory(image_data) else {
-        return ArtColors::default();
-    };
-
-    let rgb = img.to_rgb8();
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-
-    if w == 0 || h == 0 {
-        return ArtColors::default();
-    }
-
-    let average_region = |x0: usize, y0: usize, x1: usize, y1: usize| -> Color {
-        let mut r_sum: u64 = 0;
-        let mut g_sum: u64 = 0;
-        let mut b_sum: u64 = 0;
-        let mut count: u64 = 0;
-
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pixel = rgb.get_pixel(x as u32, y as u32);
-                r_sum += pixel[0] as u64;
-                g_sum += pixel[1] as u64;
-                b_sum += pixel[2] as u64;
-                count += 1;
-            }
-        }
-
-        if count == 0 {
-            return Color::DarkGray;
-        }
-
-        Color::Rgb(
-            (r_sum / count) as u8,
-            (g_sum / count) as u8,
-            (b_sum / count) as u8,
-        )
-    };
-
-    // 4 columns, 4 rows
-    let col_width = w / 4;
-    let row_height = h / 4;
-
-    let mut colors = [[Color::DarkGray; 4]; 4];
-    for (row, row_colors) in colors.iter_mut().enumerate() {
-        for (col, color) in row_colors.iter_mut().enumerate() {
-            let x0 = col * col_width;
-            let y0 = row * row_height;
-            let x1 = if col == 3 { w } else { (col + 1) * col_width };
-            let y1 = if row == 3 { h } else { (row + 1) * row_height };
-            *color = average_region(x0, y0, x1.max(x0 + 1), y1.max(y0 + 1));
-        }
-    }
-
-    ArtColors { colors }
-}
-
-/// Computes a variable-size grid of averaged colours from image data.
-pub fn compute_art_grid(image_data: &[u8], cols: usize, rows: usize) -> ArtColorGrid {
+/// Computes a variable-size grid of averaged colours from image data. Fails
+/// when the data doesn't decode to a non-empty image, so that callers can
+/// record the failure rather than cache a placeholder as the art.
+pub fn compute_art_grid(
+    image_data: &[u8],
+    cols: usize,
+    rows: usize,
+) -> Result<ArtColorGrid, String> {
     if cols == 0 || rows == 0 {
-        return ArtColorGrid::empty(cols, rows);
+        return Ok(ArtColorGrid::empty(cols, rows));
     }
 
-    let Ok(img) = image::load_from_memory(image_data) else {
-        return ArtColorGrid::empty(cols, rows);
-    };
+    let img = image::load_from_memory(image_data).map_err(|e| e.to_string())?;
 
     let rgb = img.to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
 
     if w == 0 || h == 0 {
-        return ArtColorGrid::empty(cols, rows);
+        return Err("the image is empty".to_string());
     }
 
     let mut grid = vec![vec![Color::DarkGray; cols]; rows];
@@ -156,9 +84,8 @@ pub fn compute_art_grid(image_data: &[u8], cols: usize, rows: usize) -> ArtColor
                 }
             }
 
-            // The bounds above guarantee x1 > x0 and y1 > y0 (both clamped via
-            // `.max(+1)`), so the inner loops always iterate at least once and
-            // `count` is strictly positive.
+            // The bounds above make both ranges non-empty, so `count` is
+            // positive.
             *cell = Color::Rgb(
                 (r_sum / count) as u8,
                 (g_sum / count) as u8,
@@ -167,9 +94,5 @@ pub fn compute_art_grid(image_data: &[u8], cols: usize, rows: usize) -> ArtColor
         }
     }
 
-    ArtColorGrid {
-        colors: grid,
-        cols,
-        rows,
-    }
+    Ok(ArtColorGrid { colors: grid })
 }

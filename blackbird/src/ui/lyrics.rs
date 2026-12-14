@@ -1,7 +1,19 @@
-use std::time::Duration;
+//! The lyrics view: the playing track's lyrics, wrapped to the view's width,
+//! following playback for synced lyrics. Selecting a synced line (with the
+//! keyboard, or with a click, on release) seeks to it.
+//!
+//! The lyrics themselves are the shared
+//! [`LyricsState`](blackbird_client_shared::lyrics::LyricsState); this view
+//! holds only how they are shown: the selection, the scroll position, and
+//! the lyrics wrapped for the width they were last drawn at, which drawing,
+//! hovering, and clicking all read. The mouse scrolls the lyrics as it does
+//! a list (see [`scroll`](super::scroll)), but the selection is for seeking,
+//! so it doesn't follow the mouse.
 
-use blackbird_client_shared::style as shared_style;
-use blackbird_core::{self as bc, bs::StructuredLyrics, util::seconds_to_hms_string};
+use std::{borrow::Cow, mem, time::Duration};
+
+use blackbird_client_shared::lyrics::{TrackLyrics, find_current_lyrics_line};
+use blackbird_core::{self as bc, Lyrics, util::seconds_to_hms_string};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -13,387 +25,349 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::keys::Action;
 
-use super::ToColor;
+use super::{
+    list_view::{hovered_row, step},
+    palette::{Colors, Palette},
+    scroll::{Release, ScrollbarLook, Scroller},
+    view::{Handled, SidebarView, View, ViewContext},
+    widgets::{dim_message, underline},
+};
 
-pub enum LyricsAction {
-    ToggleLyrics,
-    Quit,
-    SeekRelative(i64),
+/// The width of a formatted lyric timestamp (see [`lyric_timestamp`]).
+const TIMESTAMP_WIDTH: usize = 6;
+/// The width of the timestamp column of synced lyrics: the timestamp and a
+/// space.
+const TIMESTAMP_GUTTER_WIDTH: usize = TIMESTAMP_WIDTH + 1;
+/// The width of the selection indicator ("> " or "  ") before each line.
+/// It is reserved whether or not the view has focus, so the lyrics don't
+/// reflow when focus changes.
+const SELECTION_INDICATOR_WIDTH: usize = 2;
+
+/// Formats the start of a lyric line, right-aligned to [`TIMESTAMP_WIDTH`].
+pub(crate) fn lyric_timestamp(start: Duration) -> String {
+    let timestamp = seconds_to_hms_string(start.as_secs() as u32, false);
+    format!("{timestamp:>TIMESTAMP_WIDTH$}")
 }
 
-/// TUI-specific lyrics view state wrapping the shared data state.
-///
-/// Both the full-panel and sidebar views share this state: a single `Scroller`
-/// for scroll position, a `selected_index` for keyboard selection, and flags
-/// for auto-follow behavior.
-pub struct LyricsViewState {
-    pub shared: blackbird_client_shared::lyrics::LyricsState,
-    /// Keyboard-selected line index for scrubbing. `None` = auto-follow playback.
-    pub selected_index: Option<usize>,
-    /// Shared scroll state for both the full-panel and sidebar views.
-    pub scroller: super::scroll::Scroller,
-    /// Whether the user has manually scrolled (disables auto-follow).
-    pub user_scrolled: bool,
-    /// Total rendered row count, updated each draw. Used by mouse wheel handlers
-    /// to compute correct scroll bounds.
-    pub total_rows: usize,
+/// One row of wrapped lyrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LyricRow {
+    /// The lyric line the row belongs to.
+    line: usize,
+    /// Whether the row is the line's first, which carries its timestamp.
+    first: bool,
+    text: String,
 }
 
-impl LyricsViewState {
-    pub fn new() -> Self {
-        Self {
-            shared: blackbird_client_shared::lyrics::LyricsState::new(),
-            selected_index: None,
-            scroller: super::scroll::Scroller::new(),
-            user_scrolled: false,
-            total_rows: 0,
-        }
-    }
+/// Lyrics wrapped to a width.
+#[derive(Debug)]
+struct WrappedLyrics {
+    lyrics: Lyrics,
+    width: usize,
+    rows: Vec<LyricRow>,
+}
 
-    /// Resets all view-specific state (scroll, selection, auto-follow).
-    pub fn reset_view(&mut self) {
-        self.selected_index = None;
-        self.scroller = super::scroll::Scroller::new();
+/// The view's state. See the module documentation.
+#[derive(Debug, Default)]
+pub(crate) struct LyricsView {
+    /// The keyboard-selected line, for seeking. `None` follows playback.
+    selected: Option<usize>,
+    scroller: Scroller,
+    /// Whether the user scrolled, which stops following playback.
+    user_scrolled: bool,
+    /// Whether the selection is to be brought into view at the next draw,
+    /// which is when the rows and the viewport's height are known.
+    reveal: bool,
+    /// The lyrics as last drawn, wrapped.
+    wrapped: Option<WrappedLyrics>,
+}
+
+impl LyricsView {
+    /// Returns to following playback from the top. The wrapped lyrics may be
+    /// another track's, so they are dropped, which leaves the mouse nothing
+    /// to scroll until the playing track's are drawn.
+    pub fn reset(&mut self) {
+        self.wrapped = None;
+        self.selected = None;
+        self.scroller = Scroller::default();
         self.user_scrolled = false;
-        self.total_rows = 0;
-    }
-}
-
-/// Draws the lyrics component into its full sub-area (including its own
-/// border). Used by the sidebar and panel renderers.
-pub fn draw_lyrics_component(
-    frame: &mut Frame,
-    lyrics: &mut LyricsViewState,
-    style: &shared_style::Style,
-    playing_position: Option<Duration>,
-    area: Rect,
-    is_focused: bool,
-    mouse: Option<(u16, u16)>,
-) {
-    draw_lyrics_content(
-        frame,
-        lyrics,
-        style,
-        playing_position,
-        area,
-        is_focused,
-        mouse,
-    );
-}
-
-/// Unified rendering pipeline for both the full-panel and sidebar lyrics views.
-///
-/// Renders a bordered block with title " Lyrics ", handles loading/empty states,
-/// pre-wraps lyric lines via [`build_wrapped_lyrics`], manages scroll state
-/// via a shared [`Scroller`], supports keyboard selection (`selected_index`),
-/// auto-follows playback unless the user has manually scrolled or selected,
-/// and renders a scrollbar when content overflows.
-fn draw_lyrics_content(
-    frame: &mut Frame,
-    lyrics: &mut LyricsViewState,
-    style: &shared_style::Style,
-    playing_position: Option<Duration>,
-    area: Rect,
-    is_focused: bool,
-    mouse: Option<(u16, u16)>,
-) {
-    let block = super::framed_block(" Lyrics ", style.sidebar.lyrics_border().to_color());
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.height == 0 || inner.width == 0 {
-        return;
+        self.reveal = false;
     }
 
-    if lyrics.shared.loading {
-        let loading = Paragraph::new("Loading lyrics...")
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(loading, inner);
-        return;
-    }
-
-    let Some(lyrics_data) = &lyrics.shared.data else {
-        let msg = Paragraph::new("No lyrics available for this track.")
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(msg, inner);
-        return;
-    };
-
-    if lyrics_data.line.is_empty() {
-        let msg = Paragraph::new("No lyrics available for this track.")
-            .style(Style::default().fg(style.library.track_duration().to_color()));
-        frame.render_widget(msg, inner);
-        return;
-    }
-
-    let current_line_idx =
-        blackbird_client_shared::lyrics::find_current_lyrics_line(lyrics_data, playing_position);
-
-    // Reserve 1 column for the scrollbar when content will overflow. This
-    // prevents the scrollbar from overwriting the last character of lyric
-    // lines that reach the full inner width.
-    let max_width = (inner.width as usize).saturating_sub(1);
-
-    let (mut wrapped_lines, back_mapping) = build_wrapped_lyrics(
-        lyrics_data,
-        current_line_idx,
-        max_width,
-        style,
-        lyrics.selected_index,
-        is_focused,
-    );
-
-    // Determine which lyric line the mouse is hovering over, for the hover
-    // underline. The mouse row maps to a rendered row (scroll offset + row in
-    // the inner area), then back-maps to a logical line. The hovered line's
-    // rendered rows are then re-styled with the underline modifier.
-    let hovered_line = mouse.and_then(|(mx, my)| {
-        if mx < inner.x || mx >= inner.x + inner.width {
-            return None;
+    /// The rows of `lyrics` wrapped to `width`, wrapping them again only if
+    /// the lyrics or the width changed since they were last wrapped.
+    fn wrap(&mut self, lyrics: &Lyrics, width: usize) -> &[LyricRow] {
+        let current = self
+            .wrapped
+            .as_ref()
+            .is_some_and(|w| w.width == width && w.lyrics == *lyrics);
+        if !current {
+            self.wrapped = Some(WrappedLyrics {
+                lyrics: lyrics.clone(),
+                width,
+                rows: wrap_lyrics(lyrics, width),
+            });
         }
-        if my < inner.y || my >= inner.y + inner.height {
-            return None;
-        }
-        let rendered_row = lyrics.scroller.line + (my - inner.y) as usize;
-        back_mapping.get(rendered_row).copied()
-    });
-    if let Some(hovered_line) = hovered_line {
-        for (row, &line_idx) in back_mapping.iter().enumerate() {
-            if line_idx == hovered_line
-                && lyrics.selected_index != Some(hovered_line)
-                && let Some(line) = wrapped_lines.get_mut(row)
-            {
-                for span in &mut line.spans {
-                    span.style = span.style.add_modifier(Modifier::UNDERLINED);
-                }
-            }
-        }
+        self.wrapped.as_ref().map_or(&[], |w| &w.rows)
     }
 
-    let total_rows = wrapped_lines.len();
+    /// The rows of the lyrics as last drawn.
+    fn rows(&self) -> &[LyricRow] {
+        self.wrapped.as_ref().map_or(&[], |w| &w.rows)
+    }
 
-    // Store the total rendered row count for mouse wheel scroll bounds.
-    lyrics.total_rows = total_rows;
-
-    // Update the scroller's visible height for correct bounds computation.
-    lyrics.scroller.visible_height = inner.height as usize;
-
-    // Auto-follow: scroll to keep the current line visible, unless the user
-    // has manually scrolled or has an active selection.
-    let auto_follow = lyrics_data.synced && !lyrics.user_scrolled;
-    if auto_follow {
-        // When the user has a keyboard selection, center on that; otherwise
-        // follow playback.
-        let focus_line_idx = lyrics.selected_index.unwrap_or(current_line_idx);
-        // Find the first rendered row of the focus line.
-        let current_row = back_mapping
+    /// The first row of lyric line `line`, as last drawn.
+    fn first_row_of(&self, line: usize) -> usize {
+        self.rows()
             .iter()
-            .position(|&line_idx| line_idx == focus_line_idx)
-            .unwrap_or(0);
-        // Center the focus line in the viewport.
-        let target = current_row.saturating_sub(lyrics.scroller.visible_height / 2);
-        lyrics.scroller.line = target;
+            .position(|row| row.line == line)
+            .unwrap_or(0)
     }
 
-    lyrics.scroller.clamp(total_rows);
+    /// The lyric line drawn under `mouse` in `area`, if any.
+    fn line_at(&self, area: Rect, mouse: Option<(u16, u16)>) -> Option<usize> {
+        let row = hovered_row(mouse, area, self.scroller.line())?;
+        self.rows().get(row).map(|row| row.line)
+    }
 
-    let scroll_offset = lyrics.scroller.line as u16;
+    /// Moves the selection for a navigation action, starting from the
+    /// playing line if nothing is selected, and brings it into view, which
+    /// resumes following for synced lyrics. Returns whether `action` was a
+    /// navigation action.
+    fn navigate(&mut self, lyrics: &Lyrics, position: Option<Duration>, action: Action) -> bool {
+        let current = self
+            .selected
+            .unwrap_or_else(|| find_current_lyrics_line(lyrics, position));
+        let Some(line) = step(action, current, lyrics.lines.len()) else {
+            return false;
+        };
+        self.scroller.cancel_inertia();
+        self.selected = Some(line);
+        self.user_scrolled = false;
+        self.reveal = true;
+        true
+    }
 
-    let paragraph = Paragraph::new(wrapped_lines).scroll((scroll_offset, 0));
+    /// Seeks to the start of `line`, if it has one, returning to following
+    /// playback.
+    fn seek_to_line(&mut self, lyrics: &Lyrics, logic: &bc::Logic, line: usize) {
+        if let Some(start) = lyrics.lines.get(line).and_then(|line| line.start) {
+            logic.handle(bc::LogicRequestMessage::Seek(start));
+            self.selected = None;
+            self.user_scrolled = false;
+        }
+    }
 
-    frame.render_widget(paragraph, inner);
+    /// Places the viewport for this draw: centred on the selection or the
+    /// playing line while following synced lyrics, and otherwise just far
+    /// enough to show a selection made with the keyboard.
+    fn place_viewport(&mut self, lyrics: &Lyrics, current: usize) {
+        let total_rows = self.rows().len();
+        let reveal = mem::take(&mut self.reveal);
+        if lyrics.synced && !self.user_scrolled {
+            let focus = self.first_row_of(self.selected.unwrap_or(current));
+            self.scroller.center_on(focus, total_rows);
+        } else if let Some(selected) = self.selected.filter(|_| reveal) {
+            let first_row = self.first_row_of(selected);
+            let rows = self
+                .rows()
+                .iter()
+                .filter(|row| row.line == selected)
+                .count();
+            self.scroller.reveal(first_row, rows, total_rows);
+        }
+    }
+}
 
-    // Render scrollbar if content overflows.
-    if lyrics.scroller.needs_scrollbar(total_rows) {
-        lyrics.scroller.render_scrollbar(
-            frame,
-            inner,
-            total_rows,
-            style.library.track_duration().to_color(),
-            style.library.track_name_playing().to_color(),
+/// The playing track's lyrics, if they are loaded.
+fn loaded<'a>(cx: &ViewContext<'a>) -> Option<&'a Lyrics> {
+    match cx.lyrics.lyrics(cx.logic.get_playing_track_id().as_ref()) {
+        TrackLyrics::Loaded(lyrics) => Some(lyrics),
+        TrackLyrics::Loading | TrackLyrics::Unavailable => None,
+    }
+}
+
+impl SidebarView for LyricsView {
+    fn start_afresh(&mut self, _logic: &bc::Logic) {
+        self.reset();
+    }
+}
+
+impl View for LyricsView {
+    fn title(&self, _cx: &ViewContext) -> Cow<'static, str> {
+        " Lyrics ".into()
+    }
+
+    fn border_color(&self, colors: &Colors) -> Color {
+        colors.sidebar.lyrics_border
+    }
+
+    /// Draws the lyrics into `area`, following playback for synced lyrics
+    /// unless the user scrolled, centring the selection if there is one.
+    fn draw(&mut self, frame: &mut Frame, cx: &mut ViewContext, area: Rect, focused: bool) {
+        let lyrics = match cx.lyrics.lyrics(cx.logic.get_playing_track_id().as_ref()) {
+            TrackLyrics::Loaded(lyrics) => lyrics,
+            TrackLyrics::Loading => {
+                frame.render_widget(dim_message("Loading lyrics...", cx.palette), area);
+                return;
+            }
+            TrackLyrics::Unavailable => {
+                frame.render_widget(
+                    dim_message("No lyrics available for this track.", cx.palette),
+                    area,
+                );
+                return;
+            }
+        };
+
+        // A column is left for the scrollbar, so it never covers the end of
+        // a line that fills the width.
+        let width = (area.width as usize).saturating_sub(1);
+        let total_rows = self.wrap(lyrics, width).len();
+        let height = area.height as usize;
+        self.scroller.layout(height, total_rows);
+        let current = find_current_lyrics_line(lyrics, cx.logic.get_playing_position());
+        self.place_viewport(lyrics, current);
+
+        let state = LineState {
+            current,
+            selected: self.selected,
+            show_selection: focused,
+            hovered: self.line_at(area, cx.mouse),
+        };
+        let colors = LyricColors::new(cx.palette);
+        let top = self.scroller.line();
+        let lines: Vec<Line> = self
+            .rows()
+            .iter()
+            .skip(top)
+            .take(height)
+            .map(|row| row_line(lyrics, row, &state, &colors))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), area);
+        self.scroller
+            .render_scrollbar(frame, area, total_rows, &ScrollbarLook::new(cx.palette));
+    }
+
+    fn handle_action(&mut self, cx: &mut ViewContext, action: Action) -> Handled {
+        let Some(lyrics) = loaded(cx) else {
+            return Handled::No;
+        };
+        if self.navigate(lyrics, cx.logic.get_playing_position(), action) {
+            return Handled::Yes;
+        }
+        match action {
+            Action::Select => {
+                if let Some(selected) = self.selected {
+                    self.seek_to_line(lyrics, cx.logic, selected);
+                }
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+
+    /// The wheel scrolls the lyrics, which stops following playback.
+    fn wheel(&mut self, _cx: &mut ViewContext, direction: i32, steps: usize) {
+        let total_rows = self.rows().len();
+        if total_rows > 0 {
+            self.user_scrolled = true;
+            self.reveal = false;
+            self.scroller.apply_wheel(direction, steps, total_rows);
+        }
+    }
+
+    /// A press on the scrollbar scrolls there and starts a scrollbar drag,
+    /// which stops following playback; a press on a line seeks to it if it
+    /// is released without a drag.
+    fn press(&mut self, cx: &mut ViewContext, area: Rect, x: u16, y: u16) -> bool {
+        self.scroller.cancel_inertia();
+        self.reveal = false;
+        let total_rows = self.rows().len();
+        let column = self.scroller.scrollbar_column(area, total_rows);
+        if self
+            .scroller
+            .press_scrollbar(column, total_rows, x, y)
+            .is_some()
+        {
+            self.user_scrolled = true;
+        } else if loaded(cx).is_some()
+            && let Some(line) = self.line_at(area, Some((x, y)))
+        {
+            self.scroller.press_item(line, y);
+        }
+        true
+    }
+
+    /// A drag scrolls the lyrics, which stops following playback.
+    fn drag(&mut self, _cx: &mut ViewContext, area: Rect, x: u16, y: u16) {
+        let total_rows = self.rows().len();
+        let column = self.scroller.scrollbar_column(area, total_rows);
+        if self.scroller.drag(area, column, total_rows, x, y).is_some() {
+            self.user_scrolled = true;
+        }
+    }
+
+    /// A click on a line seeks to it.
+    fn release(&mut self, cx: &mut ViewContext) {
+        if let Release::Click(line) = self.scroller.release()
+            && let Some(lyrics) = loaded(cx)
+        {
+            self.seek_to_line(lyrics, cx.logic, line);
+        }
+    }
+
+    fn tick(&mut self, _cx: &mut ViewContext) -> bool {
+        self.scroller.tick_inertia(self.rows().len()).moved
+    }
+
+    fn inertia_active(&self) -> bool {
+        self.scroller.inertia_active()
+    }
+}
+
+/// Wraps every line of `lyrics` into rows that fit `width` columns, after
+/// the selection indicator and, for synced lyrics, the timestamp column.
+fn wrap_lyrics(lyrics: &Lyrics, width: usize) -> Vec<LyricRow> {
+    let text_width = width.saturating_sub(gutter_width(lyrics)).max(1);
+    let mut rows = Vec::new();
+    for (index, line) in lyrics.lines.iter().enumerate() {
+        let text = if line.text.trim().is_empty() {
+            "\u{266A}"
+        } else {
+            line.text.as_str()
+        };
+        rows.extend(
+            wrap_lyric_line(text, text_width)
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| LyricRow {
+                    line: index,
+                    first: i == 0,
+                    text,
+                }),
         );
     }
+    rows
 }
 
-pub fn handle_key(
-    lyrics: &mut LyricsViewState,
-    logic: &bc::Logic,
-    action: Action,
-) -> Option<LyricsAction> {
-    match action {
-        Action::Back => return Some(LyricsAction::ToggleLyrics),
-        Action::Quit => return Some(LyricsAction::Quit),
-        Action::MoveUp => move_selection(lyrics, logic.get_playing_position(), -1),
-        Action::MoveDown => move_selection(lyrics, logic.get_playing_position(), 1),
-        Action::PageUp => move_selection(
-            lyrics,
-            logic.get_playing_position(),
-            -(super::layout::PAGE_SCROLL_SIZE as i32),
-        ),
-        Action::PageDown => move_selection(
-            lyrics,
-            logic.get_playing_position(),
-            super::layout::PAGE_SCROLL_SIZE as i32,
-        ),
-        Action::Select => seek_to_selected(lyrics, logic),
-        Action::SeekForward => {
-            return Some(LyricsAction::SeekRelative(super::layout::SEEK_STEP_SECS));
+/// The columns before the text of each row: the selection indicator, and
+/// for synced lyrics, the timestamp column. Unsynced lyrics have no
+/// timestamps, so they don't reserve their column.
+fn gutter_width(lyrics: &Lyrics) -> usize {
+    SELECTION_INDICATOR_WIDTH
+        + if lyrics.synced {
+            TIMESTAMP_GUTTER_WIDTH
+        } else {
+            0
         }
-        Action::SeekBackward => {
-            return Some(LyricsAction::SeekRelative(-super::layout::SEEK_STEP_SECS));
-        }
-        Action::PlayPause => logic.toggle_current(),
-        Action::Next => logic.next(),
-        Action::Previous => logic.previous(),
-        Action::NextGroup => logic.next_group(),
-        Action::PreviousGroup => logic.previous_group(),
-        _ => {}
-    }
-    None
 }
 
-/// Unified click handler for both the full-panel and sidebar lyrics views.
-///
-/// Uses the back-mapping approach: computes the inner area, gets the scroll
-/// offset from the shared `Scroller`, rebuilds the back-mapping, and converts
-/// the clicked row to a logical line index → seek duration.
-///
-/// The `area` parameter is the full rect (including border) of the lyrics
-/// view, and `y` is the absolute terminal row of the click.
-pub fn handle_mouse_click(
-    lyrics: &mut LyricsViewState,
-    logic: &bc::Logic,
-    style: &shared_style::Style,
-    area: Rect,
-    y: u16,
-) {
-    let Some(lyrics_data) = &lyrics.shared.data else {
-        return;
-    };
-    if lyrics_data.line.is_empty() {
-        return;
-    }
-
-    // The lyrics area has a border; the inner area starts 1 row below and
-    // 1 column in.
-    let inner = Rect::new(
-        area.x + 1,
-        area.y + 1,
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
-    );
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-
-    if y < inner.y || y >= inner.y + inner.height {
-        return;
-    }
-
-    let scroll_offset = lyrics.scroller.line;
-
-    let current_line_idx = blackbird_client_shared::lyrics::find_current_lyrics_line(
-        lyrics_data,
-        logic.get_playing_position(),
-    );
-
-    // Rebuild the back-mapping with the same width used during rendering
-    // (including the scrollbar column reservation: inner.width - 1).
-    let max_width = (inner.width as usize).saturating_sub(1);
-    let (_, back_mapping) = build_wrapped_lyrics(
-        lyrics_data,
-        current_line_idx,
-        max_width,
-        style,
-        lyrics.selected_index,
-        // The selection indicator state doesn't affect the number of wrapped
-        // rows — it only affects the text width available for wrapping, and
-        // we always reserve the 2-char indicator space.
-        true,
-    );
-
-    if let Some(line_index) = sidebar_click_to_line_index(y, inner, scroll_offset, &back_mapping) {
-        seek_to_line(lyrics, logic, line_index);
-    }
-}
-
-/// Move the lyrics selection cursor by `delta` lines.
-/// If no selection exists, starts from the current playing line.
-pub fn move_selection(
-    lyrics: &mut LyricsViewState,
-    playing_position: Option<Duration>,
-    delta: i32,
-) {
-    let line_count = lyrics
-        .shared
-        .data
-        .as_ref()
-        .map(|l| l.line.len())
-        .unwrap_or(0);
-    if line_count == 0 {
-        return;
-    }
-
-    let current = lyrics.selected_index.unwrap_or_else(|| {
-        lyrics
-            .shared
-            .data
-            .as_ref()
-            .map(|lyrics_data| {
-                blackbird_client_shared::lyrics::find_current_lyrics_line(
-                    lyrics_data,
-                    playing_position,
-                )
-            })
-            .unwrap_or(0)
-    });
-
-    let new_index = (current as i32 + delta).clamp(0, line_count as i32 - 1) as usize;
-    lyrics.selected_index = Some(new_index);
-}
-
-/// Seek playback to the timestamp of the currently selected lyrics line.
-pub fn seek_to_selected(lyrics: &mut LyricsViewState, logic: &bc::Logic) {
-    let Some(selected) = lyrics.selected_index else {
-        return;
-    };
-    let Some(lyrics_data) = &lyrics.shared.data else {
-        return;
-    };
-    if let Some(duration) = line_index_to_duration(lyrics_data, selected) {
-        logic.seek_current(duration);
-        // Clear selection so the view returns to auto-follow.
-        lyrics.selected_index = None;
-        lyrics.user_scrolled = false;
-    }
-}
-
-/// Seek playback to the timestamp of a lyrics line at the given index.
-pub fn seek_to_line(lyrics: &mut LyricsViewState, logic: &bc::Logic, line_index: usize) {
-    let Some(lyrics_data) = &lyrics.shared.data else {
-        return;
-    };
-    if let Some(duration) = line_index_to_duration(lyrics_data, line_index) {
-        logic.seek_current(duration);
-        lyrics.selected_index = None;
-        lyrics.user_scrolled = false;
-    }
-}
-
-// ── Wrapped lyrics rendering ───────────────────────────────────────────────
-
-/// Wraps a single lyric line's text into rows that fit within `max_width`
-/// display columns. Returns a `Vec` of `String` rows.
-///
-/// Uses `unicode_width` to measure display width so wide characters (CJK, etc.)
-/// are handled correctly.
-pub fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 {
-        return vec![text.to_string()];
-    }
-    let full_width = text.width();
-    if full_width <= max_width {
+/// Wraps `text` into rows of at most `max_width` display columns, breaking
+/// between words where it can and inside a word wider than a row. A
+/// character wider than a row gets a row of its own.
+fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || text.width() <= max_width {
         return vec![text.to_string()];
     }
 
@@ -403,558 +377,542 @@ pub fn wrap_lyric_line(text: &str, max_width: usize) -> Vec<String> {
 
     for word in text.split(' ') {
         let word_width = word.width();
-        if current.is_empty() {
-            // First word on the line.
-            if word_width <= max_width {
-                current = word.to_string();
-                current_width = word_width;
-            } else {
-                // Word itself is wider than max_width — hard-break it.
-                let mut remaining = word;
-                while remaining.width() > max_width {
-                    let mut taken = 0usize;
-                    let mut chunk = String::new();
-                    for ch in remaining.chars() {
-                        let cw = ch.width().unwrap_or(0);
-                        if taken + cw > max_width {
-                            break;
-                        }
-                        chunk.push(ch);
-                        taken += cw;
-                    }
-                    rows.push(chunk.clone());
-                    remaining = &remaining[chunk.len()..];
-                }
-                if !remaining.is_empty() {
-                    current = remaining.to_string();
-                    current_width = remaining.width();
-                }
-            }
-        } else if current_width + 1 + word_width <= max_width {
+        if !current.is_empty() && current_width + 1 + word_width <= max_width {
             current.push(' ');
             current.push_str(word);
             current_width += 1 + word_width;
-        } else {
-            rows.push(std::mem::take(&mut current));
-            current = word.to_string();
-            current_width = word_width;
+            continue;
+        }
+        if !current.is_empty() {
+            rows.push(mem::take(&mut current));
+        }
+        current_width = 0;
+        for ch in word.chars() {
+            let char_width = ch.width().unwrap_or(0);
+            // A row takes at least one character, even one wider than the
+            // row, so the wrap always advances.
+            if current_width + char_width > max_width && !current.is_empty() {
+                rows.push(mem::take(&mut current));
+                current_width = 0;
+            }
+            current.push(ch);
+            current_width += char_width;
         }
     }
     if !current.is_empty() {
         rows.push(current);
     }
-
-    if rows.is_empty() {
-        vec![text.to_string()]
-    } else {
-        rows
-    }
+    rows
 }
 
-/// Width of the timestamp prefix (e.g. "1:23 ") in the sidebar.
-const SIDEBAR_TIMESTAMP_WIDTH: usize = 7;
-/// Width of the selection indicator prefix ("> " or "  ").
-const SELECTION_INDICATOR_WIDTH: usize = 2;
+/// What the lines of the lyrics look like this frame.
+struct LineState {
+    /// The line being sung.
+    current: usize,
+    selected: Option<usize>,
+    /// Whether the selection indicator is shown, which it is with focus.
+    show_selection: bool,
+    /// The line under the cursor, which is underlined.
+    hovered: Option<usize>,
+}
 
-/// Pre-wraps all lyric lines into a flat list of rendered rows, with a parallel
-/// back-mapping from rendered row index to logical line index.
-///
-/// Each rendered row is a `Line` ready for `Paragraph`. The back-mapping array
-/// lets click-to-seek convert a clicked Y coordinate (rendered row) back to the
-/// logical lyric line it belongs to.
-///
-/// When `show_selection_indicator` is true, each line's first row gets a 2-char
-/// prefix: `> ` if selected, `  ` otherwise. To prevent reflow when focus
-/// changes, the 2-char indicator space is always reserved (even when not
-/// focused, the space is used for leading spaces), so the first row's text
-/// width is always `max_width - 2 - SIDEBAR_TIMESTAMP_WIDTH`.
-///
-/// When `show_selection_indicator` is false, no prefix is added and the first
-/// row's text width is `max_width - SIDEBAR_TIMESTAMP_WIDTH` (current behavior).
-pub fn build_wrapped_lyrics(
-    lyrics_data: &StructuredLyrics,
-    current_line_idx: usize,
-    max_width: usize,
-    style: &shared_style::Style,
-    selected_index: Option<usize>,
-    show_selection_indicator: bool,
-) -> (Vec<Line<'static>>, Vec<usize>) {
-    let text_color = style.general.text().to_color();
-    let track_duration_color = style.library.track_duration().to_color();
-    let track_name_playing_color = style.library.track_name_playing().to_color();
-    let track_name_hovered_color = style.library.track_name_hovered().to_color();
+/// The colours of the lyrics.
+struct LyricColors {
+    /// The line being sung.
+    current: Color,
+    upcoming: Color,
+    past: Color,
+    /// The timestamps of the lines not being sung.
+    timestamp: Color,
+    /// The timestamp of the line being sung.
+    accent: Color,
+    selected: Color,
+}
 
-    let mut lines = Vec::new();
-    let mut back_mapping = Vec::new();
-
-    for (idx, lyric_line) in lyrics_data.line.iter().enumerate() {
-        let is_current = lyrics_data.synced && idx == current_line_idx;
-        let is_past = lyrics_data.synced && idx < current_line_idx;
-        let is_selected = selected_index == Some(idx);
-
-        let line_color = if is_selected {
-            track_name_hovered_color
-        } else if is_current {
-            text_color
-        } else if is_past {
-            Color::Rgb(128, 128, 128)
-        } else {
-            Color::Rgb(180, 180, 180)
-        };
-
-        let text_style = if is_selected || is_current {
-            Style::default().fg(line_color).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(line_color)
-        };
-
-        let display_text = if lyric_line.value.trim().is_empty() {
-            "♪".to_string()
-        } else {
-            lyric_line.value.clone()
-        };
-
-        // Build the timestamp span for synced lines with a start time.
-        let timestamp_span = if lyrics_data.synced {
-            if let Some(start_ms) = lyric_line.start {
-                let timestamp_secs = (start_ms / 1000) as u32;
-                let timestamp_str = seconds_to_hms_string(timestamp_secs, false);
-                let ts_color = if is_selected {
-                    track_name_hovered_color
-                } else if is_current {
-                    track_name_playing_color
-                } else {
-                    track_duration_color
-                };
-                Some(Span::styled(
-                    format!("{timestamp_str:>6} "),
-                    Style::default().fg(ts_color),
-                ))
-            } else {
-                // Synced line without a timestamp — reserve the space for alignment.
-                Some(Span::raw("       "))
-            }
-        } else {
-            None
-        };
-
-        // The selection indicator prefix: "> " for selected, "  " otherwise.
-        // The 2-char indicator space is always reserved (even when not focused)
-        // to prevent reflow when focus changes. When show_selection_indicator
-        // is false, the indicator is rendered as spaces — the wrapping width
-        // stays constant, so back-mapping is consistent between rendering and
-        // click handling regardless of focus state.
-        let indicator = if is_selected && show_selection_indicator {
-            "> "
-        } else {
-            "  "
-        };
-        let indicator_style = if is_selected && show_selection_indicator {
-            Style::default()
-                .fg(track_name_hovered_color)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let indicator_span = Span::styled(indicator, indicator_style);
-
-        // The first wrapped row gets the indicator and timestamp prefix, so
-        // it has less width available for text. The indicator space is always
-        // reserved to keep the wrapping width constant across focus changes.
-        let indicator_width = SELECTION_INDICATOR_WIDTH;
-        let first_row_width = max_width
-            .saturating_sub(indicator_width)
-            .saturating_sub(SIDEBAR_TIMESTAMP_WIDTH);
-        let text_width = first_row_width.max(1);
-        let wrapped_rows = wrap_lyric_line(&display_text, text_width);
-
-        for (row_i, row_text) in wrapped_rows.iter().enumerate() {
-            back_mapping.push(idx);
-            if row_i == 0 {
-                let mut spans = Vec::new();
-                spans.push(indicator_span.clone());
-                if let Some(ts) = &timestamp_span {
-                    spans.push(ts.clone());
-                }
-                spans.push(Span::styled(row_text.clone(), text_style));
-                lines.push(Line::from(spans));
-            } else {
-                // Continuation rows are indented to align with the text after
-                // the indicator and timestamp.
-                let indent = " ".repeat(indicator_width + SIDEBAR_TIMESTAMP_WIDTH);
-                lines.push(Line::from(vec![
-                    Span::raw(indent),
-                    Span::styled(row_text.clone(), text_style),
-                ]));
-            }
+impl LyricColors {
+    fn new(palette: &Palette) -> Self {
+        let colors = &palette.colors;
+        Self {
+            current: colors.sidebar.lyrics_text,
+            upcoming: palette.lyrics_upcoming,
+            past: palette.lyrics_past,
+            timestamp: colors.sidebar.lyrics_timestamp,
+            accent: colors.general.accent,
+            selected: colors.library.track_name_hovered,
         }
     }
-
-    (lines, back_mapping)
 }
 
-/// Pure function: maps a click Y coordinate to a logical lyric line index.
-///
-/// `y` is the absolute terminal row. `inner_area` is the inner rect of the
-/// lyrics view (after border). `scroll_offset` is the current scroll position in
-/// rendered rows. `back_mapping` maps rendered row index → logical line index.
-pub fn sidebar_click_to_line_index(
-    y: u16,
-    inner_area: Rect,
-    scroll_offset: usize,
-    back_mapping: &[usize],
-) -> Option<usize> {
-    if y < inner_area.y || y >= inner_area.y + inner_area.height {
-        return None;
-    }
-    let row_in_view = (y - inner_area.y) as usize;
-    let rendered_row = row_in_view + scroll_offset;
-    back_mapping.get(rendered_row).copied()
-}
+/// Styles `row` of `lyrics`.
+fn row_line(
+    lyrics: &Lyrics,
+    row: &LyricRow,
+    state: &LineState,
+    colors: &LyricColors,
+) -> Line<'static> {
+    let index = row.line;
+    let is_current = lyrics.synced && index == state.current;
+    let is_past = lyrics.synced && index < state.current;
+    let is_selected = state.selected == Some(index);
 
-/// Pure function: returns the seek duration for a given logical line index.
-pub fn line_index_to_duration(
-    lyrics_data: &StructuredLyrics,
-    line_index: usize,
-) -> Option<Duration> {
-    let line = lyrics_data.line.get(line_index)?;
-    let start_ms = line.start?;
-    Some(Duration::from_millis(start_ms as u64))
-}
-
-/// Pure function: computes the new sidebar width from a drag position.
-///
-/// For a left sidebar, `sidebar_outer_x` is the sidebar's left edge X coordinate,
-/// and the width grows as the mouse moves right (`mouse_x - sidebar_outer_x`).
-/// For a right sidebar, `sidebar_outer_x` is the sidebar's right edge X coordinate,
-/// and the width grows as the mouse moves left (`sidebar_outer_x - mouse_x`).
-/// The result is clamped to `[min, max]`.
-pub fn compute_sidebar_width_from_drag(
-    mouse_x: u16,
-    sidebar_outer_x: u16,
-    is_left: bool,
-    min: u16,
-    max: u16,
-) -> u16 {
-    let raw_width = if is_left {
-        mouse_x.saturating_sub(sidebar_outer_x)
+    let text_color = if is_selected {
+        colors.selected
+    } else if is_current {
+        colors.current
+    } else if is_past {
+        colors.past
     } else {
-        sidebar_outer_x.saturating_sub(mouse_x)
+        colors.upcoming
     };
-    raw_width.clamp(min, max)
+    let mut text_style = Style::default().fg(text_color);
+    if is_selected || is_current {
+        text_style = text_style.add_modifier(Modifier::BOLD);
+    }
+
+    let mut spans = Vec::with_capacity(3);
+    if row.first {
+        spans.push(if is_selected && state.show_selection {
+            Span::styled(
+                "> ",
+                Style::default()
+                    .fg(colors.selected)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw(" ".repeat(SELECTION_INDICATOR_WIDTH))
+        });
+        if lyrics.synced {
+            spans.push(match lyrics.lines[index].start {
+                Some(start) => {
+                    let color = if is_selected {
+                        colors.selected
+                    } else if is_current {
+                        colors.accent
+                    } else {
+                        colors.timestamp
+                    };
+                    Span::styled(
+                        format!("{} ", lyric_timestamp(start)),
+                        Style::default().fg(color),
+                    )
+                }
+                // A synced line without a start keeps the column, so the
+                // text lines up.
+                None => Span::raw(" ".repeat(TIMESTAMP_GUTTER_WIDTH)),
+            });
+        }
+    } else {
+        spans.push(Span::raw(" ".repeat(gutter_width(lyrics))));
+    }
+    spans.push(Span::styled(row.text.clone(), text_style));
+
+    let mut line = Line::from(spans);
+    if state.hovered == Some(index) && !is_selected {
+        underline(&mut line.spans);
+    }
+    line
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blackbird_client_shared::config::SidebarComponent;
+    use blackbird_core::{LyricLine, LyricsData, blackbird_state::TrackId};
 
-    fn make_lyrics(synced: bool, lines: &[(Option<i64>, &str)]) -> StructuredLyrics {
-        StructuredLyrics {
-            display_artist: None,
-            display_title: None,
-            lang: None,
-            offset: None,
+    use super::*;
+    use crate::{
+        test_support::{TestApp, test_app},
+        ui::view::{FocusedPanel, ViewId},
+    };
+
+    fn make_lyrics(synced: bool, lines: &[(Option<u64>, &str)]) -> Lyrics {
+        Lyrics {
             synced,
-            line: lines
+            lines: lines
                 .iter()
-                .map(|(start, value)| blackbird_core::bs::LyricLine {
-                    start: *start,
-                    value: value.to_string(),
+                .map(|(start_ms, text)| LyricLine {
+                    start: start_ms.map(Duration::from_millis),
+                    text: text.to_string(),
                 })
                 .collect(),
         }
     }
 
-    fn make_style() -> shared_style::Style {
-        shared_style::Style::default()
-    }
-
-    #[test]
-    fn wrap_short_line_returns_single_row() {
-        let rows = wrap_lyric_line("hello", 20);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0], "hello");
-    }
-
-    #[test]
-    fn wrap_long_line_splits_at_word_boundaries() {
-        let rows = wrap_lyric_line("one two three four five six", 10);
-        assert!(rows.len() > 1);
-        // Each row should fit within the max width.
-        for row in &rows {
-            assert!(row.width() <= 10, "row '{row}' exceeds max width");
+    fn state(selected: Option<usize>, show_selection: bool) -> LineState {
+        LineState {
+            current: 0,
+            selected,
+            show_selection,
+            hovered: None,
         }
     }
 
-    #[test]
-    fn wrap_empty_text_returns_single_row() {
-        let rows = wrap_lyric_line("", 10);
-        assert_eq!(rows.len(), 1);
+    fn colors() -> LyricColors {
+        LyricColors::new(&Palette::default())
     }
 
-    #[test]
-    fn wrap_very_long_word_hard_breaks() {
-        let rows = wrap_lyric_line("abcdefghijklmnopqrstuvwxyz", 5);
-        assert!(rows.len() > 1);
-        for row in &rows {
-            assert!(row.width() <= 5, "row '{row}' exceeds max width");
-        }
-    }
-
-    #[test]
-    fn sidebar_click_maps_to_correct_line() {
-        // 3 logical lines, each 1 row. Back-mapping: [0, 1, 2].
-        let back_mapping = vec![0, 1, 2];
-        let inner = Rect::new(0, 1, 20, 10);
-        // Click on row 0 (y=1) with no scroll → line 0.
-        assert_eq!(
-            sidebar_click_to_line_index(1, inner, 0, &back_mapping),
-            Some(0)
-        );
-        // Click on row 1 (y=2) → line 1.
-        assert_eq!(
-            sidebar_click_to_line_index(2, inner, 0, &back_mapping),
-            Some(1)
-        );
-        // Click on row 2 (y=3) → line 2.
-        assert_eq!(
-            sidebar_click_to_line_index(3, inner, 0, &back_mapping),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn sidebar_click_with_scroll_offset() {
-        // 5 logical lines, each 1 row. Back-mapping: [0, 1, 2, 3, 4].
-        let back_mapping = vec![0, 1, 2, 3, 4];
-        let inner = Rect::new(0, 1, 20, 3);
-        // Scroll offset = 2, so visible rows are 2, 3, 4.
-        // Click on y=1 (first visible row) → rendered row 2 → line 2.
-        assert_eq!(
-            sidebar_click_to_line_index(1, inner, 2, &back_mapping),
-            Some(2)
-        );
-        // Click on y=3 (third visible row) → rendered row 4 → line 4.
-        assert_eq!(
-            sidebar_click_to_line_index(3, inner, 2, &back_mapping),
-            Some(4)
-        );
-    }
-
-    #[test]
-    fn sidebar_click_with_wrapped_lines() {
-        // Line 0 wraps to 2 rows, line 1 is 1 row.
-        // Back-mapping: [0, 0, 1].
-        let back_mapping = vec![0, 0, 1];
-        let inner = Rect::new(0, 1, 20, 10);
-        // Click on y=1 → rendered row 0 → line 0.
-        assert_eq!(
-            sidebar_click_to_line_index(1, inner, 0, &back_mapping),
-            Some(0)
-        );
-        // Click on y=2 → rendered row 1 → line 0 (second wrapped row).
-        assert_eq!(
-            sidebar_click_to_line_index(2, inner, 0, &back_mapping),
-            Some(0)
-        );
-        // Click on y=3 → rendered row 2 → line 1.
-        assert_eq!(
-            sidebar_click_to_line_index(3, inner, 0, &back_mapping),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn sidebar_click_outside_area_returns_none() {
-        let back_mapping = vec![0, 1];
-        let inner = Rect::new(0, 1, 20, 3);
-        // Click above the inner area.
-        assert_eq!(
-            sidebar_click_to_line_index(0, inner, 0, &back_mapping),
-            None
-        );
-        // Click below the inner area.
-        assert_eq!(
-            sidebar_click_to_line_index(4, inner, 0, &back_mapping),
-            None
-        );
-    }
-
-    #[test]
-    fn line_index_to_duration_returns_correct_time() {
-        let lyrics = make_lyrics(true, &[(Some(5000), "first"), (Some(10000), "second")]);
-        assert_eq!(
-            line_index_to_duration(&lyrics, 0),
-            Some(Duration::from_millis(5000))
-        );
-        assert_eq!(
-            line_index_to_duration(&lyrics, 1),
-            Some(Duration::from_millis(10000))
-        );
-        // Out of bounds.
-        assert_eq!(line_index_to_duration(&lyrics, 5), None);
-    }
-
-    #[test]
-    fn line_index_to_duration_returns_none_for_unsynced() {
-        let lyrics = make_lyrics(true, &[(None, "no timestamp")]);
-        assert_eq!(line_index_to_duration(&lyrics, 0), None);
-    }
-
-    #[test]
-    fn compute_width_from_drag_right_sidebar() {
-        // Right sidebar: width = right_edge - mouse_x.
-        // right_edge = 80, mouse_x = 50 → width = 30.
-        assert_eq!(compute_sidebar_width_from_drag(50, 80, false, 10, 40), 30);
-        // Clamp to min.
-        assert_eq!(compute_sidebar_width_from_drag(75, 80, false, 10, 40), 10);
-        // Clamp to max.
-        assert_eq!(compute_sidebar_width_from_drag(10, 80, false, 10, 40), 40);
-    }
-
-    #[test]
-    fn compute_width_from_drag_left_sidebar() {
-        // Left sidebar: width = mouse_x - left_edge.
-        // left_edge = 0, mouse_x = 30 → width = 30.
-        assert_eq!(compute_sidebar_width_from_drag(30, 0, true, 10, 40), 30);
-        // Clamp to min.
-        assert_eq!(compute_sidebar_width_from_drag(5, 0, true, 10, 40), 10);
-        // Clamp to max.
-        assert_eq!(compute_sidebar_width_from_drag(50, 0, true, 10, 40), 40);
-    }
-
-    // ── Selection indicator tests ──────────────────────────────────────────
-
-    #[test]
-    fn selection_indicator_appears_on_selected_line_when_shown() {
-        let lyrics_data = make_lyrics(true, &[(Some(0), "first"), (Some(5000), "second")]);
-        let style = make_style();
-        let (lines, _) = build_wrapped_lyrics(&lyrics_data, 0, 80, &style, Some(1), true);
-        // Line 0 should start with "  " (not selected).
-        // Line 1 should start with "> " (selected).
-        let line0_str = line_to_string(&lines[0]);
-        assert!(
-            line0_str.starts_with("  "),
-            "line 0 should start with '  ', got: {line0_str:?}"
-        );
-        let line1_str = line_to_string(&lines[1]);
-        assert!(
-            line1_str.starts_with("> "),
-            "line 1 should start with '> ', got: {line1_str:?}"
-        );
-    }
-
-    #[test]
-    fn selection_indicator_absent_when_not_shown() {
-        let lyrics_data = make_lyrics(true, &[(Some(0), "first"), (Some(5000), "second")]);
-        let style = make_style();
-        let (lines, _) = build_wrapped_lyrics(&lyrics_data, 0, 80, &style, Some(1), false);
-        // No ">" indicator should be present on any line.
-        for (i, line) in lines.iter().enumerate() {
-            let s = line_to_string(line);
-            assert!(
-                !s.starts_with("> "),
-                "line {i} should not have '> ' indicator, got: {s:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn selected_line_uses_hovered_color() {
-        let lyrics_data = make_lyrics(true, &[(Some(0), "first"), (Some(5000), "second")]);
-        let style = make_style();
-        let hovered_color = style.library.track_name_hovered().to_color();
-        let (lines, _) = build_wrapped_lyrics(&lyrics_data, 0, 80, &style, Some(1), true);
-        // Line 1 is selected; its text span should use the hovered color.
-        // The line has 3 spans: indicator, timestamp, text.
-        let line1 = &lines[1];
-        assert!(line1.spans.len() >= 3, "expected at least 3 spans");
-        let text_span = &line1.spans[2];
-        assert_eq!(
-            text_span.style.fg,
-            Some(hovered_color),
-            "selected line text should use hovered color"
-        );
-    }
-
-    #[test]
-    fn both_views_produce_identical_output_when_focused() {
-        let lyrics_data = make_lyrics(true, &[(Some(0), "first"), (Some(5000), "second")]);
-        let style = make_style();
-        // Full panel: is_focused=true
-        let (full_lines, full_back) = build_wrapped_lyrics(&lyrics_data, 0, 80, &style, None, true);
-        // Sidebar: is_focused=true
-        let (sidebar_lines, sidebar_back) =
-            build_wrapped_lyrics(&lyrics_data, 0, 80, &style, None, true);
-        // Back-mappings should be identical.
-        assert_eq!(full_back, sidebar_back);
-        // Lines should have the same count.
-        assert_eq!(full_lines.len(), sidebar_lines.len());
-    }
-
-    #[test]
-    fn no_reflow_when_focus_changes() {
-        // The 2-char indicator space is always reserved, so the wrapping width
-        // is constant regardless of focus state. This means the number of
-        // wrapped rows (and thus the back-mapping) is identical whether or not
-        // the selection indicator is shown.
-        let lyrics_data = make_lyrics(
-            true,
-            &[(Some(0), "first line"), (Some(5000), "second line here")],
-        );
-        let style = make_style();
-        // Use a width where 2 extra/less chars could cause a different wrap.
-        let (focused_lines, focused_back) =
-            build_wrapped_lyrics(&lyrics_data, 0, 20, &style, Some(1), true);
-        let (unfocused_lines, unfocused_back) =
-            build_wrapped_lyrics(&lyrics_data, 0, 20, &style, Some(1), false);
-        // Same number of wrapped rows → no reflow.
-        assert_eq!(
-            focused_lines.len(),
-            unfocused_lines.len(),
-            "row count should not change with focus state"
-        );
-        // Same back-mapping → click-to-seek is consistent.
-        assert_eq!(
-            focused_back, unfocused_back,
-            "back-mapping should not change with focus state"
-        );
-    }
-
-    /// Helper to convert a `Line` to a plain string for assertion.
     fn line_to_string(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    // ── move_selection tests ──────────────────────────────────────────────
+    /// The lines of `lyrics` wrapped to `width` and styled.
+    fn lines(lyrics: &Lyrics, width: usize, state: &LineState) -> Vec<String> {
+        wrap_lyrics(lyrics, width)
+            .iter()
+            .map(|row| line_to_string(&row_line(lyrics, row, state, &colors())))
+            .collect()
+    }
 
     #[test]
-    fn move_selection_down_from_current_line() {
-        let mut state = LyricsViewState::new();
-        state.shared.data = Some(make_lyrics(
+    fn long_lines_wrap_at_word_boundaries() {
+        assert_eq!(
+            wrap_lyric_line("one two three four five six", 10),
+            ["one two", "three four", "five six"]
+        );
+        assert_eq!(wrap_lyric_line("hello", 20), ["hello"]);
+        assert_eq!(wrap_lyric_line("", 10), [""]);
+    }
+
+    /// A word wider than a row is broken by display width, so wide
+    /// characters fill fewer columns of a row.
+    #[test]
+    fn a_word_wider_than_a_row_is_broken() {
+        assert_eq!(wrap_lyric_line("abcdefghijkl", 5), ["abcde", "fghij", "kl"]);
+        assert_eq!(
+            wrap_lyric_line("\u{65E5}\u{672C}\u{8A9E}", 5),
+            ["\u{65E5}\u{672C}", "\u{8A9E}"]
+        );
+    }
+
+    #[test]
+    fn the_selection_indicator_shows_with_focus() {
+        let lyrics = make_lyrics(true, &[(Some(0), "first"), (Some(5000), "second")]);
+        let focused = lines(&lyrics, 80, &state(Some(1), true));
+        assert!(focused[0].starts_with("  "));
+        assert!(focused[1].starts_with("> "));
+        let unfocused = lines(&lyrics, 80, &state(Some(1), false));
+        assert!(unfocused.iter().all(|line| !line.starts_with("> ")));
+    }
+
+    #[test]
+    fn the_selected_line_uses_the_hovered_colour() {
+        let lyrics = make_lyrics(true, &[(Some(0), "first"), (Some(5000), "second")]);
+        let rows = wrap_lyrics(&lyrics, 80);
+        let line = row_line(&lyrics, &rows[1], &state(Some(1), true), &colors());
+        let text = line
+            .spans
+            .iter()
+            .find(|span| span.content == "second")
+            .expect("the line's text should be drawn");
+        assert_eq!(text.style.fg, Some(colors().selected));
+    }
+
+    #[test]
+    fn synced_lyrics_reserve_the_timestamp_column() {
+        let lyrics = make_lyrics(true, &[(Some(65_000), "first"), (None, "second")]);
+        let lines = lines(&lyrics, 80, &state(None, false));
+        assert_eq!(lines, ["    1:05 first", "         second"]);
+    }
+
+    #[test]
+    fn unsynced_lyrics_use_the_timestamp_column_for_text() {
+        let text = "a line that is long enough to wrap";
+        let width = text.width() + SELECTION_INDICATOR_WIDTH;
+        let unsynced = make_lyrics(false, &[(None, text)]);
+        // The whole line fits beside the indicator alone.
+        assert_eq!(
+            lines(&unsynced, width, &state(None, false)),
+            [format!("  {text}")]
+        );
+        // Synced, the timestamp column takes room, so it wraps, and its
+        // continuation is indented past the column.
+        let synced = make_lyrics(true, &[(Some(0), text)]);
+        let wrapped = lines(&synced, width, &state(None, false));
+        assert_eq!(wrapped.len(), 2);
+        assert!(
+            wrapped[1].starts_with(&" ".repeat(SELECTION_INDICATOR_WIDTH + TIMESTAMP_GUTTER_WIDTH))
+        );
+    }
+
+    /// A character wider than a row gets a row of its own, rather than
+    /// wrapping forever.
+    #[test]
+    fn a_character_wider_than_a_row_still_wraps() {
+        assert_eq!(
+            wrap_lyric_line("\u{65E5}\u{672C}", 1),
+            ["\u{65E5}", "\u{672C}"]
+        );
+        assert_eq!(wrap_lyric_line("a \u{65E5}b", 1), ["a", "\u{65E5}", "b"]);
+    }
+
+    const ID: ViewId = ViewId::Component(SidebarComponent::Lyrics);
+
+    /// An app playing a track with `lyrics`, shown in a sidebar of the
+    /// lyrics alone.
+    fn app_with_lyrics(lyrics: Lyrics) -> TestApp {
+        let mut app = test_app();
+        let track_id = TrackId("t".into());
+        app.logic.set_playing(track_id.clone(), Duration::ZERO);
+        app.lyrics.wants_fetch(&track_id);
+        app.lyrics.on_lyrics_loaded(&LyricsData {
+            track_id,
+            lyrics: Some(lyrics),
+        });
+        let sidebar = app.config.sidebar_mut();
+        sidebar.enabled = true;
+        sidebar.set_components(vec![SidebarComponent::Lyrics]);
+        app.set_focus(FocusedPanel::Sidebar);
+        app
+    }
+
+    /// `count` lines of lyrics, synced a second apart or unsynced.
+    fn numbered(synced: bool, count: u64) -> Lyrics {
+        let lines: Vec<(Option<u64>, String)> = (0..count)
+            .map(|i| (synced.then_some(i * 1000), format!("line {i}")))
+            .collect();
+        let lines: Vec<(Option<u64>, &str)> = lines
+            .iter()
+            .map(|(start, text)| (*start, text.as_str()))
+            .collect();
+        make_lyrics(synced, &lines)
+    }
+
+    /// Draws the app, returning the lyrics view's area and the text of its
+    /// rows.
+    fn draw(app: &mut TestApp) -> (Rect, Vec<String>) {
+        let buffer = app.render(80, 24);
+        let area = app
+            .layout
+            .view_area(ID)
+            .expect("the lyrics should be shown");
+        let rows = (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        (area, rows)
+    }
+
+    fn act(app: &mut TestApp, action: Action) {
+        app.with_view(ID, |view, cx| view.handle_action(cx, action));
+    }
+
+    /// Whether one of `rows` is the selected line, whose text is `text`.
+    fn shows_selected(rows: &[String], text: &str) -> bool {
+        rows.iter()
+            .any(|row| row.starts_with("> ") && row.contains(&format!("{text} ")))
+    }
+
+    /// Which rows of the view are underlined, as the line under the cursor
+    /// is.
+    fn underlined_rows(app: &mut TestApp, mouse: (u16, u16)) -> Vec<bool> {
+        app.mouse_position = Some(mouse);
+        let buffer = app.render(80, 24);
+        let area = app.layout.view_area(ID).unwrap();
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .any(|x| buffer[(x, y)].modifier.contains(Modifier::UNDERLINED))
+            })
+            .collect()
+    }
+
+    /// The pointer maps to lyric lines through the rows as drawn, wrapped
+    /// lines included: every row of the line under it is underlined.
+    #[test]
+    fn the_line_under_the_pointer_is_the_one_drawn_there() {
+        let long = "a line long enough to wrap in the sidebar column ".repeat(3);
+        let mut app = app_with_lyrics(make_lyrics(
             true,
-            &[(Some(0), "a"), (Some(1000), "b"), (Some(2000), "c")],
+            &[(Some(0), long.as_str()), (Some(3000), "second")],
         ));
-        // No selection yet; move down from current line (index 0).
-        move_selection(&mut state, None, 1);
-        assert_eq!(state.selected_index, Some(1));
+        let (area, rows) = draw(&mut app);
+        let first = rows
+            .iter()
+            .position(|row| row.contains("a line"))
+            .expect("the first line should be drawn");
+        let second = rows
+            .iter()
+            .position(|row| row.contains("second"))
+            .expect("the second line should be drawn");
+        assert!(second > first + 1, "the first line should wrap");
+        let x = area.x + 3;
+
+        let expected: Vec<bool> = (0..rows.len()).map(|row| row == second).collect();
+        assert_eq!(
+            underlined_rows(&mut app, (x, area.y + second as u16)),
+            expected
+        );
+        let expected: Vec<bool> = (0..rows.len())
+            .map(|row| (first..second).contains(&row))
+            .collect();
+        assert_eq!(
+            underlined_rows(&mut app, (x, area.y + first as u16 + 1)),
+            expected
+        );
+        assert!(
+            !underlined_rows(&mut app, (x, area.bottom() - 1))
+                .into_iter()
+                .any(|underlined| underlined)
+        );
     }
 
+    /// With the keyboard, the selection moves from the playing line, and
+    /// stops at either end.
     #[test]
-    fn move_selection_up_clamps_at_zero() {
-        let mut state = LyricsViewState::new();
-        state.shared.data = Some(make_lyrics(true, &[(Some(0), "a"), (Some(1000), "b")]));
-        state.selected_index = Some(0);
-        move_selection(&mut state, None, -1);
-        assert_eq!(state.selected_index, Some(0));
+    fn the_selection_moves_from_the_playing_line_and_stays_in_bounds() {
+        let mut app = app_with_lyrics(numbered(true, 3));
+        app.logic
+            .set_playing(TrackId("t".into()), Duration::from_millis(1500));
+        act(&mut app, Action::MoveDown);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 2"), "{rows:#?}");
+        act(&mut app, Action::MoveDown);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 2"), "{rows:#?}");
+        act(&mut app, Action::GotoTop);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 0"), "{rows:#?}");
+        act(&mut app, Action::GotoBottom);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 2"), "{rows:#?}");
     }
 
+    /// With the keyboard, the selection is always brought into view, even
+    /// for unsynced lyrics, which don't follow playback.
     #[test]
-    fn move_selection_down_clamps_at_last() {
-        let mut state = LyricsViewState::new();
-        state.shared.data = Some(make_lyrics(true, &[(Some(0), "a"), (Some(1000), "b")]));
-        state.selected_index = Some(1);
-        move_selection(&mut state, None, 1);
-        assert_eq!(state.selected_index, Some(1));
+    fn keyboard_moves_scroll_unsynced_lyrics() {
+        let mut app = app_with_lyrics(numbered(false, 60));
+        let (area, rows) = draw(&mut app);
+        assert!(rows.iter().all(|row| !row.contains("line 40")));
+        for _ in 0..40 {
+            act(&mut app, Action::MoveDown);
+        }
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 40"), "{rows:#?}");
+
+        act(&mut app, Action::GotoTop);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 0"), "{rows:#?}");
+        act(&mut app, Action::GotoBottom);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 59"), "{rows:#?}");
+        assert!(area.height < 60);
+    }
+
+    /// After the wheel moves synced lyrics away from the playing line, a
+    /// keyboard move still brings the selection into view.
+    #[test]
+    fn keyboard_moves_after_the_wheel_stay_on_screen() {
+        let mut app = app_with_lyrics(numbered(true, 60));
+        draw(&mut app);
+        app.with_view(ID, |view, cx| view.wheel(cx, 1, 40));
+        let (_, rows) = draw(&mut app);
+        assert!(rows.iter().all(|row| !row.contains("line 1 ")));
+        act(&mut app, Action::MoveDown);
+        let (_, rows) = draw(&mut app);
+        assert!(shows_selected(&rows, "line 1"), "{rows:#?}");
+    }
+
+    /// The wheel over a track's lyrics while they load has nothing to
+    /// scroll, so they follow playback once they arrive.
+    #[test]
+    fn the_wheel_while_lyrics_load_does_not_stop_following() {
+        let mut app = app_with_lyrics(numbered(true, 60));
+        draw(&mut app);
+
+        let next = TrackId("next".into());
+        app.logic.set_playing(next.clone(), Duration::from_secs(40));
+        app.lyrics.wants_fetch(&next);
+        let inner = &mut *app;
+        inner.sidebar.lyrics.start_afresh(&inner.logic);
+        draw(&mut app);
+        app.with_view(ID, |view, cx| view.wheel(cx, 1, 6));
+
+        app.lyrics.on_lyrics_loaded(&LyricsData {
+            track_id: next,
+            lyrics: Some(numbered(true, 60)),
+        });
+        let (_, rows) = draw(&mut app);
+        assert!(rows.iter().any(|row| row.contains("line 40 ")), "{rows:#?}");
+    }
+
+    /// Presses and releases the lyrics at `(x, y)`.
+    fn click(app: &mut TestApp, area: Rect, x: u16, y: u16) {
+        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, y)));
+        app.with_view(ID, |view, cx| view.release(cx));
+    }
+
+    /// A click seeks to the start of the line drawn where it lands, through
+    /// the rows as drawn, wrapped lines included.
+    #[test]
+    fn a_click_seeks_to_the_line_drawn_there() {
+        let long = "a line long enough to wrap in the sidebar column ".repeat(3);
+        let mut app = app_with_lyrics(make_lyrics(
+            true,
+            &[
+                (Some(1000), long.as_str()),
+                (Some(3000), "second"),
+                (Some(5000), "third"),
+            ],
+        ));
+        let (area, rows) = draw(&mut app);
+        let row_of = |text: &str| {
+            let row = rows.iter().position(|row| row.contains(text)).unwrap();
+            area.y + row as u16
+        };
+        let (first, second) = (row_of("a line"), row_of("second"));
+        assert!(second > first + 1, "the first line should wrap");
+        let x = area.x + 3;
+
+        click(&mut app, area, x, second);
+        assert_eq!(
+            app.logic.get_playing_position(),
+            Some(Duration::from_secs(3))
+        );
+        let (area, rows) = draw(&mut app);
+        let first = area.y + rows.iter().position(|row| row.contains("a line")).unwrap() as u16;
+        click(&mut app, area, x, first + 1);
+        assert_eq!(
+            app.logic.get_playing_position(),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    /// A drag on the lyrics scrolls them, as in a list, and stops following
+    /// playback, rather than seeking to the line pressed.
+    #[test]
+    fn a_drag_scrolls_rather_than_seeking() {
+        let mut app = app_with_lyrics(numbered(true, 60));
+        let (area, _) = draw(&mut app);
+        let (x, y) = (area.x + 3, area.y + 10);
+        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, y)));
+        app.with_view(ID, |view, cx| view.drag(cx, area, x, y - 6));
+        app.with_view(ID, |view, cx| view.release(cx));
+        assert_eq!(app.logic.get_playing_position(), Some(Duration::ZERO));
+        let (_, rows) = draw(&mut app);
+        assert!(rows[0].contains("line 6 "), "{rows:#?}");
+    }
+
+    /// The scrollbar can be dragged, which scrolls the lyrics and stops
+    /// following playback.
+    #[test]
+    fn the_scrollbar_drags() {
+        let mut app = app_with_lyrics(numbered(true, 60));
+        let (area, _) = draw(&mut app);
+        let x = area.right() - 1;
+        assert!(app.with_view(ID, |view, cx| view.press(cx, area, x, area.bottom() - 1)));
+        let (_, rows) = draw(&mut app);
+        assert!(rows.last().unwrap().contains("line 59 "), "{rows:#?}");
+        app.with_view(ID, |view, cx| {
+            view.drag(cx, area, x, area.y + area.height / 2)
+        });
+        app.with_view(ID, |view, cx| view.release(cx));
+        let (_, rows) = draw(&mut app);
+        assert!(
+            !rows[0].contains("line 0 ") && !rows.last().unwrap().contains("line 59 "),
+            "{rows:#?}"
+        );
     }
 }

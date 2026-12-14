@@ -9,12 +9,9 @@
 //! The format version is part of the file name, so a build with a different
 //! format simply doesn't see files written by another build. Any file that
 //! fails to decode is treated as a cache miss.
-use std::{
-    io::Write as _,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::path::{Path, PathBuf};
 
+use blackbird_shared::{fs::write_atomic, hash::stable_hash};
 use blackbird_state::RawLibrary;
 
 /// The version of the cache format. Bump this whenever [`RawLibrary`] or any
@@ -66,56 +63,17 @@ impl LibraryCache {
     /// Atomically replaces the cache with `encoded`, which must have been
     /// produced by [`encode`].
     pub fn store(&self, encoded: &[u8]) -> Result<(), LibraryCacheError> {
-        let write_error = |error| LibraryCacheError::Write {
-            path: self.path.clone(),
-            error,
-        };
-
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(|error| LibraryCacheError::CreateDir {
             path: dir.to_owned(),
             error,
         })?;
 
-        // Write to a temporary file in the same directory and rename it over
-        // the cache, so that a crash mid-write never leaves a truncated cache.
-        // The temporary file is unique to this write, so that concurrent
-        // writers (e.g. two instances of the app) can't interleave their
-        // writes; the last rename wins.
-        static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let mut temp_path = self.path.clone().into_os_string();
-        temp_path.push(format!(
-            ".{}-{}.tmp",
-            std::process::id(),
-            WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let temp_path = PathBuf::from(temp_path);
-        let result = (|| {
-            let mut file = std::fs::File::create(&temp_path)?;
-            file.write_all(encoded)?;
-            file.sync_all()?;
-            std::fs::rename(&temp_path, &self.path)?;
-            sync_dir(dir)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        result.map_err(write_error)
+        write_atomic(&self.path, encoded).map_err(|error| LibraryCacheError::Write {
+            path: self.path.clone(),
+            error,
+        })
     }
-}
-
-/// Makes a rename within `dir` durable. On Unix, a rename is only durable
-/// once the directory itself is synced.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
-}
-
-/// Makes a rename within `dir` durable. Windows offers no way to sync a
-/// directory; `MoveFileEx`-based renames are journaled by NTFS.
-#[cfg(windows)]
-fn sync_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Encodes `library` in the cache format. The same library always encodes to
@@ -130,18 +88,7 @@ pub(crate) fn encode(library: &RawLibrary) -> Vec<u8> {
 /// name is always a valid file name. This is not meant to hide which servers
 /// have been used; the hash is unsalted, and the contents aren't encrypted.
 fn file_name(base_url: &str, username: &str) -> String {
-    // FNV-1a, as its output is stable across Rust versions and platforms
-    // (unlike `DefaultHasher`), which the file name needs to be.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in base_url
-        .as_bytes()
-        .iter()
-        .chain(&[0])
-        .chain(username.as_bytes())
-    {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
+    let hash = stable_hash(base_url.bytes().chain([0]).chain(username.bytes()));
     format!("library-v{FORMAT_VERSION}-{hash:016x}.json")
 }
 
@@ -153,7 +100,6 @@ pub(crate) enum LibraryCacheError {
         path: PathBuf,
         error: std::io::Error,
     },
-    /// The cache file couldn't be read.
     Read {
         path: PathBuf,
         error: std::io::Error,
@@ -163,7 +109,6 @@ pub(crate) enum LibraryCacheError {
         path: PathBuf,
         error: serde_json::Error,
     },
-    /// The cache file couldn't be written.
     Write {
         path: PathBuf,
         error: std::io::Error,
@@ -203,85 +148,38 @@ impl std::error::Error for LibraryCacheError {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use blackbird_state::{Album, AlbumId, ArtistId, Track, TrackId, bs};
+    use blackbird_test_support::TestDir;
     use smol_str::SmolStr;
 
     use super::*;
-
-    /// A fresh per-test directory, so that tests neither touch the user's real
-    /// cache nor observe each other's writes. Removed when dropped.
-    pub(crate) struct TestDir(PathBuf);
-    impl TestDir {
-        pub fn new(prefix: &str, test_name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "blackbird-{prefix}-test-{}-{test_name}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            Self(dir)
-        }
-    }
-    impl std::ops::Deref for TestDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn test_dir(test_name: &str) -> TestDir {
-        TestDir::new("library-cache", test_name)
-    }
-
-    fn album(id: &str) -> Album {
-        Album {
-            id: AlbumId(id.into()),
-            name: format!("Album {id}").into(),
-            artist: "Artist".into(),
-            artist_id: Some(ArtistId("artist".into())),
-            cover_art_id: None,
-            track_count: 1,
-            duration: 180,
-            year: Some(2001),
-            _genre: None,
-            starred: false,
-            created: "2024-01-01T00:00:00Z".into(),
-        }
-    }
-
-    fn track(id: &str, album_id: &str) -> Track {
-        Track {
-            id: TrackId(id.into()),
-            title: format!("Track {id}").into(),
-            artist: None,
-            track: Some(1),
-            year: None,
-            _genre: None,
-            duration: Some(180),
-            disc_number: None,
-            album_id: Some(AlbumId(album_id.into())),
-            starred: true,
-            play_count: Some(3),
-            // Only some fields set, to cover `skip_serializing_if` fields.
-            replay_gain: Some(bs::ReplayGain {
-                track_gain: Some(-6.5),
-                ..Default::default()
-            }),
-        }
-    }
+    use crate::test_support::{album, track};
 
     fn library(track_ids: &[&str]) -> RawLibrary {
         let mut library = RawLibrary::default();
-        library.albums.insert(AlbumId("a1".into()), album("a1"));
+        library.albums.insert(
+            AlbumId("a1".into()),
+            Album {
+                artist_id: Some(ArtistId("artist".into())),
+                year: Some(2001),
+                ..album("a1")
+            },
+        );
         for id in track_ids {
-            library
-                .tracks
-                .insert(TrackId((*id).into()), track(id, "a1"));
+            let track = Track {
+                track: Some(1),
+                album_id: Some(AlbumId("a1".into())),
+                starred: true,
+                play_count: Some(3),
+                // Only some fields set, to cover `skip_serializing_if` fields.
+                replay_gain: Some(bs::ReplayGain {
+                    track_gain: Some(-6.5),
+                    ..Default::default()
+                }),
+                ..track(id)
+            };
+            library.tracks.insert(track.id.clone(), track);
         }
         library
             .artist_sort_names
@@ -291,7 +189,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stored_library_loads_back_identically() {
-        let dir = test_dir("roundtrip");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         let original = library(&["t1", "t2"]);
         let encoded = encode(&original);
@@ -315,14 +213,14 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_cache_is_not_an_error() {
-        let dir = test_dir("missing");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         assert!(cache.load().unwrap().is_none());
     }
 
     #[test]
     fn corrupt_cache_is_a_decode_error() {
-        let dir = test_dir("corrupt");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         cache.store(br#"{"albums": {"#).unwrap();
         assert!(matches!(
@@ -333,7 +231,7 @@ pub(crate) mod tests {
 
     #[test]
     fn store_replaces_the_cache_without_leaving_a_temporary_file() {
-        let dir = test_dir("replace");
+        let dir = TestDir::new();
         let cache = LibraryCache::new(&dir, "http://server", "user");
         cache.store(&encode(&library(&["t1"]))).unwrap();
         let updated = encode(&library(&["t1", "t2"]));
