@@ -18,7 +18,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blackbird_state::TrackId;
 use rodio::decoder::DecoderError;
@@ -30,6 +30,7 @@ use crate::{
     playback_thread::{
         PlaybackState, PlaybackToLogicMessage, PlaybackToLogicTx, TrackLoadMode, TrackPlayback,
     },
+    profile::PROFILE_TARGET,
     types::TrackAndPosition,
 };
 
@@ -147,8 +148,10 @@ impl PlaybackController {
         mode: TrackLoadMode,
     ) -> Result<(), DecoderError> {
         let loaded = decode_track(track, &self.replaygain)?;
-        let (track_id, position, event_tx) = {
+        let decoded_at = Instant::now();
+        let (track_id, position, event_tx, lock_wait) = {
             let mut state = self.state.lock().unwrap();
+            let lock_wait = decoded_at.elapsed();
             state.silence_channels = loaded.channels();
             state.silence_sample_rate = loaded.sample_rate();
             let track_id = loaded.track_id.clone();
@@ -161,8 +164,15 @@ impl PlaybackController {
             state.paused = paused;
             state.seek_request = seek;
             let position = seek.unwrap_or_default();
-            (track_id, position, state.event_tx.clone())
+            (track_id, position, state.event_tx.clone(), lock_wait)
         };
+        tracing::debug!(
+            target: PROFILE_TARGET,
+            track = %track_id,
+            ?mode,
+            ?lock_wait,
+            "track loaded"
+        );
         let _ = event_tx.send(PlaybackToLogicMessage::TrackStarted(TrackAndPosition {
             track_id,
             position,
@@ -412,10 +422,19 @@ fn decode_track(
         data,
         replaygain,
     } = track;
+    let bytes = data.len();
+    let started_at = Instant::now();
     let decoder = rodio::decoder::DecoderBuilder::new()
         .with_byte_len(data.len() as u64)
         .with_data(std::io::Cursor::new(data))
         .build()?;
+    tracing::debug!(
+        target: PROFILE_TARGET,
+        track = %track_id,
+        bytes,
+        elapsed = ?started_at.elapsed(),
+        "track decoded"
+    );
     let boxed: BoxedSource = match replaygain {
         Some(info) => Box::new(RuntimeReplayGain {
             input: decoder,

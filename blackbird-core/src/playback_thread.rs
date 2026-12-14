@@ -17,7 +17,7 @@ use crate::{
 };
 
 #[cfg(feature = "audio")]
-use crate::playback_source::PlaybackController;
+use crate::{playback_source::PlaybackController, profile::PROFILE_TARGET};
 
 /// How a track starts once it is loaded into the playback thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +258,8 @@ fn run(
     stream_handle.mixer().add(source);
 
     let mut next_position_update = std::time::Instant::now() + POSITION_UPDATE_INTERVAL;
+    // The last track loaded to play, until it is known to be audible.
+    let mut inaudible: Option<(TrackId, std::time::Instant)> = None;
 
     loop {
         let timeout = next_position_update.saturating_duration_since(std::time::Instant::now());
@@ -265,9 +267,15 @@ fn run(
             Ok(message) => match message {
                 LTPM::LoadTrack { track, mode } => {
                     let track_id = track.track_id.clone();
-                    if let Err(e) = controller.load_track(track, mode) {
-                        controller.stop();
-                        let _ = logic_tx.send(PTLM::FailedToPlayTrack(track_id, e.to_string()));
+                    match controller.load_track(track, mode) {
+                        Ok(()) => {
+                            inaudible = (mode == TrackLoadMode::Play)
+                                .then(|| (track_id, std::time::Instant::now()));
+                        }
+                        Err(e) => {
+                            controller.stop();
+                            let _ = logic_tx.send(PTLM::FailedToPlayTrack(track_id, e.to_string()));
+                        }
                     }
                 }
                 LTPM::AppendNextTrack(track) => {
@@ -311,6 +319,19 @@ fn run(
             if controller.current_state() == PlaybackState::Playing
                 && let Some(snapshot) = controller.current_position()
             {
+                if snapshot.position > Duration::ZERO
+                    && let Some((track_id, loaded_at)) = inaudible.take()
+                    && track_id == snapshot.track_id
+                {
+                    // Derived from the position, rather than timed on the
+                    // audio thread, which must not block on writing a log.
+                    tracing::debug!(
+                        target: PROFILE_TARGET,
+                        track = %track_id,
+                        delay = ?loaded_at.elapsed().saturating_sub(snapshot.position),
+                        "track audible"
+                    );
+                }
                 let _ = logic_tx.send(PTLM::PositionChanged(snapshot));
             }
         }

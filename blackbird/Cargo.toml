@@ -7,6 +7,8 @@ edition = "2024"
 default = ["audio", "media-controls"]
 audio = ["blackbird-core/audio"]
 media-controls = ["blackbird-client-shared/media-controls"]
+# Writes the timing of each track load to a file in the data directory.
+profiling = []
 
 [dependencies]
 blackbird-client-shared = { path = "../blackbird-client-shared" }

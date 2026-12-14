@@ -57,7 +57,7 @@ transcode = false
 
 The cache directory holds `library/`, the library cache with one file per server and user, and `album-art-cache/`, low-resolution album art thumbnails with one subdirectory per server named after a hash of its base URL. Either can be deleted at any time; it is fetched again from the server.
 
-The client writes its log to the data directory as `blackbird.log`.
+The client writes its log to the data directory as `blackbird.log`, which is replaced each time it starts. A build with the `profiling` feature (`cargo run --release --features profiling`) also writes the timing of each track load and server request there, as `blackbird-profile.log`.
 
 ### Sidebar and similar songs
 

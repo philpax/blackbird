@@ -4,6 +4,7 @@ mod cover_art;
 mod input;
 mod keys;
 mod log_buffer;
+mod logging;
 #[cfg(test)]
 mod test_support;
 mod ui;
@@ -16,11 +17,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::{
-    fs::{self, File},
     io::{self, ErrorKind, Stdout, Write as _, stdout},
-    panic,
-    sync::Mutex,
-    thread,
+    panic, thread,
     time::{Duration, Instant},
 };
 
@@ -28,7 +26,7 @@ use app::App;
 use blackbird_core as bc;
 use blackbird_shared::{config as shared_config, paths};
 use config::{AlbumArtProtocol, Config};
-use log_buffer::{LogBuffer, LogBufferLayer};
+use log_buffer::LogBuffer;
 
 use crossterm::{
     cursor::Show,
@@ -45,27 +43,10 @@ use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM},
     flag,
 };
-use tracing_subscriber::{
-    EnvFilter, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
-};
 
 fn main() -> anyhow::Result<()> {
     let log_buffer = LogBuffer::new();
-
-    let log_dir = paths::data_dir();
-    fs::create_dir_all(&log_dir)?;
-    let log_file = File::create(log_dir.join("blackbird.log"))?;
-    let file_layer = fmt::layer()
-        .with_writer(Mutex::new(log_file))
-        .with_ansi(false);
-
-    registry()
-        .with(LogBufferLayer::new(log_buffer.clone()))
-        .with(file_layer)
-        .with(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("blackbird=info")),
-        )
-        .init();
+    logging::init(log_buffer.clone())?;
 
     let config_path = shared_config::path();
     let config: Config =

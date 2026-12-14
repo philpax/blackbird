@@ -34,6 +34,10 @@ pub use types::{PlaybackMode, SortOrder, TrackAndPosition};
 
 mod in_flight;
 
+mod profile;
+use profile::PROFILE_TARGET;
+pub use profile::PROFILE_TARGETS;
+
 pub(crate) mod queue;
 use queue::GroupDirection;
 pub use queue::QueueWindow;
@@ -423,6 +427,17 @@ impl Logic {
                     tracing::debug!(
                         "TrackStarted: {}",
                         Named::track(&track_and_position.track_id, &st.library)
+                    );
+                    let waited = st
+                        .queue
+                        .pending_play(&track_and_position.track_id)
+                        .and(st.queue.play_pending_since())
+                        .map(|since| since.elapsed());
+                    tracing::debug!(
+                        target: PROFILE_TARGET,
+                        track = %track_and_position.track_id,
+                        ?waited,
+                        "track started"
                     );
                     st.queue.track_started(&track_and_position.track_id);
                     st.scrobble_state = ScrobbleState::for_track(

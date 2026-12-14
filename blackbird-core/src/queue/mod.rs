@@ -4,7 +4,7 @@
 //!
 //! [`QueueState`] (in [`state`]) keeps the rules tying its parts together;
 //! this module schedules plays and loads through it.
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use blackbird_state::TrackId;
 use blackbird_subsonic::ClientResult;
@@ -22,6 +22,7 @@ use crate::{
     playback_thread::{
         LogicToPlaybackMessage, PlaybackThreadSendHandle, TrackLoadMode, TrackPlayback,
     },
+    profile::PROFILE_TARGET,
     session::{Connection, Internal, TaskContext},
 };
 
@@ -93,12 +94,22 @@ impl TrackLoader {
             .stream(track_id.0.as_str(), format, None)
             .await
             .map(Arc::from);
-        let outcome = {
+        let succeeded = response.is_ok();
+        let ended_at = Instant::now();
+        let (outcome, lock_wait) = {
             let Some(mut st) = self.tasks.write_state() else {
                 return;
             };
-            apply_load_response(&mut st, response, &track_id)
+            let lock_wait = ended_at.elapsed();
+            (apply_load_response(&mut st, response, &track_id), lock_wait)
         };
+        tracing::debug!(
+            target: PROFILE_TARGET,
+            track = %track_id,
+            succeeded,
+            ?lock_wait,
+            "download applied"
+        );
         match outcome {
             LoadOutcome::Cached(message) => {
                 if let Some(message) = message {
@@ -337,6 +348,17 @@ impl Logic {
             let clear_next = st.queue.invalidate_next();
             (start_pending_play(&mut st, has_playback_thread), clear_next)
         };
+        tracing::debug!(
+            target: PROFILE_TARGET,
+            track = %track_id,
+            audio = match &start {
+                TargetStart::Send(_) => "cached",
+                TargetStart::Load(_) => "not cached",
+                TargetStart::Wait if has_playback_thread => "already downloading",
+                TargetStart::Wait => "waiting for the server",
+            },
+            "play scheduled"
+        );
         self.send_to_playback(clear_next);
         self.start_target(start);
         self.ensure_cache_window();
@@ -537,6 +559,7 @@ impl Logic {
         if !self.can_play() {
             return;
         }
+        let requested_at = Instant::now();
         {
             let mut st = self.write_state();
             let position = (pick == PlayPick::Navigate)
@@ -551,6 +574,13 @@ impl Logic {
                 None => reshuffle_on_state(&mut st, Some(track_id)),
             }
         }
+        tracing::debug!(
+            target: PROFILE_TARGET,
+            track = %track_id,
+            ?pick,
+            queue_prepared_in = ?requested_at.elapsed(),
+            "play requested"
+        );
         self.schedule_play_track(track_id);
     }
 }

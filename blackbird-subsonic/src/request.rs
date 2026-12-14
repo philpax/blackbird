@@ -1,8 +1,14 @@
+use std::time::Instant;
+
 use rand::seq::IndexedRandom as _;
 use reqwest::{Response as HttpResponse, header::CONTENT_TYPE};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{Client, ClientError, ClientResult};
+
+/// The log target that the timing of each request is logged under, at the
+/// debug level. The credentials in the query string are left out.
+pub const PROFILE_TARGET: &str = "blackbird_subsonic::profile";
 
 impl Client {
     /// Make a request to the Subsonic API. `T` must contain a field corresponding to
@@ -92,10 +98,27 @@ impl Client {
             ])
             .query(parameters);
 
+        let id = parameters
+            .iter()
+            .find(|(key, _)| *key == "id")
+            .map(|(_, id)| id.as_str());
+        tracing::debug!(target: PROFILE_TARGET, endpoint, id, "request sent");
+        let sent_at = Instant::now();
         let response = request.send().await?;
+        let responded_at = Instant::now();
         let content_type = ContentType::of(&response);
         let status = response.status();
         let bytes = response.bytes().await?;
+        tracing::debug!(
+            target: PROFILE_TARGET,
+            endpoint,
+            id,
+            status = status.as_u16(),
+            bytes = bytes.len(),
+            until_headers = ?responded_at - sent_at,
+            reading_body = ?responded_at.elapsed(),
+            "request finished"
+        );
         if status.is_client_error() || status.is_server_error() {
             return Err(Self::error_for_status(status, content_type, &bytes));
         }
