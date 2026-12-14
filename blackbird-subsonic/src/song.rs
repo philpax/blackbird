@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Client, ClientResult};
+use crate::{ByteStream, Client, ClientResult};
 
 /// Per-track ReplayGain metadata, as returned by OpenSubsonic-compatible
 /// servers. All fields are optional because servers may return any subset.
@@ -140,14 +140,14 @@ impl Client {
     /// Unlike [`Self::download`], the server may transcode the file: `format`
     /// requests a target format (e.g. `mp3`, or `raw` for no transcoding), and
     /// `max_bitrate_kbps` caps the bitrate, with `0` meaning no limit. `None`
-    /// leaves either choice to the server. The whole response is read into
-    /// memory before it is returned.
+    /// leaves either choice to the server. This returns once the file starts to
+    /// arrive, so that it can be played before all of it has.
     pub async fn stream(
         &self,
         id: impl Into<String>,
         format: impl Into<Option<String>>,
         max_bitrate_kbps: impl Into<Option<u32>>,
-    ) -> ClientResult<Vec<u8>> {
+    ) -> ClientResult<ByteStream> {
         let mut parameters = vec![("id", id.into())];
         if let Some(format) = format.into() {
             parameters.push(("format", format));
@@ -156,7 +156,7 @@ impl Client {
             parameters.push(("maxBitRate", max_bitrate_kbps.to_string()));
         }
 
-        self.request_binary("stream", &parameters).await
+        self.open_binary("stream", &parameters).await
     }
 
     /// Get a song by ID.

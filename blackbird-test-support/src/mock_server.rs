@@ -54,8 +54,8 @@ enum Behaviour {
 struct Shared {
     routes: Mutex<Vec<Route>>,
     requests: Mutex<Vec<Request>>,
-    /// Connections that a never-responding server keeps open without
-    /// answering. Dropping them closes the connections.
+    /// Connections kept open without answering, or without answering in
+    /// full. Dropping them closes the connections.
     held_connections: Mutex<Vec<TcpStream>>,
     shutting_down: AtomicBool,
 }
@@ -72,6 +72,8 @@ struct Reply {
     status: String,
     content_type: String,
     body: Vec<u8>,
+    /// How much of the body is sent, if the connection stalls partway.
+    stalls_after: Option<usize>,
 }
 
 impl Reply {
@@ -82,6 +84,7 @@ impl Reply {
             status: "200 OK".to_string(),
             content_type: "application/json".to_string(),
             body: body.into_bytes(),
+            stalls_after: None,
         }
     }
 }
@@ -157,6 +160,23 @@ impl MockServer {
                 status: status.to_string(),
                 content_type: content_type.to_string(),
                 body: body.to_vec(),
+                stalls_after: None,
+            },
+        );
+    }
+
+    /// Answers requests to `endpoint` with the first `sent` bytes of `body`,
+    /// announcing all of it, and then keeps the connection open without
+    /// sending the rest, as a slow connection would seem to.
+    pub fn respond_stalling(&self, endpoint: &str, content_type: &str, body: &[u8], sent: usize) {
+        self.push_route(
+            endpoint,
+            None,
+            Reply {
+                status: "200 OK".to_string(),
+                content_type: content_type.to_string(),
+                body: body.to_vec(),
+                stalls_after: Some(sent),
             },
         );
     }
@@ -240,8 +260,12 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared, behaviour: Behaviou
                 reply.body.len()
             );
             let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&reply.body);
+            let sent = reply.stalls_after.unwrap_or(reply.body.len());
+            let _ = stream.write_all(&reply.body[..sent]);
             let _ = stream.flush();
+            if reply.stalls_after.is_some() {
+                shared.held_connections.lock().unwrap().push(stream);
+            }
         }
     }
 }

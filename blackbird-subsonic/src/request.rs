@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rand::seq::IndexedRandom as _;
 use reqwest::{Response as HttpResponse, header::CONTENT_TYPE};
@@ -26,38 +26,53 @@ impl Client {
         endpoint: &str,
         parameters: &[(&str, String)],
     ) -> ClientResult<T> {
-        let (content_type, bytes) = self.fetch(endpoint, parameters).await?;
+        let (content_type, body) = self.send(endpoint, parameters).await?;
         if let ContentType::Text(content_type) = content_type {
             return Err(ClientError::UnexpectedContentType(content_type));
         }
-        Self::parse_response::<T>(&bytes)
+        Self::parse_response::<T>(&body.read().await?)
     }
 
-    /// Requests binary data (audio or an image) from `endpoint`. The server
-    /// answers a failed request with a Subsonic error instead of the data,
-    /// which is told apart from the data by its content type, so that an
-    /// error is never mistaken for the data.
+    /// Requests binary data (audio or an image) from `endpoint`, and waits for
+    /// all of it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::open_binary`] does, or if the connection is lost
+    /// before all of the data has arrived.
+    pub(crate) async fn request_binary(
+        &self,
+        endpoint: &str,
+        parameters: &[(&str, String)],
+    ) -> ClientResult<Vec<u8>> {
+        self.open_binary(endpoint, parameters).await?.read().await
+    }
+
+    /// Requests binary data (audio or an image) from `endpoint`, returning
+    /// once it starts to arrive. The server answers a failed request with a
+    /// Subsonic error instead of the data, which is told apart from the data
+    /// by its content type, so that an error is never mistaken for the data.
     ///
     /// # Errors
     ///
     /// Returns an error if the request fails, the server answers with an
     /// HTTP error status or a Subsonic error, or the response isn't binary
     /// data (e.g. an HTML page from a proxy in front of the server).
-    pub(crate) async fn request_binary(
+    pub(crate) async fn open_binary(
         &self,
         endpoint: &str,
         parameters: &[(&str, String)],
-    ) -> ClientResult<Vec<u8>> {
-        let (content_type, bytes) = self.fetch(endpoint, parameters).await?;
+    ) -> ClientResult<ByteStream> {
+        let (content_type, body) = self.send(endpoint, parameters).await?;
         match content_type {
-            ContentType::Json => Err(match Self::parse_response::<()>(&bytes) {
+            ContentType::Json => Err(match Self::parse_response::<()>(&body.read().await?) {
                 Err(error) => error,
                 Ok(()) => ClientError::UnexpectedContentType("application/json".to_string()),
             }),
             ContentType::Text(content_type) => {
                 Err(ClientError::UnexpectedContentType(content_type))
             }
-            ContentType::Binary => Ok(bytes),
+            ContentType::Binary => Ok(body),
         }
     }
 
@@ -77,13 +92,13 @@ impl Client {
         ClientError::HttpStatus(status)
     }
 
-    /// Requests `endpoint`, returning the response's content type and body,
-    /// or an error for an HTTP error status.
-    async fn fetch(
+    /// Requests `endpoint`, returning the response's content type and its
+    /// body, which is yet to arrive, or an error for an HTTP error status.
+    async fn send(
         &self,
         endpoint: &str,
         parameters: &[(&str, String)],
-    ) -> ClientResult<(ContentType, Vec<u8>)> {
+    ) -> ClientResult<(ContentType, ByteStream)> {
         let (salt, token) = self.generate_salt_and_token();
         let request = self
             .client
@@ -105,24 +120,22 @@ impl Client {
         tracing::debug!(target: PROFILE_TARGET, endpoint, id, "request sent");
         let sent_at = Instant::now();
         let response = request.send().await?;
-        let responded_at = Instant::now();
         let content_type = ContentType::of(&response);
         let status = response.status();
-        let bytes = response.bytes().await?;
-        tracing::debug!(
-            target: PROFILE_TARGET,
-            endpoint,
-            id,
-            status = status.as_u16(),
-            bytes = bytes.len(),
-            until_headers = ?responded_at - sent_at,
-            reading_body = ?responded_at.elapsed(),
-            "request finished"
-        );
+        let body = ByteStream {
+            endpoint: endpoint.to_string(),
+            id: id.map(str::to_string),
+            until_headers: sent_at.elapsed(),
+            responded_at: Instant::now(),
+            announced_len: response.content_length(),
+            received: 0,
+            response,
+        };
         if status.is_client_error() || status.is_server_error() {
+            let bytes = body.read().await?;
             return Err(Self::error_for_status(status, content_type, &bytes));
         }
-        Ok((content_type, bytes.into()))
+        Ok((content_type, body))
     }
 
     fn parse_response<T: DeserializeOwned>(bytes: &[u8]) -> ClientResult<T> {
@@ -158,6 +171,76 @@ impl Client {
         let token = token(&self.password, &salt);
 
         (salt, token)
+    }
+}
+
+/// The body of a response, which can be read as it arrives. Dropping it
+/// abandons the rest.
+pub struct ByteStream {
+    response: HttpResponse,
+    announced_len: Option<u64>,
+    received: u64,
+    // What the request's profiling is logged with once the body has arrived.
+    endpoint: String,
+    id: Option<String>,
+    until_headers: Duration,
+    responded_at: Instant,
+}
+
+impl ByteStream {
+    /// The length of the whole body in bytes, if the server announced it. It
+    /// can't for audio that it transcodes as it sends it.
+    pub fn announced_len(&self) -> Option<u64> {
+        self.announced_len
+    }
+
+    /// Waits for the next part of the body, or returns `None` if all of it
+    /// has arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the connection is lost, which includes the body
+    /// ending before its announced length.
+    pub async fn chunk(&mut self) -> ClientResult<Option<impl AsRef<[u8]> + use<>>> {
+        let chunk = self.response.chunk().await?;
+        match &chunk {
+            Some(chunk) => self.received += chunk.len() as u64,
+            None => tracing::debug!(
+                target: PROFILE_TARGET,
+                endpoint = self.endpoint,
+                id = self.id,
+                status = self.response.status().as_u16(),
+                bytes = self.received,
+                until_headers = ?self.until_headers,
+                reading_body = ?self.responded_at.elapsed(),
+                "request finished"
+            ),
+        }
+        Ok(chunk)
+    }
+
+    /// Waits for the rest of the body.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::chunk`] does.
+    pub async fn read(mut self) -> ClientResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            bytes.extend_from_slice(chunk.as_ref());
+        }
+        Ok(bytes)
+    }
+}
+
+/// Leaves out the response, as its URL carries the authentication token.
+impl std::fmt::Debug for ByteStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByteStream")
+            .field("endpoint", &self.endpoint)
+            .field("announced_len", &self.announced_len)
+            .field("received", &self.received)
+            .finish_non_exhaustive()
     }
 }
 

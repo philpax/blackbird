@@ -77,9 +77,29 @@ fn binary_data_is_returned_as_is() {
     server.respond_raw("download", "200 OK", "application/octet-stream", &[6]);
 
     let client = client(&server);
-    assert_eq!(block_on(client.stream("t", None, None)).unwrap(), [1, 2, 3]);
+    let stream = block_on(async { client.stream("t", None, None).await?.read().await });
+    assert_eq!(stream.unwrap(), [1, 2, 3]);
     assert_eq!(block_on(client.get_cover_art("c", None)).unwrap(), [4, 5]);
     assert_eq!(block_on(client.download("t")).unwrap(), [6]);
+}
+
+/// Audio can be read as it arrives, rather than once all of it has.
+#[test]
+fn a_stream_is_returned_before_all_of_it_has_arrived() {
+    let server = MockServer::spawn();
+    server.respond_stalling("stream", "audio/mpeg", &[1, 2, 3], 2);
+
+    block_on(async {
+        let mut stream = client(&server).stream("t", None, None).await.unwrap();
+        assert_eq!(stream.announced_len(), Some(3));
+        let mut received = vec![];
+        while received.len() < 2 {
+            received.extend_from_slice(stream.chunk().await.unwrap().unwrap().as_ref());
+        }
+        assert_eq!(received, [1, 2]);
+        // The URL of the response carries the authentication token.
+        assert!(!format!("{stream:?}").contains("t="));
+    });
 }
 
 /// Binary data that happens to parse as JSON is still binary data, as the

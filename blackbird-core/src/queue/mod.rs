@@ -88,12 +88,13 @@ impl TrackLoader {
     pub async fn load(self, track_id: TrackId) {
         tracing::debug!("Loading {track_id}");
         let format = self.tasks.transcode.then(|| TRANSCODE_FORMAT.to_string());
-        let response = self
-            .tasks
-            .client
-            .stream(track_id.0.as_str(), format, None)
-            .await
-            .map(Arc::from);
+        let response = async {
+            let client = &self.tasks.client;
+            let stream = client.stream(track_id.0.as_str(), format, None).await?;
+            stream.read().await
+        }
+        .await
+        .map(Arc::from);
         let succeeded = response.is_ok();
         let ended_at = Instant::now();
         let (outcome, lock_wait) = {
