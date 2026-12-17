@@ -4,11 +4,44 @@
 
 mod common;
 
+use std::io::Write as _;
+
 use blackbird_subsonic::{Client, ClientError};
 use blackbird_test_support::{MockServer, block_on, envelope, unreachable_base_url};
 use common::client;
+use flate2::{Compression, write::GzEncoder};
 
 const HTML_PAGE: &[u8] = b"<html><body>Bad Gateway</body></html>";
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn a_metadata_request_negotiates_and_decodes_gzip() {
+    let server = MockServer::spawn();
+    let body = envelope::ok(r#""song":{"id":"t","isDir":false,"title":"Track","playCount":12}"#);
+    server.respond_gzip("getSong", "application/json", &gzip(body.as_bytes()));
+
+    let song = block_on(client(&server).get_song("t")).unwrap();
+    assert_eq!(song.play_count, Some(12));
+}
+
+#[test]
+fn audio_streaming_preserves_the_uncompressed_content_length() {
+    let server = MockServer::spawn();
+    let audio = b"audio bytes";
+    server.respond_raw("stream", "200 OK", "audio/mpeg", audio);
+    server.respond_gzip("stream", "audio/mpeg", &gzip(audio));
+
+    block_on(async {
+        let stream = client(&server).stream("t", None, None).await.unwrap();
+        assert_eq!(stream.announced_len(), Some(audio.len() as u64));
+        assert_eq!(stream.read().await.unwrap(), audio);
+    });
+}
 
 /// A JSON endpoint behind a wrong base URL or a failing proxy reports the
 /// HTTP status, not a parse failure of the page it got.

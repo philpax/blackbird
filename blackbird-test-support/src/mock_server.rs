@@ -71,6 +71,7 @@ struct Reply {
     /// The status code and reason, e.g. `200 OK`.
     status: String,
     content_type: String,
+    gzip: bool,
     body: Vec<u8>,
     /// How much of the body is sent, if the connection stalls partway.
     stalls_after: Option<usize>,
@@ -83,6 +84,7 @@ impl Reply {
         Self {
             status: "200 OK".to_string(),
             content_type: "application/json".to_string(),
+            gzip: false,
             body: body.into_bytes(),
             stalls_after: None,
         }
@@ -159,6 +161,21 @@ impl MockServer {
             Reply {
                 status: status.to_string(),
                 content_type: content_type.to_string(),
+                gzip: false,
+                body: body.to_vec(),
+                stalls_after: None,
+            },
+        );
+    }
+
+    pub fn respond_gzip(&self, endpoint: &str, content_type: &str, body: &[u8]) {
+        self.push_route(
+            endpoint,
+            None,
+            Reply {
+                status: "200 OK".to_string(),
+                content_type: content_type.to_string(),
+                gzip: true,
                 body: body.to_vec(),
                 stalls_after: None,
             },
@@ -175,6 +192,7 @@ impl MockServer {
             Reply {
                 status: "200 OK".to_string(),
                 content_type: content_type.to_string(),
+                gzip: false,
                 body: body.to_vec(),
                 stalls_after: Some(sent),
             },
@@ -228,7 +246,7 @@ impl Drop for MockServer {
 }
 
 fn handle_connection(mut stream: TcpStream, shared: &Shared, behaviour: Behaviour) {
-    let Some(request) = read_request(&stream) else {
+    let Some((request, accepts_gzip)) = read_request(&stream) else {
         return;
     };
     shared.requests.lock().unwrap().push(request.clone());
@@ -246,6 +264,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared, behaviour: Behaviou
                 .rev()
                 .find(|route| {
                     route.endpoint == request.endpoint
+                        && (!route.reply.gzip || accepts_gzip)
                         && route
                             .required_param
                             .as_deref()
@@ -254,10 +273,15 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared, behaviour: Behaviou
                 .map(|route| route.reply.clone())
                 .unwrap_or_else(|| Reply::envelope(envelope::not_stubbed()));
             let head = format!(
-                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
                 reply.status,
                 reply.content_type,
-                reply.body.len()
+                reply.body.len(),
+                if reply.gzip {
+                    "Content-Encoding: gzip\r\n"
+                } else {
+                    ""
+                },
             );
             let _ = stream.write_all(head.as_bytes());
             let sent = reply.stalls_after.unwrap_or(reply.body.len());
@@ -272,7 +296,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared, behaviour: Behaviou
 
 /// Reads a request's line and headers. Client requests look like
 /// `GET /rest/<endpoint>?<query> HTTP/1.1`.
-fn read_request(stream: &TcpStream) -> Option<Request> {
+fn read_request(stream: &TcpStream) -> Option<(Request, bool)> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     reader.read_line(&mut request_line).ok()?;
@@ -287,14 +311,22 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
 
     // Drain the headers, so that the client doesn't see a reset connection
     // before it reads the response.
+    let mut accepts_gzip = false;
     let mut line = String::new();
     loop {
         line.clear();
         if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
             break;
         }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("accept-encoding")
+        {
+            accepts_gzip |= value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        }
     }
-    Some(request)
+    Some((request, accepts_gzip))
 }
 
 #[cfg(test)]

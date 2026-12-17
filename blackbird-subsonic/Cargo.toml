@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 md5 = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["gzip"] }
 
 rand = { workspace = true }
 serde = { workspace = true }
@@ -13,6 +13,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 blackbird-test-support = { path = "../blackbird-test-support" }
 
 [features]

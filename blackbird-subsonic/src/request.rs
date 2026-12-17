@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use rand::seq::IndexedRandom as _;
-use reqwest::{Response as HttpResponse, header::CONTENT_TYPE};
+use reqwest::{
+    Response as HttpResponse,
+    header::{ACCEPT_ENCODING, CONTENT_TYPE},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{Client, ClientError, ClientResult};
@@ -9,6 +12,11 @@ use crate::{Client, ClientError, ClientResult};
 /// The log target that the timing of each request is logged under, at the
 /// debug level. The credentials in the query string are left out.
 pub const PROFILE_TARGET: &str = "blackbird_subsonic::profile";
+
+enum ResponseFormat {
+    Json,
+    Binary,
+}
 
 impl Client {
     /// Make a request to the Subsonic API. `T` must contain a field corresponding to
@@ -26,7 +34,9 @@ impl Client {
         endpoint: &str,
         parameters: &[(&str, String)],
     ) -> ClientResult<T> {
-        let (content_type, body) = self.send(endpoint, parameters).await?;
+        let (content_type, body) = self
+            .send(endpoint, parameters, ResponseFormat::Json)
+            .await?;
         if let ContentType::Text(content_type) = content_type {
             return Err(ClientError::UnexpectedContentType(content_type));
         }
@@ -63,7 +73,9 @@ impl Client {
         endpoint: &str,
         parameters: &[(&str, String)],
     ) -> ClientResult<ByteStream> {
-        let (content_type, body) = self.send(endpoint, parameters).await?;
+        let (content_type, body) = self
+            .send(endpoint, parameters, ResponseFormat::Binary)
+            .await?;
         match content_type {
             ContentType::Json => Err(match Self::parse_response::<()>(&body.read().await?) {
                 Err(error) => error,
@@ -98,6 +110,7 @@ impl Client {
         &self,
         endpoint: &str,
         parameters: &[(&str, String)],
+        format: ResponseFormat,
     ) -> ClientResult<(ContentType, ByteStream)> {
         let (salt, token) = self.generate_salt_and_token();
         let request = self
@@ -112,6 +125,11 @@ impl Client {
                 ("s", salt),
             ])
             .query(parameters);
+
+        let request = match format {
+            ResponseFormat::Json => request,
+            ResponseFormat::Binary => request.header(ACCEPT_ENCODING, "identity"),
+        };
 
         let id = parameters
             .iter()

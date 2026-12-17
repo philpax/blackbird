@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
     "gif",
 ] }
+flate2 = "1"
 insta = "1"
 md5 = "0.7.0"
 proptest = "1"
