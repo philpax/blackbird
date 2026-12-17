@@ -134,6 +134,7 @@ impl Controls {
                         Some(souvlaki::MediaPosition(track_and_position.position)),
                     ))
                 }
+                PlaybackToLogicMessage::TrackBeganPlaying(_) => Ok(()),
                 PlaybackToLogicMessage::TrackEnded
                 | PlaybackToLogicMessage::FailedToPlayTrack(..)
                 | PlaybackToLogicMessage::FailedToQueueNextTrack(..)

@@ -31,6 +31,7 @@ use crate::{
     library_cache::LibraryCache,
     playback_thread::{PlaybackThread, PlaybackToLogicMessage, PlaybackToLogicTx},
     queue::LoadFailure,
+    scrobble::{PlayCountRefresh, PlayCountRefreshSchedule},
 };
 
 /// The name blackbird identifies itself to the server with.
@@ -48,6 +49,12 @@ pub(crate) enum Internal {
     LibraryLoadFailed(String),
     /// The library was replaced, which may have changed the queue.
     LibraryReplaced,
+    InitialFetchFinished,
+    PlayCountsChanged,
+    PlayCountRefreshFinished {
+        refresh: PlayCountRefresh,
+        succeeded: bool,
+    },
     /// The queue target failed to load, and should be skipped if it still is
     /// the target.
     LoadFailed(LoadFailure),
@@ -80,6 +87,7 @@ pub(crate) struct Session {
     pub library_cache: Option<LibraryCache>,
     pub lyrics_requests: InFlight<TrackId>,
     pub similar_requests: InFlight<TrackId>,
+    pub play_count_refresh: PlayCountRefreshSchedule,
 }
 
 impl Session {
@@ -108,6 +116,7 @@ impl Session {
             library_cache,
             lyrics_requests: InFlight::default(),
             similar_requests: InFlight::default(),
+            play_count_refresh: PlayCountRefreshSchedule::default(),
         }
     }
 }

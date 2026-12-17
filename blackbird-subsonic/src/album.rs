@@ -26,6 +26,9 @@ pub struct AlbumID3 {
     /// The number of times the album has been played.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[doc = "The last-played timestamp, in ISO 8601 format."]
+    pub played: Option<String>,
     /// When the album was added to the library, as an ISO 8601 timestamp.
     pub created: String,
     /// When the user starred the album, as an ISO 8601 timestamp. Absent if

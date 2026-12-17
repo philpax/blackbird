@@ -17,7 +17,7 @@ use std::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
         mpsc::{self, Receiver, Sender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod audio;
@@ -391,6 +391,15 @@ impl Logic {
                     self.session.library_load_error = Some(error);
                 }
                 Internal::LibraryReplaced => self.refresh_after_library_replaced(),
+                Internal::InitialFetchFinished => {
+                    self.session.play_count_refresh.ready(Instant::now())
+                }
+                Internal::PlayCountsChanged => {}
+                Internal::PlayCountRefreshFinished { refresh, succeeded } => {
+                    self.session
+                        .play_count_refresh
+                        .finished(refresh, succeeded, Instant::now());
+                }
                 Internal::LoadFailed(failure) => self.skip_failed_target(failure),
                 Internal::TrackCached => self.ensure_cache_window(),
             }
@@ -407,6 +416,8 @@ impl Logic {
             changed = true;
             self.handle(request);
         }
+
+        self.poll_play_counts();
 
         // Whether the next track can be staged only changes along with
         // something handled above; while playing, position updates arrive
@@ -447,6 +458,9 @@ impl Logic {
                     st.current_track_and_position = Some(track_and_position);
                 }
                 self.ensure_cache_window();
+            }
+            PlaybackToLogicMessage::TrackBeganPlaying(track_id) => {
+                self.refresh_playing_track_count(track_id);
             }
             PlaybackToLogicMessage::PositionChanged(track_and_position) => {
                 self.write_state().current_track_and_position = Some(track_and_position.clone());

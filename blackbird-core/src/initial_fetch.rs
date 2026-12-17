@@ -64,6 +64,7 @@ impl InitialFetch {
                 self.release_restore(restore);
             }
             self.report_unreachable(error, has_library);
+            self.notify_finished();
             return;
         }
         // Not needed for correctness, as a retired session's tasks leave the
@@ -83,13 +84,18 @@ impl InitialFetch {
             }
         };
 
-        let ((), (), result) = tokio::join!(
-            restore,
-            self.fetch_extensions(),
-            self.refresh_library(cached)
-        );
-        if let Err(error) = result {
-            self.report_failure(error, has_library);
+        let refresh = async {
+            if let Err(error) = self.refresh_library(cached).await {
+                self.report_failure(error, has_library);
+            }
+            self.notify_finished();
+        };
+        tokio::join!(restore, self.fetch_extensions(), refresh);
+    }
+
+    fn notify_finished(&self) {
+        if !self.tasks.is_retired() {
+            self.tasks.notify(Internal::InitialFetchFinished);
         }
     }
 
@@ -500,6 +506,42 @@ mod tests {
     }
 
     #[test]
+    fn polling_is_ready_while_extension_fetch_is_stalled() {
+        let dir = TestDir::new();
+        let server = library_server(&["t1", "t2"]);
+        server.respond_stalling("getOpenSubsonicExtensions", "application/json", b"{}", 1);
+        let h = harness(server.base_url(), &dir);
+
+        block_on(async {
+            let wait_for_finished = async {
+                while !h
+                    .events
+                    .try_iter()
+                    .any(|event| matches!(event, Internal::InitialFetchFinished))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = h.run.run(None) => panic!("startup completed despite the stalled request"),
+                result = tokio::time::timeout(Duration::from_secs(5), wait_for_finished) => {
+                    result.expect("the library refresh did not signal polling readiness");
+                }
+            }
+        });
+
+        assert_eq!(library_track_ids(&h.state), ["t1", "t2"]);
+        assert_eq!(h.populated_rx.try_iter().count(), 1);
+        assert!(
+            server
+                .hit_endpoints()
+                .iter()
+                .any(|e| e == "getOpenSubsonicExtensions")
+        );
+    }
+
+    #[test]
     fn cached_library_is_shown_when_the_server_is_unreachable() {
         let dir = TestDir::new();
         let server = library_server(&["t1", "t2"]);
@@ -516,6 +558,10 @@ mod tests {
             [LogicError::LibraryRefreshFailed { .. }]
         ));
         let events: Vec<Internal> = h.events.try_iter().collect();
+        assert!(matches!(
+            events.last(),
+            Some(Internal::InitialFetchFinished)
+        ));
         assert!(
             events
                 .iter()

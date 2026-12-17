@@ -117,6 +117,7 @@ pub(crate) type PlaybackToLogicTx = Sender<PlaybackToLogicMessage>;
 #[derive(Debug, Clone)]
 pub enum PlaybackToLogicMessage {
     TrackStarted(TrackAndPosition),
+    TrackBeganPlaying(TrackId),
     PlaybackStateChanged(PlaybackState),
     PositionChanged(TrackAndPosition),
     /// The track was seeked to the position. Positions reported before it

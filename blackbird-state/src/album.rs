@@ -42,6 +42,9 @@ pub struct Album {
     /// The number of times the album's tracks have been played, as reported
     /// by the server.
     pub play_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[doc = "The last-played timestamp reported by the server, if present."]
+    pub played: Option<SmolStr>,
 }
 impl From<bs::AlbumID3> for Album {
     fn from(album: bs::AlbumID3) -> Self {
@@ -61,6 +64,7 @@ impl From<bs::AlbumID3> for Album {
             starred: album.starred.is_some(),
             created: album.created.into(),
             play_count: album.play_count,
+            played: album.played.map(SmolStr::from),
         }
     }
 }
@@ -118,6 +122,7 @@ mod tests {
                 song_count: 1,
                 duration: 180,
                 play_count: None,
+                played: None,
                 created: "2024-01-01T00:00:00Z".into(),
                 starred: None,
                 year: None,

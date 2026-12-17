@@ -29,12 +29,14 @@ pub struct SearchState {
     pub query: TextInput,
     pub results: Vec<TrackId>,
     pub list: ListView,
+    generation: Option<bc::LibraryGeneration>,
 }
 
 impl SearchState {
     pub fn reset(&mut self) {
         self.query.clear();
         self.results.clear();
+        self.generation = None;
         self.list.reset();
     }
 
@@ -45,25 +47,36 @@ impl SearchState {
 
     pub fn update(&mut self, logic: &bc::Logic) {
         if self.query_is_searchable() {
-            self.results = logic.library().search(self.query.text());
+            let library = logic.library();
+            self.results = library.search(self.query.text());
+            self.generation = Some(library.generation());
         } else {
             self.results.clear();
+            self.generation = None;
         }
         self.list.reset();
     }
 
     /// Re-runs the search after the library changed, keeping the selected
     /// result selected if it is still among the results.
-    pub fn refresh(&mut self, logic: &bc::Logic) {
-        if !self.query_is_searchable() {
-            return;
+    pub fn refresh(&mut self, logic: &bc::Logic) -> bool {
+        let Some(generation) = self.generation else {
+            return false;
+        };
+        let library = logic.library();
+        let current_generation = library.generation();
+        if generation == current_generation {
+            return false;
         }
         let selected = self.results.get(self.list.selected()).cloned();
-        self.results = logic.library().search(self.query.text());
+        self.results = library.search(self.query.text());
+        drop(library);
+        self.generation = Some(current_generation);
         match selected.and_then(|selected| self.results.iter().position(|id| *id == selected)) {
             Some(index) => self.list.select(index, self.results.len()),
             None => self.list.clamp_selection(self.results.len()),
         }
+        true
     }
 }
 
@@ -181,26 +194,26 @@ mod tests {
     };
 
     #[test]
-    fn refresh_keeps_the_selected_result() {
-        // Reborrowed, so that the app's fields can be borrowed separately.
+    fn tick_refreshes_search_after_a_resort_and_keeps_the_selected_result() {
         let mut test_app = test_app();
         let app = &mut *test_app;
-        app.logic
-            .replace_library(raw_library(&[("A", &["a1", "a2", "a3"])]));
+        let a = TrackId("a1".into());
+        let b = TrackId("b1".into());
+        let mut raw = raw_library(&[("A", &["a1"]), ("B", &["b1"])]);
+        raw.tracks.get_mut(&b).unwrap().play_count = Some(2);
+        app.logic.replace_library(raw);
+        app.set_focus(FocusedPanel::Search);
         app.search.query = TextInput::new("track".into());
         app.search.update(&app.logic);
-        app.search.list.select(2, app.search.results.len());
-        assert_eq!(app.search.results[2], TrackId("a3".into()));
+        assert_eq!(app.search.results, [a.clone(), b.clone()]);
+        app.search.list.select(1, app.search.results.len());
+        assert!(!app.search.refresh(&app.logic));
 
-        // A track before the selected result is removed.
-        app.logic
-            .replace_library(raw_library(&[("A", &["a2", "a3"])]));
-        app.search.refresh(&app.logic);
-        assert_eq!(
-            app.search.results,
-            [TrackId("a2".into()), TrackId("a3".into())]
-        );
-        assert_eq!(app.search.list.selected(), 1);
+        app.logic.set_sort_order(bc::SortOrder::MostPlayed);
+        app.tick();
+        assert_eq!(app.search.results, [b, a]);
+        assert_eq!(app.search.list.selected(), 0);
+        assert!(!app.search.refresh(&app.logic));
     }
 
     /// The query is drawn on the view's first row, and a click on a result

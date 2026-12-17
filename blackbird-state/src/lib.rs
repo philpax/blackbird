@@ -64,7 +64,7 @@ mod track;
 pub use track::{Track, TrackId};
 
 mod sync;
-pub use sync::sync;
+pub use sync::{AlbumPlayStats, PlayCountChanges, fetch_changed_play_counts, sync};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -206,10 +206,6 @@ async fn fetch_raw(
     client: &bs::Client,
     on_tracks_fetched: impl Fn(u32, u32),
 ) -> bs::ClientResult<RawLibrary> {
-    // `sync` only checks the play counts of the tracks on albums whose own
-    // play count has changed. The albums are therefore fetched first: a play
-    // meanwhile may then be missing from the album's count, which makes the
-    // next sync check it, but never only from the track's.
     let albums = fetch_albums(client).await?;
     let (tracks, artist_sort_names) = futures::try_join!(
         fetch_all_tracks(client, on_tracks_fetched),
@@ -365,12 +361,45 @@ fn normalized_artist_sort_name(album: &Album, artists: &BTreeMap<ArtistId, SmolS
 
 const SEARCH_PAGE_SIZE: u32 = 10_000;
 
+#[doc = "Reads track play counts directly from the server with paged `search3` requests."]
+pub async fn fetch_track_play_counts(
+    client: &bs::Client,
+) -> bs::ClientResult<BTreeMap<TrackId, Option<u64>>> {
+    let mut counts = BTreeMap::new();
+    page_tracks(client, |songs, _| {
+        counts.extend(
+            songs
+                .into_iter()
+                .map(|song| (TrackId(song.id.into()), song.play_count)),
+        );
+    })
+    .await?;
+    Ok(counts)
+}
+
 /// Fetches all tracks from the server by paging through an empty `search3` query.
 async fn fetch_all_tracks(
     client: &bs::Client,
     on_tracks_fetched: impl Fn(u32, u32),
 ) -> bs::ClientResult<BTreeMap<TrackId, Track>> {
     let mut tracks = BTreeMap::new();
+    page_tracks(client, |songs, total| {
+        let count = songs.len() as u32;
+        tracks.extend(
+            songs
+                .into_iter()
+                .map(|s| (TrackId(s.id.as_str().into()), Track::from(s))),
+        );
+        on_tracks_fetched(count, total);
+    })
+    .await?;
+    Ok(tracks)
+}
+
+async fn page_tracks(
+    client: &bs::Client,
+    on_page: impl FnMut(Vec<bs::Child>, u32),
+) -> bs::ClientResult<()> {
     page_search3(
         client,
         |offset| bs::Search3Request {
@@ -381,18 +410,9 @@ async fn fetch_all_tracks(
             ..Default::default()
         },
         |response| response.song,
-        |songs, total| {
-            let count = songs.len() as u32;
-            tracks.extend(
-                songs
-                    .into_iter()
-                    .map(|s| (TrackId(s.id.as_str().into()), Track::from(s))),
-            );
-            on_tracks_fetched(count, total);
-        },
+        on_page,
     )
-    .await?;
-    Ok(tracks)
+    .await
 }
 
 /// Fetches the sort names of all artists from the server by paging through an

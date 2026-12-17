@@ -162,7 +162,7 @@ impl PlaybackController {
     ) -> Result<(), DecoderError> {
         let loaded = decode_track(track, &self.replaygain)?;
         let decoded_at = Instant::now();
-        let (track_id, position, event_tx, lock_wait) = {
+        let (track_id, lock_wait) = {
             let mut state = self.state.lock().unwrap();
             let lock_wait = decoded_at.elapsed();
             state.silence_channels = loaded.channels();
@@ -172,14 +172,27 @@ impl PlaybackController {
             state.next = None;
             // The rest of the previous track's frame.
             state.silent = true;
-            let (paused, seek) = match mode {
-                TrackLoadMode::Play => (false, None),
-                TrackLoadMode::Paused(pos) => (true, Some(pos)),
+            let (new_state, seek) = match mode {
+                TrackLoadMode::Play => (PlaybackState::Playing, None),
+                TrackLoadMode::Paused(pos) => (PlaybackState::Paused, Some(pos)),
             };
-            state.paused = paused;
+            state.paused = new_state == PlaybackState::Paused;
             state.seek_request = seek;
-            let position = seek.unwrap_or_default();
-            (track_id, position, state.event_tx.clone(), lock_wait)
+            let _ = state
+                .event_tx
+                .send(PlaybackToLogicMessage::TrackStarted(TrackAndPosition {
+                    track_id: track_id.clone(),
+                    position: seek.unwrap_or_default(),
+                }));
+            let _ = state
+                .event_tx
+                .send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
+            if new_state == PlaybackState::Playing {
+                let _ = state
+                    .event_tx
+                    .send(PlaybackToLogicMessage::TrackBeganPlaying(track_id.clone()));
+            }
+            (track_id, lock_wait)
         };
         tracing::debug!(
             target: PROFILE_TARGET,
@@ -188,15 +201,6 @@ impl PlaybackController {
             ?lock_wait,
             "track loaded"
         );
-        let _ = event_tx.send(PlaybackToLogicMessage::TrackStarted(TrackAndPosition {
-            track_id,
-            position,
-        }));
-        let new_state = match mode {
-            TrackLoadMode::Play => PlaybackState::Playing,
-            TrackLoadMode::Paused(_) => PlaybackState::Paused,
-        };
-        let _ = event_tx.send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
         Ok(())
     }
 
@@ -238,15 +242,21 @@ impl PlaybackController {
     }
 
     fn set_paused(&self, paused: bool) {
-        let (changed, new_state, event_tx) = {
-            let mut state = self.state.lock().unwrap();
-            let changed = state.paused != paused;
-            state.paused = paused;
-            let new_state = derive_state(state.current.is_some(), paused);
-            (changed, new_state, state.event_tx.clone())
-        };
-        if changed {
-            let _ = event_tx.send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
+        let mut state = self.state.lock().unwrap();
+        if state.paused == paused {
+            return;
+        }
+        state.paused = paused;
+        let new_state = derive_state(state.current.is_some(), paused);
+        let _ = state
+            .event_tx
+            .send(PlaybackToLogicMessage::PlaybackStateChanged(new_state));
+        if !paused && let Some(track) = &state.current {
+            let _ = state
+                .event_tx
+                .send(PlaybackToLogicMessage::TrackBeganPlaying(
+                    track.track_id.clone(),
+                ));
         }
     }
 
@@ -370,9 +380,12 @@ impl State {
             let _ = self
                 .event_tx
                 .send(PlaybackToLogicMessage::TrackStarted(TrackAndPosition {
-                    track_id,
+                    track_id: track_id.clone(),
                     position,
                 }));
+            let _ = self
+                .event_tx
+                .send(PlaybackToLogicMessage::TrackBeganPlaying(track_id));
         }
     }
 
@@ -718,6 +731,85 @@ mod tests {
             replaygain: None,
         };
         ctrl.load_track(track, mode).unwrap();
+    }
+
+    #[test]
+    fn play_load_emits_track_began_playing_once() {
+        let (wav, _) = stereo_wav(10);
+        let (event_tx, events) = std::sync::mpsc::channel();
+        let (ctrl, _src) =
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), event_tx);
+
+        load(&ctrl, &wav.as_slice().into(), TrackLoadMode::Play);
+        assert!(matches!(
+            events.try_iter().collect::<Vec<_>>().as_slice(),
+            [PlaybackToLogicMessage::TrackStarted(started),
+             PlaybackToLogicMessage::PlaybackStateChanged(PlaybackState::Playing),
+             PlaybackToLogicMessage::TrackBeganPlaying(track_id)]
+                if started.track_id == *track_id && *track_id == TrackId("t".into())
+        ));
+
+        ctrl.play();
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn restored_track_emits_track_began_playing_only_on_resume() {
+        let (wav, _) = stereo_wav(1000);
+        let (event_tx, events) = std::sync::mpsc::channel();
+        let (ctrl, _src) =
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), event_tx);
+        let position = Duration::from_millis(5);
+
+        load(
+            &ctrl,
+            &wav.as_slice().into(),
+            TrackLoadMode::Paused(position),
+        );
+        assert!(matches!(
+            events.try_iter().collect::<Vec<_>>().as_slice(),
+            [PlaybackToLogicMessage::TrackStarted(started),
+             PlaybackToLogicMessage::PlaybackStateChanged(PlaybackState::Paused)]
+                if started.position == position
+        ));
+
+        ctrl.play();
+        assert!(matches!(
+            events.try_iter().collect::<Vec<_>>().as_slice(),
+            [PlaybackToLogicMessage::PlaybackStateChanged(PlaybackState::Playing),
+             PlaybackToLogicMessage::TrackBeganPlaying(track_id)]
+                if *track_id == TrackId("t".into())
+        ));
+    }
+
+    #[test]
+    fn gapless_track_emits_track_began_playing_only_on_promotion() {
+        let (wav, samples) = stereo_wav(10);
+        let audio = wav.as_slice().into();
+        let (event_tx, events) = std::sync::mpsc::channel();
+        let (ctrl, mut src) =
+            PlaybackController::new(nz!(2), nz!(48000), AudioSettings::default(), event_tx);
+        load(&ctrl, &audio, TrackLoadMode::Play);
+        events.try_iter().for_each(drop);
+
+        let next_id = TrackId("next".into());
+        ctrl.append_next(TrackPlayback {
+            track_id: next_id.clone(),
+            audio,
+            replaygain: None,
+        })
+        .unwrap();
+        assert!(events.try_recv().is_err());
+
+        assert_eq!(audible(&mut src, samples.len()), samples);
+        assert!(events.try_recv().is_err());
+        assert_eq!(src.next(), Some(samples[0]));
+        assert!(matches!(
+            events.try_iter().collect::<Vec<_>>().as_slice(),
+            [PlaybackToLogicMessage::TrackStarted(started),
+             PlaybackToLogicMessage::TrackBeganPlaying(track_id)]
+                if started.track_id == next_id && *track_id == next_id
+        ));
     }
 
     /// Takes `len` samples from `src`, and returns those that aren't silence,

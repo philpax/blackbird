@@ -331,7 +331,6 @@ impl App {
 
         while let Ok(()) = self.channels.library_populated_rx.try_recv() {
             changed = true;
-            self.search.refresh(&self.logic);
 
             let ids: Vec<_> = self
                 .logic
@@ -347,6 +346,8 @@ impl App {
             changed = true;
             log_error(&error);
         }
+
+        changed |= self.search.refresh(&self.logic);
 
         // The library isn't shown until it has loaded.
         if self.logic.is_library_loaded() {

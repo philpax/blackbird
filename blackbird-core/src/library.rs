@@ -13,8 +13,8 @@ use std::{
 };
 
 use blackbird_state::{
-    Album, AlbumId, AlphabeticalOrder, BuiltLibrary, Group, Track, TrackId, YearOrder,
-    compare_years,
+    Album, AlbumId, AlbumPlayStats, AlphabeticalOrder, BuiltLibrary, Group, Track, TrackId,
+    YearOrder, compare_years,
 };
 use icu_normalizer::DecomposingNormalizer;
 use icu_properties::{CodePointMapData, props::CanonicalCombiningClass};
@@ -37,6 +37,16 @@ impl LibraryGeneration {
     /// A generation no library has had before. Generations are unique across
     /// libraries, so a replaced library can't repeat its predecessor's.
     fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, AtomicOrdering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PlayCountRead(u64);
+
+impl PlayCountRead {
+    pub(crate) fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, AtomicOrdering::Relaxed))
     }
@@ -100,7 +110,7 @@ pub struct Library {
     locally_starred_tracks: FxHashSet<TrackId>,
     /// Tracks whose play count was updated locally since the last library
     /// refresh began; see `locally_starred_tracks`.
-    locally_played_tracks: FxHashSet<TrackId>,
+    play_count_reads: FxHashMap<TrackId, PlayCountRead>,
     /// Albums whose starred status was changed locally since the last library
     /// refresh began; see `locally_starred_tracks`.
     locally_starred_albums: FxHashSet<AlbumId>,
@@ -241,7 +251,7 @@ impl Library {
     /// tracked so that [`Self::carry_over_from`] can carry them over.
     pub(crate) fn begin_refresh(&mut self) {
         self.locally_starred_tracks.clear();
-        self.locally_played_tracks.clear();
+        self.play_count_reads.clear();
         self.locally_starred_albums.clear();
     }
 
@@ -266,14 +276,14 @@ impl Library {
         }
 
         let mut play_counts_changed = false;
-        for track_id in &previous.locally_played_tracks {
+        for (track_id, &read) in &previous.play_count_reads {
             if let (Some(local), Some(track)) = (
                 previous.track_map.get(track_id),
                 self.track_map.get_mut(track_id),
-            ) && track.play_count != local.play_count
-            {
+            ) {
+                self.play_count_reads.insert(track_id.clone(), read);
+                play_counts_changed |= track.play_count != local.play_count;
                 track.play_count = local.play_count;
-                play_counts_changed = true;
             }
         }
 
@@ -329,12 +339,56 @@ impl Library {
         self.is_loaded = loaded;
     }
 
-    /// Replaces a single track's data, e.g. after re-fetching it to pick up a
-    /// new play count.
-    pub(crate) fn update_track(&mut self, track: Track) {
-        self.changed();
-        self.locally_played_tracks.insert(track.id.clone());
-        self.track_map.insert(track.id.clone(), track);
+    pub(crate) fn album_play_stats(&self) -> BTreeMap<AlbumId, AlbumPlayStats> {
+        self.albums
+            .iter()
+            .map(|(id, album)| (id.clone(), AlbumPlayStats::from(album)))
+            .collect()
+    }
+
+    pub(crate) fn apply_play_counts(
+        &mut self,
+        read: PlayCountRead,
+        counts: impl IntoIterator<Item = (TrackId, Option<u64>)>,
+        album_stats: Option<BTreeMap<AlbumId, AlbumPlayStats>>,
+    ) {
+        let mut changed = false;
+        let mut sort = false;
+        let mut conflicting_read = false;
+        for (id, count) in counts {
+            let Some(track) = self.track_map.get_mut(&id) else {
+                continue;
+            };
+            if self
+                .play_count_reads
+                .get(&id)
+                .is_some_and(|&last| last > read)
+            {
+                conflicting_read |= track.play_count != count;
+                continue;
+            }
+            if track.play_count != count {
+                changed = true;
+                sort |= track.play_count.unwrap_or(0) != count.unwrap_or(0)
+                    && self.track_populated_groups.contains_key(&id);
+                track.play_count = count;
+            }
+            self.play_count_reads.insert(id, read);
+        }
+        if !conflicting_read && let Some(stats) = album_stats {
+            for (id, stats) in stats {
+                if let Some(album) = self.albums.get_mut(&id) {
+                    changed |= album.play_count != stats.play_count || album.played != stats.played;
+                    album.play_count = stats.play_count;
+                    album.played = stats.played;
+                }
+            }
+        }
+        if sort && self.sort_order == SortOrder::MostPlayed {
+            self.sort();
+        } else if changed {
+            self.changed();
+        }
     }
 
     pub(crate) fn set_track_starred(&mut self, track_id: &TrackId, starred: bool) -> Option<bool> {
@@ -784,7 +838,7 @@ mod tests {
         assert_moved(&library, "starring an album");
         library.set_sort_order(SortOrder::NewestFirst);
         assert_moved(&library, "resorting");
-        library.update_track(track("t2", "a2"));
+        library.apply_play_counts(PlayCountRead::next(), [(tid("t2"), Some(1))], None);
         assert_moved(&library, "updating a track");
         library.set_loaded(true);
         assert_moved(&library, "finishing loading");
@@ -913,10 +967,7 @@ mod tests {
 
         library.begin_refresh();
         library.set_track_starred(&tid("t1"), true);
-        library.update_track(Track {
-            play_count: Some(5),
-            ..track("t2", "a2")
-        });
+        library.apply_play_counts(PlayCountRead::next(), [(tid("t2"), Some(5))], None);
         library.set_album_starred(&AlbumId("a2".into()), true);
 
         // The refresh read the server before the edits landed.
@@ -927,6 +978,54 @@ mod tests {
         assert!(library.albums[&AlbumId("a2".into())].starred);
         let group = &library.groups[library.album_to_group_index[&AlbumId("a2".into())]];
         assert!(group.starred);
+    }
+
+    #[test]
+    fn play_count_refresh_accepts_newer_server_values_without_overwriting_local_stars() {
+        let mut library = Library::new(SortOrder::MostPlayed);
+        library.replace(fetched(&[("a1", &["t1"]), ("a2", &["t2"])]), None);
+        library.set_track_starred(&tid("t2"), true);
+
+        let slow_poll = PlayCountRead::next();
+        let fresh_read = PlayCountRead::next();
+        library.apply_play_counts(fresh_read, [(tid("t2"), Some(5))], None);
+        assert_eq!(library.track_ids, vec![tid("t2"), tid("t1")]);
+        let generation = library.generation();
+        library.apply_play_counts(slow_poll, [(tid("t2"), Some(1))], None);
+        assert_eq!(library.generation(), generation);
+        assert_eq!(library.track(&tid("t2")).unwrap().play_count, Some(5));
+
+        library.apply_play_counts(PlayCountRead::next(), [(tid("t2"), Some(0))], None);
+        assert_eq!(library.track_ids, vec![tid("t1"), tid("t2")]);
+        let track = library.track(&tid("t2")).unwrap();
+        assert_eq!(track.play_count, Some(0));
+        assert!(track.starred);
+    }
+
+    #[test]
+    fn conflicting_track_read_keeps_the_album_baseline_for_the_next_poll() {
+        let mut library = Library::default();
+        library.replace(fetched(&[("a1", &["t1", "t2"])]), None);
+        let album = AlbumId("a1".into());
+        let baseline = library.album_play_stats();
+        let newer_stats = AlbumPlayStats {
+            play_count: Some(5),
+            ..Default::default()
+        };
+        let counts = || [(tid("t1"), Some(3)), (tid("t2"), Some(2))];
+        let stats = || Some(BTreeMap::from([(album.clone(), newer_stats.clone())]));
+
+        let poll = PlayCountRead::next();
+        library.apply_play_counts(PlayCountRead::next(), [(tid("t1"), Some(1))], None);
+        library.apply_play_counts(poll, counts(), stats());
+
+        assert_eq!(library.track(&tid("t1")).unwrap().play_count, Some(1));
+        assert_eq!(library.track(&tid("t2")).unwrap().play_count, Some(2));
+        assert_eq!(library.album_play_stats(), baseline);
+
+        library.apply_play_counts(PlayCountRead::next(), counts(), stats());
+        assert_eq!(library.track(&tid("t1")).unwrap().play_count, Some(3));
+        assert_eq!(library.album_play_stats()[&album], newer_stats);
     }
 
     #[test]

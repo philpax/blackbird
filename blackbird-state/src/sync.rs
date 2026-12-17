@@ -14,12 +14,65 @@ use smol_str::SmolStr;
 
 use crate::{Album, AlbumId, RawLibrary, TrackId, bs, fetch_albums, fetch_raw};
 
-/// How many albums can have been played since the last fetch before fetching
-/// the whole library is taken to be cheaper than fetching each of them.
-const MAX_PLAYED_ALBUMS: usize = 200;
+const MAX_CHANGED_ALBUMS: usize = 200;
+const MAX_ALBUMS_PER_POLL: usize = 32;
 
 /// How many albums are fetched at once.
 const CONCURRENT_ALBUM_REQUESTS: usize = 8;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[doc = "The play statistics reported for an album."]
+pub struct AlbumPlayStats {
+    #[doc = "The reported album play count."]
+    pub play_count: Option<u64>,
+    #[doc = "The reported last-played timestamp."]
+    pub played: Option<SmolStr>,
+}
+
+impl From<&Album> for AlbumPlayStats {
+    fn from(album: &Album) -> Self {
+        Self {
+            play_count: album.play_count,
+            played: album.played.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+#[doc = "The result of comparing the album listing with an earlier one."]
+pub struct PlayCountChanges {
+    #[doc = "The album play statistics to retain for the next comparison."]
+    pub album_stats: BTreeMap<AlbumId, AlbumPlayStats>,
+    #[doc = "The play counts reported for the tracks fetched in this comparison."]
+    pub track_counts: BTreeMap<TrackId, Option<u64>>,
+}
+
+#[doc = "Reads track counts for known albums whose reported play statistics changed."]
+pub async fn fetch_changed_play_counts(
+    client: &bs::Client,
+    previous: BTreeMap<AlbumId, AlbumPlayStats>,
+) -> bs::ClientResult<PlayCountChanges> {
+    let albums = fetch_albums(client).await?;
+    let mut changed = if has_album_play_signal(&albums) {
+        changed_album_ids(&albums, |id| previous.get(id).cloned())
+    } else {
+        Vec::new()
+    };
+    let mut album_stats: BTreeMap<_, _> = albums
+        .into_iter()
+        .map(|(id, album)| (id, AlbumPlayStats::from(&album)))
+        .collect();
+    if changed.len() > MAX_ALBUMS_PER_POLL {
+        for id in changed.drain(MAX_ALBUMS_PER_POLL..) {
+            album_stats.insert(id.clone(), previous[&id].clone());
+        }
+    }
+    let track_counts = fetch_album_track_play_counts(client, changed).await?;
+    Ok(PlayCountChanges {
+        album_stats,
+        track_counts,
+    })
+}
 
 /// Fetches the library from the server. If nothing but stars and play counts
 /// can have changed since `previous` was fetched, only those are fetched, and
@@ -81,40 +134,35 @@ async fn update(
         return Ok(None);
     }
 
-    let is_played = |play_count: Option<u64>| play_count.is_some_and(|count| count > 0);
-    if library.tracks.values().any(|t| is_played(t.play_count))
-        && !albums.values().any(|a| is_played(a.play_count))
+    if library
+        .tracks
+        .values()
+        .any(|t| t.play_count.is_some_and(|count| count > 0))
+        && !has_album_play_signal(&albums)
     {
-        tracing::info!("Fetching the whole library, as the server doesn't count plays of albums");
+        tracing::info!("Fetching the whole library, as the server provides no album play stats");
         return Ok(None);
     }
 
-    let played: Vec<String> = albums
-        .values()
-        .filter(|album| album.play_count != library.albums[&album.id].play_count)
-        .map(|album| album.id.0.to_string())
-        .collect();
-    if played.len() > MAX_PLAYED_ALBUMS {
+    let changed = changed_album_ids(&albums, |id| {
+        library.albums.get(id).map(AlbumPlayStats::from)
+    });
+    if changed.len() > MAX_CHANGED_ALBUMS {
         tracing::info!(
-            "Fetching the whole library, as {} albums have been played",
-            played.len()
+            "Fetching the whole library, as play stats changed for {} albums",
+            changed.len()
         );
         return Ok(None);
     }
     tracing::info!(
-        "Not scanned since the last fetch: updating {} played albums, and {} starred tracks",
-        played.len(),
+        "Not scanned since the last fetch: updating {} albums with changed play stats, and {} starred tracks",
+        changed.len(),
         starred.song.len()
     );
 
-    let mut fetched = stream::iter(played)
-        .map(|id| client.get_album_with_songs(id))
-        .buffer_unordered(CONCURRENT_ALBUM_REQUESTS);
-    while let Some(album) = fetched.try_next().await? {
-        for song in album.song {
-            if let Some(track) = library.tracks.get_mut(&TrackId(song.id.into())) {
-                track.play_count = song.play_count;
-            }
+    for (id, count) in fetch_album_track_play_counts(client, changed).await? {
+        if let Some(track) = library.tracks.get_mut(&id) {
+            track.play_count = count;
         }
     }
 
@@ -128,6 +176,48 @@ async fn update(
     }
     library.albums = albums;
     Ok(Some(library))
+}
+
+fn has_album_play_signal(albums: &BTreeMap<AlbumId, Album>) -> bool {
+    albums.values().any(|album| {
+        album.play_count.is_some_and(|count| count > 0)
+            || album
+                .played
+                .as_ref()
+                .is_some_and(|played| !played.trim().is_empty())
+    })
+}
+
+fn changed_album_ids(
+    albums: &BTreeMap<AlbumId, Album>,
+    previous: impl Fn(&AlbumId) -> Option<AlbumPlayStats>,
+) -> Vec<AlbumId> {
+    albums
+        .iter()
+        .filter_map(|(id, album)| {
+            let old = previous(id)?;
+            (old != AlbumPlayStats::from(album)).then(|| id.clone())
+        })
+        .collect()
+}
+
+async fn fetch_album_track_play_counts(
+    client: &bs::Client,
+    albums: Vec<AlbumId>,
+) -> bs::ClientResult<BTreeMap<TrackId, Option<u64>>> {
+    let mut counts = BTreeMap::new();
+    let mut fetched = stream::iter(albums)
+        .map(|id| client.get_album_with_songs(id.to_string()))
+        .buffer_unordered(CONCURRENT_ALBUM_REQUESTS);
+    while let Some(album) = fetched.try_next().await? {
+        counts.extend(
+            album
+                .song
+                .into_iter()
+                .map(|song| (TrackId(song.id.into()), song.play_count)),
+        );
+    }
+    Ok(counts)
 }
 
 /// Whether `a` and `b` are the same albums, with the same number of tracks of
@@ -145,6 +235,7 @@ mod tests {
     use blackbird_test_support::{MockServer, block_on};
 
     use super::*;
+    use crate::fetch_track_play_counts;
 
     /// An album as the server lists it: its ID, track count, and play count.
     type ListedAlbum = (&'static str, u32, u32);
@@ -153,14 +244,42 @@ mod tests {
         let albums: Vec<String> = albums
             .iter()
             .map(|(id, track_count, play_count)| {
-                format!(
-                    r#"{{"id":"{id}","name":"Album","songCount":{track_count},"duration":180,"created":"2024-01-01T00:00:00Z","playCount":{play_count}}}"#
-                )
+                listed_album(id, *track_count, Some(*play_count), None)
             })
             .collect();
+        respond_with_album_entries(server, &albums);
+    }
+
+    fn listed_album(
+        id: &str,
+        track_count: u32,
+        play_count: Option<u32>,
+        played: Option<&str>,
+    ) -> String {
+        let count =
+            play_count.map_or_else(String::new, |count| format!(r#", "playCount":{count}"#));
+        let played = played.map_or_else(String::new, |played| format!(r#", "played":"{played}""#));
+        format!(
+            r#"{{"id":"{id}","name":"Album","songCount":{track_count},"duration":180,"created":"2024-01-01T00:00:00Z"{count}{played}}}"#
+        )
+    }
+
+    fn respond_with_album_entries(server: &MockServer, albums: &[String]) {
         server.respond(
             "getAlbumList2",
             &format!(r#""albumList2":{{"album":[{}]}}"#, albums.join(",")),
+        );
+    }
+
+    fn respond_with_album(server: &MockServer, id: &str, songs: &[String]) {
+        server.respond_when(
+            "getAlbum",
+            &format!("id={id}"),
+            &format!(
+                r#""album":{{"id":"{id}","name":"Album","songCount":{},"duration":180,"created":"2024-01-01T00:00:00Z","song":[{}]}}"#,
+                songs.len(),
+                songs.join(",")
+            ),
         );
     }
 
@@ -199,9 +318,30 @@ mod tests {
         server
     }
 
+    fn client(server: &MockServer) -> bs::Client {
+        bs::Client::new(server.base_url(), "user", "password", "blackbird-test")
+    }
+
     fn sync_from(server: &MockServer, previous: Option<RawLibrary>) -> RawLibrary {
-        let client = bs::Client::new(server.base_url(), "user", "password", "blackbird-test");
-        block_on(sync(&client, previous, |_, _| {})).unwrap()
+        block_on(sync(&client(server), previous, |_, _| {})).unwrap()
+    }
+
+    fn album_stats(library: &RawLibrary) -> BTreeMap<AlbumId, AlbumPlayStats> {
+        library
+            .albums
+            .iter()
+            .map(|(id, album)| (id.clone(), AlbumPlayStats::from(album)))
+            .collect()
+    }
+
+    fn respond_with_normalized_albums(server: &MockServer, played: &str) {
+        respond_with_album_entries(
+            server,
+            &[
+                listed_album("a1", 2, Some(0), Some(played)),
+                listed_album("a2", 1, None, None),
+            ],
+        );
     }
 
     /// Whether `server` was asked for the whole library since the request at
@@ -222,14 +362,7 @@ mod tests {
         // "t2" was played, and "t3" starred.
         respond_with_albums(&server, &[("a1", 2, 2), ("a2", 1, 1)]);
         let songs = [song("t1", "a1", 1), song("t2", "a1", 1)];
-        server.respond_when(
-            "getAlbum",
-            "id=a1",
-            &format!(
-                r#""album":{{"id":"a1","name":"Album","songCount":2,"duration":180,"created":"2024-01-01T00:00:00Z","song":[{}]}}"#,
-                songs.join(",")
-            ),
-        );
+        respond_with_album(&server, "a1", &songs);
         let starred = song("t3", "a2", 1);
         server.respond(
             "getStarred2",
@@ -261,6 +394,191 @@ mod tests {
             .filter(|request| request.endpoint == "getAlbum")
             .collect();
         assert_eq!(albums.len(), 1);
+    }
+
+    #[test]
+    fn direct_track_counts_ignore_unchanged_album_counts_and_page_until_empty() {
+        let server = server();
+        let previous = sync_from(&server, None);
+        assert_eq!(previous.tracks[&TrackId("t2".into())].play_count, Some(0));
+        let start = server.requests().len();
+        server.respond_when(
+            "search3",
+            "songOffset=0",
+            &format!(r#""searchResult3":{{"song":[{}]}}"#, song("t2", "a1", 2)),
+        );
+        server.respond_when(
+            "search3",
+            "songOffset=1",
+            r#""searchResult3":{"song":[{"id":"t3","isDir":false,"title":"Track","albumId":"a2"}]}"#,
+        );
+
+        let counts = block_on(fetch_track_play_counts(&client(&server))).unwrap();
+
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                (TrackId("t2".into()), Some(2)),
+                (TrackId("t3".into()), None)
+            ])
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len() - start, 3);
+        for (offset, request) in requests[start..].iter().enumerate() {
+            assert_eq!(request.endpoint, "search3");
+            let params: Vec<_> = request.query.split('&').collect();
+            assert!(params.contains(&"artistCount=0"));
+            assert!(params.contains(&"albumCount=0"));
+            assert!(params.contains(&format!("songOffset={offset}").as_str()));
+        }
+    }
+
+    #[test]
+    fn startup_refreshes_an_album_with_an_unchanged_count_and_changed_played() {
+        let server = server();
+        respond_with_normalized_albums(&server, "2024-03-01T00:00:00Z");
+        let previous = sync_from(&server, None);
+        let start = server.hit_endpoints().len();
+        respond_with_normalized_albums(&server, "2024-04-01T00:00:00Z");
+        respond_with_album(&server, "a1", &[song("t1", "a1", 1), song("t2", "a1", 1)]);
+
+        let library = sync_from(&server, Some(previous));
+
+        assert_eq!(library.tracks[&TrackId("t2".into())].play_count, Some(1));
+        let album = &library.albums[&AlbumId("a1".into())];
+        assert_eq!(album.play_count, Some(0));
+        assert_eq!(album.played.as_deref(), Some("2024-04-01T00:00:00Z"));
+        assert!(!was_walked_since(&server, start));
+        assert_eq!(
+            server.hit_endpoints()[start..]
+                .iter()
+                .filter(|endpoint| *endpoint == "getAlbum")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn automatic_refresh_returns_changed_track_counts_and_a_new_album_baseline() {
+        let server = server();
+        respond_with_normalized_albums(&server, "2024-03-01T00:00:00Z");
+        let previous = album_stats(&sync_from(&server, None));
+        let start = server.hit_endpoints().len();
+        respond_with_album_entries(
+            &server,
+            &[
+                listed_album("a1", 2, Some(0), Some("2024-04-01T00:00:00Z")),
+                listed_album("a2", 1, None, None),
+                listed_album("a3", 1, Some(1), None),
+            ],
+        );
+        respond_with_album(&server, "a1", &[song("t1", "a1", 1), song("t2", "a1", 1)]);
+
+        let changes = block_on(fetch_changed_play_counts(&client(&server), previous)).unwrap();
+
+        assert_eq!(
+            changes.album_stats,
+            BTreeMap::from([
+                (
+                    AlbumId("a1".into()),
+                    AlbumPlayStats {
+                        play_count: Some(0),
+                        played: Some("2024-04-01T00:00:00Z".into()),
+                    }
+                ),
+                (AlbumId("a2".into()), AlbumPlayStats::default()),
+                (
+                    AlbumId("a3".into()),
+                    AlbumPlayStats {
+                        play_count: Some(1),
+                        played: None,
+                    }
+                ),
+            ])
+        );
+        assert_eq!(
+            changes.track_counts,
+            BTreeMap::from([
+                (TrackId("t1".into()), Some(1)),
+                (TrackId("t2".into()), Some(1)),
+            ])
+        );
+        assert_eq!(
+            server.hit_endpoints()[start..],
+            ["getAlbumList2", "getAlbum"]
+        );
+
+        let changes = block_on(fetch_changed_play_counts(
+            &client(&server),
+            changes.album_stats,
+        ))
+        .unwrap();
+        assert!(changes.track_counts.is_empty());
+        assert_eq!(
+            server.hit_endpoints()[start..],
+            ["getAlbumList2", "getAlbum", "getAlbumList2"]
+        );
+    }
+
+    #[test]
+    fn automatic_refresh_leaves_missing_album_signals_to_direct_reconciliation() {
+        let server = server();
+        let previous = album_stats(&sync_from(&server, None));
+        let start = server.hit_endpoints().len();
+        respond_with_album_entries(
+            &server,
+            &[
+                listed_album("a1", 2, Some(0), Some("")),
+                listed_album("a2", 1, None, None),
+            ],
+        );
+
+        let changes = block_on(fetch_changed_play_counts(&client(&server), previous)).unwrap();
+
+        assert!(changes.track_counts.is_empty());
+        assert_eq!(changes.album_stats.len(), 2);
+        assert_eq!(
+            changes.album_stats[&AlbumId("a1".into())].play_count,
+            Some(0)
+        );
+        assert_eq!(server.hit_endpoints()[start..], ["getAlbumList2"]);
+    }
+
+    #[test]
+    fn excess_changed_albums_are_deferred_to_the_next_poll_without_a_full_sweep() {
+        let server = MockServer::spawn();
+        let mut previous = BTreeMap::new();
+        let albums: Vec<_> = (0..=MAX_ALBUMS_PER_POLL)
+            .map(|index| {
+                let id = format!("a{index:03}");
+                previous.insert(
+                    AlbumId(id.as_str().into()),
+                    AlbumPlayStats {
+                        play_count: Some(1),
+                        played: None,
+                    },
+                );
+                respond_with_album(&server, &id, &[song(&format!("t{index}"), &id, 2)]);
+                listed_album(&id, 1, Some(2), None)
+            })
+            .collect();
+        respond_with_album_entries(&server, &albums);
+        let last_album = AlbumId(format!("a{MAX_ALBUMS_PER_POLL:03}").into());
+        let last_track = TrackId(format!("t{MAX_ALBUMS_PER_POLL}").into());
+
+        let first = block_on(fetch_changed_play_counts(&client(&server), previous)).unwrap();
+        assert_eq!(first.track_counts.len(), MAX_ALBUMS_PER_POLL);
+        assert_eq!(first.album_stats[&last_album].play_count, Some(1));
+        assert!(!first.track_counts.contains_key(&last_track));
+
+        let second = block_on(fetch_changed_play_counts(
+            &client(&server),
+            first.album_stats,
+        ))
+        .unwrap();
+        assert_eq!(second.track_counts, BTreeMap::from([(last_track, Some(2))]));
+        assert_eq!(second.album_stats[&last_album].play_count, Some(2));
+        assert!(!server.hit_endpoints().iter().any(|e| e == "search3"));
     }
 
     /// A star that was removed elsewhere is removed here too.
