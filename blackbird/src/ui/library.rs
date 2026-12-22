@@ -20,6 +20,7 @@ use ratatui::{
     widgets::{List, ListItem},
 };
 use smallvec::SmallVec;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{cover_art::CoverArtCache, keys::Action};
 
@@ -39,10 +40,26 @@ use super::{
 /// partly visible entries are drawn whole.
 const VISIBLE_BUFFER_LINES: usize = 5;
 
-/// The columns at the end of a heart's row that toggle its star when
-/// clicked: the heart, and the space before it, which makes it easier to
-/// hit.
-const HEART_HIT_WIDTH: u16 = 2;
+/// The width of the trail at the end of a heart's row: the space before the
+/// duration, the duration, the space before the heart, and the heart. The
+/// trail's columns are the heart's click target: a single glyph is too small
+/// to hit reliably, and a miss to the left of the trail plays the track
+/// instead of starring it.
+fn heart_trail_width(entry: &LibraryEntry) -> u16 {
+    trail_duration(entry).width() as u16 + 3
+}
+
+/// The duration string a heart's row shows in its trail, or the empty string
+/// if the entry has no duration.
+fn trail_duration(entry: &LibraryEntry) -> String {
+    match entry {
+        LibraryEntry::GroupHeader { duration, .. } => track_line::duration(*duration),
+        LibraryEntry::Track { duration, .. } => {
+            duration.map(track_line::duration).unwrap_or_default()
+        }
+        LibraryEntry::GroupSpacer { .. } | LibraryEntry::AlbumGap => String::new(),
+    }
+}
 
 /// Where the art of an album goes beside its entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +212,6 @@ fn render_library_entry<'a>(
             album,
             year,
             added,
-            duration,
             starred,
             ..
         } => {
@@ -231,7 +247,7 @@ fn render_library_entry<'a>(
                 lead,
                 segments,
                 trail: heart_trail(
-                    track_line::duration(*duration),
+                    trail_duration(entry),
                     colors.library.album_length,
                     *starred,
                     is_hovered,
@@ -250,7 +266,6 @@ fn render_library_entry<'a>(
             artist,
             track_number,
             disc_number,
-            duration,
             starred,
             play_count,
             ..
@@ -316,7 +331,7 @@ fn render_library_entry<'a>(
                 lead,
                 segments,
                 trail: heart_trail(
-                    duration.map(track_line::duration).unwrap_or_default(),
+                    trail_duration(entry),
                     colors.library.track_length,
                     *starred,
                     is_hovered,
@@ -594,7 +609,7 @@ impl LibraryState {
         }
         if entry.heart_line() == Some(line)
             && column < drawn.list_width
-            && column >= drawn.list_width.saturating_sub(HEART_HIT_WIDTH)
+            && column >= drawn.list_width.saturating_sub(heart_trail_width(entry))
         {
             return Some(Hit::Heart(index));
         }
@@ -1269,5 +1284,118 @@ mod tests {
             track_text(&entry, 30),
             "         1 Title        4:05 \u{2665}"
         );
+    }
+
+    /// The heart's click target is the whole trail it is drawn on — the
+    /// space, the duration, the space, and the heart — on a track's row and
+    /// on a header's album line: every column of the trail stars the entry,
+    /// and the column left of it plays.
+    #[test]
+    fn the_heart_hit_target_is_the_whole_trail_it_is_drawn_on() {
+        let mut test_app = test_app();
+        {
+            let app = &mut *test_app;
+            app.logic
+                .replace_library(raw_library(&[("A", &["a1", "a2"])]));
+            app.logic.toggle_track_starred(&TrackId("a1".into()));
+        }
+        let buffer = test_app.render(80, 24);
+        let drawn = test_app.library.drawn.expect("the library should be drawn");
+        let flat = test_app.library.flat();
+        let row_of = |index: usize| {
+            drawn.area.y + u16::try_from(flat.line_of(index) - drawn.top_line).unwrap()
+        };
+
+        let track = flat.find_track(&TrackId("a1".into())).unwrap();
+        let row = row_of(track);
+        let trail = " 3:00 \u{2665}";
+        let text: String = (drawn.area.x..drawn.area.x + drawn.list_width)
+            .map(|x| buffer[(x, row)].symbol())
+            .collect();
+        assert!(
+            text.ends_with(trail),
+            "the row should end with its trail: {text:?}"
+        );
+        let trail_start = drawn.list_width - trail.width() as u16;
+        for column in trail_start..drawn.list_width {
+            assert_eq!(
+                test_app.library.hit(drawn.area.x + column, row),
+                Some(Hit::Heart(track)),
+                "column {column} of the trail should be the heart's target"
+            );
+        }
+        assert_eq!(
+            test_app.library.hit(drawn.area.x + trail_start - 1, row),
+            Some(Hit::Entry {
+                index: track,
+                line: 0
+            }),
+            "the column left of the trail should play the track"
+        );
+
+        // The header's album line carries its heart too, on its own trail.
+        let album_line = row_of(0) + 1;
+        for column in trail_start..drawn.list_width {
+            assert_eq!(
+                test_app.library.hit(drawn.area.x + column, album_line),
+                Some(Hit::Heart(0)),
+                "column {column} of the album line's trail should be the heart's target"
+            );
+        }
+        assert_eq!(
+            test_app
+                .library
+                .hit(drawn.area.x + trail_start - 1, album_line),
+            Some(Hit::Entry { index: 0, line: 1 }),
+        );
+    }
+
+    /// A track without a duration shows a trail of its spaces and the heart,
+    /// and those columns are the heart's target.
+    #[test]
+    fn a_track_without_a_duration_still_has_heart_columns() {
+        let mut test_app = test_app();
+        {
+            let app = &mut *test_app;
+            let mut raw = raw_library(&[("A", &["a1"])]);
+            raw.tracks.get_mut(&TrackId("a1".into())).unwrap().duration = None;
+            app.logic.replace_library(raw);
+        }
+        test_app.render(80, 24);
+        let drawn = test_app.library.drawn.expect("the library should be drawn");
+        let flat = test_app.library.flat();
+        let track = flat.find_track(&TrackId("a1".into())).unwrap();
+        let row = drawn.area.y + u16::try_from(flat.line_of(track) - drawn.top_line).unwrap();
+        let trail_start = drawn.list_width - 3;
+        for column in trail_start..drawn.list_width {
+            assert_eq!(
+                test_app.library.hit(drawn.area.x + column, row),
+                Some(Hit::Heart(track)),
+            );
+        }
+        assert_eq!(
+            test_app.library.hit(drawn.area.x + trail_start - 1, row),
+            Some(Hit::Entry {
+                index: track,
+                line: 0
+            }),
+        );
+    }
+
+    /// The trail's width is its duration's, whatever the duration's format,
+    /// plus the two spaces and the heart around it.
+    #[test]
+    fn the_trail_width_covers_every_duration_format() {
+        let mut track = track_entry(None, None);
+        assert_eq!(heart_trail_width(&track), 7); // "4:05".
+        if let LibraryEntry::Track { duration, .. } = &mut track {
+            *duration = Some(3661);
+        }
+        assert_eq!(heart_trail_width(&track), 10); // "1:01:01".
+        if let LibraryEntry::Track { duration, .. } = &mut track {
+            *duration = None;
+        }
+        assert_eq!(heart_trail_width(&track), 3);
+        assert_eq!(heart_trail_width(&test_header("a")), 7); // "0:00".
     }
 }
