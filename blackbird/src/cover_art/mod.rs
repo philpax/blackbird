@@ -236,6 +236,25 @@ impl CoverArtCache {
             .demand(cover_art_id, Resolution::Library, CachePriority::Nearby);
     }
 
+    /// Records a demand for the playing track's art at library resolution.
+    /// The demand lasts until the next frame is drawn, so it is made on each
+    /// tick.
+    #[cfg(feature = "media-controls")]
+    pub fn demand_playing(&mut self, cover_art_id: Option<&CoverArtId>) {
+        self.inner
+            .demand(cover_art_id, Resolution::Library, CachePriority::Visible);
+    }
+
+    /// The encoded library-resolution art of `cover_art_id`, if it has
+    /// loaded.
+    #[cfg(feature = "media-controls")]
+    pub fn library_art(&self, cover_art_id: &CoverArtId) -> Option<&Arc<[u8]>> {
+        self.inner
+            .best_up_to(cover_art_id, Resolution::Library)
+            .filter(|art| art.resolution == Resolution::Library)
+            .map(|art| art.bytes)
+    }
+
     /// Returns the 4×4 thumbnail colour grid for LeftOfAlbum headers and the
     /// now-playing thumbnail. It always comes from the 16px low-res image,
     /// which is cheap enough to process synchronously.
@@ -791,5 +810,34 @@ mod tests {
         let (grid, loading) = cache.art_grid(Some(&id), 8, 8, Resolution::Library);
         assert!(!loading, "the failed compute must not be retried");
         assert_eq!(grid.colors, placeholder);
+    }
+
+    /// The media controls are given the playing track's cover only once it
+    /// has loaded at library resolution, not the thumbnail shown until then.
+    #[cfg(feature = "media-controls")]
+    #[test]
+    fn library_art_is_never_the_thumbnail() {
+        let server = MockServer::never_responding();
+        let (logic, _receivers) = Logic::new(LogicArgs::for_test(server.base_url()));
+        let dir = TestDir::new();
+        let cache_dir = cover_art_cache::create_disk_cache_dir(dir.to_path_buf()).unwrap();
+        let id = CoverArtId("playing".into());
+        fs::write(cache_dir.thumbnail_path(&id), red_png(16, 16)).unwrap();
+        let (mut cache, tx) = inline_cache(Some(cache_dir));
+
+        cache.demand_playing(Some(&id));
+        cache.update(&logic);
+        assert!(cache.inner.best_up_to(&id, Resolution::Library).is_some());
+        assert!(cache.library_art(&id).is_none());
+
+        let loaded = red_png(128, 128);
+        tx.send(CoverArt {
+            cover_art_id: id.clone(),
+            cover_art: Some(loaded.clone()),
+            requested_size: Some(cover_art_cache::LIBRARY_ART_SIZE),
+        })
+        .unwrap();
+        cache.update(&logic);
+        assert_eq!(cache.library_art(&id).unwrap()[..], loaded);
     }
 }

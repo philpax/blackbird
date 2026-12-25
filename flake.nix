@@ -13,22 +13,20 @@
       flake-utils,
     }:
     let
-      # blackbird's system dependencies (ALSA and D-Bus) are Linux-only, so we
-      # only expose outputs for Linux systems.
+      # blackbird's system dependency (ALSA) is Linux-only, so we only expose
+      # outputs for Linux systems.
       supportedSystems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
 
       # System libraries needed to both build and run the blackbird TUI client.
-      # Both are linked at build time, so the packaged binary finds them through
+      # They are linked at build time, so the packaged binary finds them through
       # its RPATH.
       systemDeps =
         pkgs: with pkgs; [
           alsa-lib.dev
           alsa-lib.out
-          dbus.dev
-          dbus.lib
         ];
 
       # Build the blackbird binary for a given nixpkgs instance. Factored out so
@@ -99,11 +97,13 @@
         # does not build the binary (bring your own Rust toolchain, e.g. via
         # rustup). Binaries built by that toolchain have no RPATH for the
         # system libraries, so the shell also puts them on LD_LIBRARY_PATH.
-        # clang and lld are the linker that .cargo/config.toml asks for.
+        # clang and lld are the linker that .cargo/config.toml asks for. The
+        # media controls' test starts a session bus of its own with dbus-daemon.
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
             pkg-config
             clang
+            dbus
             lld
           ];
           buildInputs = deps;

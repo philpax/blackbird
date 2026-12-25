@@ -9,8 +9,6 @@ mod logging;
 mod test_support;
 mod ui;
 
-#[cfg(feature = "media-controls")]
-use std::mem;
 #[cfg(unix)]
 use std::sync::{
     Arc,
@@ -67,8 +65,9 @@ fn main() -> anyhow::Result<()> {
     let mut media_controls = blackbird_client_shared::controls::Controls::new(
         logic.subscribe_to_playback_events(),
         logic.request_handle(),
+        paths::now_playing_cover_dir(),
     )
-    .map_err(|e| tracing::warn!("failed to initialize media controls: {e}"))
+    .map_err(|e| tracing::warn!("failed to {e}"))
     .ok();
 
     let mut app = App::new(
@@ -102,11 +101,6 @@ fn main() -> anyhow::Result<()> {
     app.save();
 
     drop(app);
-
-    // The controls' cleanup can block when the GLib main context is not
-    // being iterated, so the process exit cleans them up instead.
-    #[cfg(feature = "media-controls")]
-    mem::forget(media_controls);
 
     result
 }
@@ -354,7 +348,7 @@ fn run_app(
             }
             #[cfg(feature = "media-controls")]
             if let Some(mc) = media_controls.as_mut() {
-                mc.update(&app.logic);
+                mc.update(&app.logic, app.config.style(), app.playing_cover());
             }
             last_tick = Instant::now();
         }

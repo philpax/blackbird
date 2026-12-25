@@ -23,7 +23,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libdbus-1-dev lld
+          sudo apt-get install -y pkg-config libasound2-dev dbus lld
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -49,6 +49,12 @@ jobs:
 
       - name: Run tests (all features)
         run: cargo test --workspace
+
+      # The tests that need the system's media controls skip themselves where
+      # there are none, and only say so in their output.
+      - name: Show whether the media controls tests were skipped (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test -p blackbird-media-controls --lib -- --show-output
 
       - name: Run tests (no default features)
         run: cargo test --workspace --no-default-features
