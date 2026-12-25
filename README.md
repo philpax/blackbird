@@ -25,7 +25,7 @@ cargo build --release
 cargo run --release
 ```
 
-On Linux, it needs the ALSA and D-Bus development libraries, and on x86_64 the build links with clang and lld. The `flake.nix` provides these: run `nix develop` to get a shell with them. The flake can also build and run `blackbird` directly with `nix build .#blackbird` and `nix run .`, and exposes `overlays.default` for use in a wider Nix configuration.
+On Linux, it needs the ALSA development libraries, and on x86_64 the build links with clang and lld. The `flake.nix` provides these: run `nix develop` to get a shell with them. The flake can also build and run `blackbird` directly with `nix build .#blackbird` and `nix run .`, and exposes `overlays.default` for use in a wider Nix configuration.
 
 ## Connecting to a server
 

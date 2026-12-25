@@ -39,14 +39,14 @@
 
 ## Development environment
 
-A `flake.nix` is provided for Linux development. Use `nix develop` to get a shell with all required system dependencies (ALSA and D-Bus). The shell intentionally does not build the binary, so bring your own Rust toolchain (e.g. via rustup). The `--all-features` checks below require these dependencies, so run them inside `nix develop`:
+A `flake.nix` is provided for Linux development. Use `nix develop` to get a shell with all required system dependencies (ALSA, and a `dbus-daemon` for the test of the media controls, which is skipped without one). The shell intentionally does not build the binary, so bring your own Rust toolchain (e.g. via rustup). The `--all-features` checks below require these dependencies, so run them inside `nix develop`:
 
 ```sh
 nix develop --command cargo clippy --workspace --all-targets --all-features -- -D warnings
 nix develop --command cargo test --workspace
 ```
 
-The `--no-default-features` checks do not require ALSA or D-Bus and can be run outside of `nix develop`, but on x86_64 Linux they still need clang and lld installed, as `.cargo/config.toml` links with them.
+The `--no-default-features` checks do not require ALSA and can be run outside of `nix develop`, but on x86_64 Linux they still need clang and lld installed, as `.cargo/config.toml` links with them.
 
 The flake also exposes the binary itself: `nix build .#blackbird` builds it, `nix run .` runs it, and `overlays.default` lets you include blackbird in a wider Nix configuration.
 
