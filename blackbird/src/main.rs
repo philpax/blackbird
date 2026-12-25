@@ -67,8 +67,9 @@ fn main() -> anyhow::Result<()> {
     let mut media_controls = blackbird_client_shared::controls::Controls::new(
         logic.subscribe_to_playback_events(),
         logic.request_handle(),
+        paths::now_playing_cover_dir(),
     )
-    .map_err(|e| tracing::warn!("failed to initialize media controls: {e}"))
+    .map_err(|e| tracing::warn!("failed to {e}"))
     .ok();
 
     let mut app = App::new(
@@ -354,7 +355,7 @@ fn run_app(
             }
             #[cfg(feature = "media-controls")]
             if let Some(mc) = media_controls.as_mut() {
-                mc.update(&app.logic);
+                mc.update(&app.logic, app.config.style(), app.playing_cover());
             }
             last_tick = Instant::now();
         }

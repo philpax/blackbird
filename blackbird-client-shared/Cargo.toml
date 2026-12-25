@@ -4,21 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-media-controls = ["dep:souvlaki", "dep:windows"]
+media-controls = ["dep:blackbird-media-controls"]
 # Exposes `ThreadPool::inline`, for frontends' tests.
 test-support = []
 
 [dependencies]
 blackbird-core = { path = "../blackbird-core", default-features = false }
+blackbird-media-controls = { path = "../blackbird-media-controls", optional = true }
 blackbird-shared = { path = "../blackbird-shared" }
 
 image = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
-souvlaki = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, optional = true }
 
 [dev-dependencies]
 blackbird-test-support = { path = "../blackbird-test-support" }

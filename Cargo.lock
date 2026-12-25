@@ -244,14 +244,13 @@ name = "blackbird-client-shared"
 version = "0.1.0"
 dependencies = [
  "blackbird-core",
+ "blackbird-media-controls",
  "blackbird-shared",
  "blackbird-test-support",
  "image",
  "serde",
- "souvlaki",
  "toml",
  "tracing",
- "windows 0.62.2",
 ]
 
 [[package]]

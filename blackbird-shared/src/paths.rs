@@ -45,6 +45,12 @@ pub fn album_art_cache_dir() -> PathBuf {
     cache_dir().join("album-art-cache")
 }
 
+/// The directory of the playing track's cover, for programs that show what is
+/// playing.
+pub fn now_playing_cover_dir() -> PathBuf {
+    cache_dir().join("now-playing")
+}
+
 /// The directory in `root` for what is cached from the server at
 /// `base_url`, for data that the server's ids name, which another server's
 /// same ids may not. Named after a stable hash of the URL, so that the name

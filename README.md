@@ -55,7 +55,7 @@ transcode = false
 | Cache (library and album art) | `~/.cache/blackbird/` | `%LOCALAPPDATA%/philpax/blackbird/cache/` |
 | Data (logs) | `~/.local/share/blackbird/` | `%APPDATA%/philpax/blackbird/data/` |
 
-The cache directory holds `library/`, the library cache with one file per server and user, and `album-art-cache/`, low-resolution album art thumbnails with one subdirectory per server named after a hash of its base URL. Either can be deleted at any time; it is fetched again from the server.
+The cache directory holds `library/`, the library cache with one file per server and user, and `album-art-cache/`, low-resolution album art thumbnails with one subdirectory per server named after a hash of its base URL. `now-playing/` holds the covers of the last few tracks played, for programs that show what is playing. Any of them can be deleted at any time; they are fetched again from the server.
 
 The client writes its log to the data directory as `blackbird.log`, which is replaced each time it starts. A build with the `profiling` feature (`cargo run --release --features profiling`) also writes the timing of each track load and server request there, as `blackbird-profile.log`.
 
