@@ -3,6 +3,7 @@ members = [
     "blackbird",
     "blackbird-client-shared",
     "blackbird-core",
+    "blackbird-media-controls",
     "blackbird-shared",
     "blackbird-spotcheck",
     "blackbird-state",
@@ -29,6 +30,7 @@ image = { version = "0.25", default-features = false, features = [
 flate2 = "1"
 insta = "1"
 md5 = "0.7.0"
+mpris-server = "0.11.0"
 proptest = "1"
 rand = "0.9.0"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
