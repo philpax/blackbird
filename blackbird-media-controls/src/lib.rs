@@ -3,7 +3,8 @@
 //!
 //! [`MediaControls`] has the same interface on every platform. Each platform
 //! shows as much of the [`Metadata`] as it has a place for: MPRIS on Linux
-//! takes all of it, and platforms without an implementation ignore it.
+//! takes all of it, SMTC on Windows takes what it can display, and platforms
+//! without an implementation ignore it.
 //!
 //! The metadata is always given whole. A field that is missing is missing
 //! from the display too, rather than left over from the track before.
@@ -11,6 +12,8 @@
 use std::{collections::BTreeMap, error, fmt, path::PathBuf, time::Duration};
 
 mod platform;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+mod playback;
 
 /// How the application introduces itself to the system.
 #[derive(Debug, Clone, PartialEq, Eq)]

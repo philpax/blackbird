@@ -28,6 +28,7 @@ use mpris_server::{
 
 use crate::{
     Command, Config, CustomValue, Error, Metadata, OnCommand, PlaybackStatus, PositionChange,
+    playback::Playback,
 };
 
 /// How long the bus has to accept the application before it goes without
@@ -81,14 +82,18 @@ impl MediaControls {
     }
 
     pub fn set_status(&mut self, status: PlaybackStatus) {
-        lock(&self.state).set_status(status, Instant::now());
+        lock(&self.state)
+            .playback
+            .set_status(status, Instant::now());
         self.notify(Notice::Changed(vec![Property::PlaybackStatus(
             mpris_status(status),
         )]));
     }
 
     pub fn set_position(&mut self, position: Duration, change: PositionChange) {
-        lock(&self.state).set_position(position, Instant::now());
+        lock(&self.state)
+            .playback
+            .set_position(position, Instant::now());
         if change == PositionChange::Seeked {
             self.notify(Notice::Seeked(time(position)));
         }
@@ -151,58 +156,20 @@ async fn start(config: &Config, player: Player) -> zbus::Result<Server<Player>> 
 /// What the bus can ask about.
 struct State {
     track: Option<Metadata>,
-    status: PlaybackStatus,
-    /// The position as of `position_at`, from which it advances while
-    /// playing.
-    position: Duration,
-    position_at: Instant,
+    playback: Playback,
 }
 
 impl State {
     fn new(now: Instant) -> Self {
         Self {
             track: None,
-            status: PlaybackStatus::Stopped,
-            position: Duration::ZERO,
-            position_at: now,
+            playback: Playback::new(now),
         }
     }
 
-    /// Replaces the track. A different track starts from its beginning, until
-    /// its position is set.
     fn set_track(&mut self, track: Option<Metadata>, now: Instant) {
-        let id = |track: &Option<Metadata>| track.as_ref().map(|t| t.track_id.clone());
-        if id(&track) != id(&self.track) {
-            self.set_position(Duration::ZERO, now);
-        }
+        self.playback.set_track(track.as_ref(), now);
         self.track = track;
-    }
-
-    fn set_status(&mut self, status: PlaybackStatus, now: Instant) {
-        let position = match status {
-            PlaybackStatus::Stopped => Duration::ZERO,
-            PlaybackStatus::Playing | PlaybackStatus::Paused => self.position(now),
-        };
-        self.set_position(position, now);
-        self.status = status;
-    }
-
-    fn set_position(&mut self, position: Duration, now: Instant) {
-        self.position = position;
-        self.position_at = now;
-    }
-
-    fn position(&self, now: Instant) -> Duration {
-        let position = match self.status {
-            PlaybackStatus::Playing => {
-                self.position + now.saturating_duration_since(self.position_at)
-            }
-            PlaybackStatus::Paused | PlaybackStatus::Stopped => self.position,
-        };
-        match self.track.as_ref().and_then(|track| track.duration) {
-            Some(duration) => position.min(duration),
-            None => position,
-        }
     }
 
     fn metadata(&self) -> MprisMetadata {
@@ -425,7 +392,7 @@ impl PlayerInterface for Player {
     }
 
     async fn playback_status(&self) -> fdo::Result<MprisStatus> {
-        Ok(mpris_status(lock(&self.state).status))
+        Ok(mpris_status(lock(&self.state).playback.status()))
     }
 
     async fn loop_status(&self) -> fdo::Result<LoopStatus> {
@@ -465,7 +432,7 @@ impl PlayerInterface for Player {
     }
 
     async fn position(&self) -> fdo::Result<Time> {
-        Ok(time(lock(&self.state).position(Instant::now())))
+        Ok(time(lock(&self.state).playback.position(Instant::now())))
     }
 
     async fn minimum_rate(&self) -> fdo::Result<PlaybackRate> {
@@ -519,54 +486,10 @@ mod tests {
         }
     }
 
-    fn playing(id: &str, now: Instant) -> State {
-        let mut state = State::new(now);
-        state.set_track(Some(track(id)), now);
-        state.set_status(PlaybackStatus::Playing, now);
-        state
-    }
-
-    #[test]
-    fn position_advances_only_while_playing() {
-        let start = Instant::now();
-        let mut state = playing("a", start);
-        state.set_position(10 * SECOND, start);
-        assert_eq!(state.position(start + 5 * SECOND), 15 * SECOND);
-
-        state.set_status(PlaybackStatus::Paused, start + 5 * SECOND);
-        assert_eq!(state.position(start + 50 * SECOND), 15 * SECOND);
-
-        state.set_status(PlaybackStatus::Playing, start + 50 * SECOND);
-        assert_eq!(state.position(start + 51 * SECOND), 16 * SECOND);
-    }
-
-    #[test]
-    fn position_stops_at_the_end_of_the_track() {
-        let start = Instant::now();
-        let state = playing("a", start);
-        assert_eq!(state.position(start + 500 * SECOND), 100 * SECOND);
-    }
-
-    #[test]
-    fn position_restarts_with_another_track_but_not_with_new_metadata() {
-        let start = Instant::now();
-        let mut state = playing("a", start);
-        state.set_position(10 * SECOND, start);
-
-        let starred = Metadata {
-            user_rating: Some(1.0),
-            ..track("a")
-        };
-        state.set_track(Some(starred), start);
-        assert_eq!(state.position(start), 10 * SECOND);
-
-        state.set_track(Some(track("b")), start);
-        assert_eq!(state.position(start), Duration::ZERO);
-    }
-
     #[test]
     fn requests_to_seek_must_name_the_track_and_a_position_in_it() {
-        let state = playing("a", Instant::now());
+        let mut state = State::new(Instant::now());
+        state.set_track(Some(track("a")), Instant::now());
         let target = |id, seconds| state.seek_target(&track_path(id), Time::from_secs(seconds));
         assert_eq!(target("a", 30), Some(30 * SECOND));
         assert_eq!(target("b", 30), None);

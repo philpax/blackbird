@@ -10,9 +10,6 @@ tracing = { workspace = true }
 futures = { workspace = true }
 mpris-server = { workspace = true }
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-souvlaki = { workspace = true }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true }
 

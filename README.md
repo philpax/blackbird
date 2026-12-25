@@ -27,6 +27,8 @@ cargo run --release
 
 On Linux, it needs the ALSA development libraries, and on x86_64 the build links with clang and lld. The `flake.nix` provides these: run `nix develop` to get a shell with them. The flake can also build and run `blackbird` directly with `nix build .#blackbird` and `nix run .`, and exposes `overlays.default` for use in a wider Nix configuration.
 
+Media keys and the system's now-playing display work on Linux (MPRIS) and Windows (SMTC). There is no support for them on macOS yet; `blackbird-media-controls` is where it would go.
+
 ## Connecting to a server
 
 `blackbird` reads the server to connect to from the `[server]` section of `config.toml` (see below for where that lives):

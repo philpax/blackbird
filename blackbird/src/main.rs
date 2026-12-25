@@ -9,8 +9,6 @@ mod logging;
 mod test_support;
 mod ui;
 
-#[cfg(feature = "media-controls")]
-use std::mem;
 #[cfg(unix)]
 use std::sync::{
     Arc,
@@ -103,11 +101,6 @@ fn main() -> anyhow::Result<()> {
     app.save();
 
     drop(app);
-
-    // The controls' cleanup can block when the GLib main context is not
-    // being iterated, so the process exit cleans them up instead.
-    #[cfg(feature = "media-controls")]
-    mem::forget(media_controls);
 
     result
 }

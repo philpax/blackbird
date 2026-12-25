@@ -7,13 +7,16 @@ mod linux;
 pub(crate) use linux::MediaControls;
 
 #[cfg(target_os = "windows")]
-mod hidden_window;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-mod souvlaki;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-pub(crate) use self::souvlaki::MediaControls;
+mod windows;
+#[cfg(target_os = "windows")]
+pub(crate) use self::windows::MediaControls;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+// The part of it that isn't specific to Windows is tested everywhere.
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/plan.rs"]
+mod windows_plan;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod unsupported;
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(crate) use unsupported::MediaControls;
