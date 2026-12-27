@@ -1,222 +1,279 @@
-//! Media controls (MPRIS on Linux, SMTC on Windows) for global playback keys
-//! and the system's now-playing display.
+//! Blackbird's side of the system's media controls: global playback keys, and
+//! the system's now-playing display.
 //!
-//! The controls forward media keys to [`Logic`] as transport requests and
-//! mirror playback events back to the system. Windows SMTC needs a window to
-//! attach to; [`Controls::new`] creates a hidden one for frontends that have
-//! no native window of their own, while [`Controls::with_hwnd`] attaches to an
-//! existing window.
+//! The controls forward the system's commands to [`Logic`] as transport
+//! requests. What the system shows is derived from the `Logic` on each
+//! [`Controls::update`], and sent when it differs from what was sent last, so
+//! anything that changes about the playing track (a star, a play count, a
+//! cover that has loaded, or a colour) reaches the system by itself.
+
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+
 use blackbird_core::{
     Logic, LogicRequestHandle, LogicRequestMessage, PlaybackState, PlaybackToLogicMessage,
     PlaybackToLogicRx, TrackDisplayDetails,
 };
-use souvlaki::{
-    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig, SeekDirection,
+use blackbird_media_controls::{
+    Command, Config, CustomValue, Error, MediaControls, Metadata, PlaybackStatus, PositionChange,
 };
 
-use crate::SEEK_STEP_SECS;
+use crate::{
+    cover_file::{Cover, CoverFile},
+    style::{Hsv, Style, hsv_to_rgb, string_to_hsv},
+};
 
 pub struct Controls {
     controls: MediaControls,
     playback_to_logic_rx: PlaybackToLogicRx,
-    /// The last playback state reported, which a position change is
-    /// reported under: a seek while paused stays paused.
-    state: PlaybackState,
+    cover_file: CoverFile,
+    /// What the system was last given.
+    metadata: Option<Metadata>,
+    status: PlaybackStatus,
 }
 
 impl Controls {
-    /// Creates the controls for a frontend without a native window. On
-    /// Windows this creates a hidden window for SMTC to attach to, as console
-    /// windows don't support SMTC.
+    /// Registers with the system. The playing track's cover is kept in
+    /// `cover_dir`, for the system to read.
     pub fn new(
         playback_to_logic_rx: PlaybackToLogicRx,
         logic_request: LogicRequestHandle,
-    ) -> Result<Self, souvlaki::Error> {
-        #[cfg(target_os = "windows")]
-        let hwnd = create_hidden_window();
-        #[cfg(not(target_os = "windows"))]
-        let hwnd = None;
-        Self::with_hwnd(hwnd, playback_to_logic_rx, logic_request)
-    }
-
-    /// Creates the controls attached to the window `hwnd`, which SMTC requires
-    /// on Windows and other platforms ignore.
-    pub fn with_hwnd(
-        hwnd: Option<*mut std::ffi::c_void>,
-        playback_to_logic_rx: PlaybackToLogicRx,
-        logic_request: LogicRequestHandle,
-    ) -> Result<Self, souvlaki::Error> {
-        let mut controls = MediaControls::new(PlatformConfig {
-            dbus_name: "blackbird",
+        cover_dir: PathBuf,
+    ) -> Result<Self, Error> {
+        let config = Config {
+            name: "blackbird",
             display_name: "Blackbird Music Player",
-            hwnd,
+        };
+        let controls = MediaControls::new(config, move |command| {
+            logic_request.send(request(command));
         })?;
-
-        controls.attach(move |event: MediaControlEvent| match event {
-            MediaControlEvent::Play => {
-                logic_request.send(LogicRequestMessage::PlayCurrent);
-            }
-            MediaControlEvent::Pause => {
-                logic_request.send(LogicRequestMessage::PauseCurrent);
-            }
-            MediaControlEvent::Toggle => {
-                logic_request.send(LogicRequestMessage::ToggleCurrent);
-            }
-            MediaControlEvent::Next => {
-                logic_request.send(LogicRequestMessage::Next);
-            }
-            MediaControlEvent::Previous => {
-                logic_request.send(LogicRequestMessage::Previous);
-            }
-            MediaControlEvent::Stop => {
-                logic_request.send(LogicRequestMessage::StopCurrent);
-            }
-            MediaControlEvent::Seek(direction) => {
-                logic_request.send(LogicRequestMessage::SeekBy {
-                    seconds: SEEK_STEP_SECS * seek_direction_to_sign(direction),
-                });
-            }
-            MediaControlEvent::SeekBy(direction, duration) => {
-                logic_request.send(LogicRequestMessage::SeekBy {
-                    seconds: duration.as_secs().cast_signed() * seek_direction_to_sign(direction),
-                });
-            }
-            MediaControlEvent::SetPosition(position) => {
-                logic_request.send(LogicRequestMessage::Seek(position.0));
-            }
-            _ => {
-                tracing::debug!("Unhandled media control event: {:?}", event);
-            }
-        })?;
-
         Ok(Self {
             controls,
             playback_to_logic_rx,
-            state: PlaybackState::Stopped,
+            cover_file: CoverFile::new(cover_dir),
+            metadata: None,
+            status: PlaybackStatus::Stopped,
         })
     }
 
-    /// Updates the controls from the playback events since the last call,
-    /// looking tracks up in `logic`'s library.
-    pub fn update(&mut self, logic: &Logic) {
+    /// Brings the system up to date with `logic`. `cover` is the playing
+    /// track's cover, once it has loaded.
+    pub fn update(&mut self, logic: &Logic, style: &Style, cover: Option<Cover<'_>>) {
+        let status = status(logic.get_playback_state());
+        // The track stays loaded when stopped, but nothing is playing.
+        let details = (status != PlaybackStatus::Stopped)
+            .then(|| logic.get_track_display_details())
+            .flatten();
+
+        let metadata = details.as_ref().map(|details| {
+            let album_starred = logic
+                .library()
+                .album(&details.album_id)
+                .is_some_and(|album| album.starred);
+            let cover = cover.and_then(|cover| self.cover_file.path(cover));
+            metadata(details, album_starred, style, cover)
+        });
+        if metadata != self.metadata {
+            self.controls.set_metadata(metadata.clone());
+            self.metadata = metadata;
+        }
+        if status != self.status {
+            self.controls.set_status(status);
+            self.status = status;
+        }
+
         while let Ok(event) = self.playback_to_logic_rx.try_recv() {
-            let result = match event {
-                PlaybackToLogicMessage::TrackStarted(track_and_position) => {
-                    let display_details = TrackDisplayDetails::from_track_and_position(
-                        &track_and_position,
-                        &logic.library(),
-                    );
-                    if let Some(display_details) = display_details {
-                        self.controls.set_metadata(MediaMetadata {
-                            title: Some(&display_details.track_title),
-                            artist: Some(&display_details.album_artist),
-                            album: Some(&display_details.album_name),
-                            duration: display_details.track_duration,
-                            ..Default::default()
-                        })
-                    } else {
-                        Ok(())
-                    }
+            let (track, change) = match event {
+                // The system expects a track to start from its beginning.
+                PlaybackToLogicMessage::TrackStarted(track) if track.position.is_zero() => {
+                    (track, PositionChange::Played)
                 }
-                PlaybackToLogicMessage::PlaybackStateChanged(state) => {
-                    self.state = state;
-                    if state == PlaybackState::Stopped
-                        && let Err(e) = self.controls.set_metadata(MediaMetadata::default())
-                    {
-                        tracing::warn!("failed to clear the media controls' metadata: {e:?}");
-                    }
-                    self.controls.set_playback(playback(state, None))
-                }
-                PlaybackToLogicMessage::PositionChanged(track_and_position)
-                | PlaybackToLogicMessage::Seeked(track_and_position) => {
-                    self.controls.set_playback(playback(
-                        self.state,
-                        Some(souvlaki::MediaPosition(track_and_position.position)),
-                    ))
-                }
-                PlaybackToLogicMessage::TrackBeganPlaying(_) => Ok(()),
-                PlaybackToLogicMessage::TrackEnded
+                PlaybackToLogicMessage::PositionChanged(track) => (track, PositionChange::Played),
+                PlaybackToLogicMessage::TrackStarted(track)
+                | PlaybackToLogicMessage::Seeked(track) => (track, PositionChange::Seeked),
+                PlaybackToLogicMessage::PlaybackStateChanged(_)
+                | PlaybackToLogicMessage::TrackBeganPlaying(_)
+                | PlaybackToLogicMessage::TrackEnded
                 | PlaybackToLogicMessage::FailedToPlayTrack(..)
                 | PlaybackToLogicMessage::FailedToQueueNextTrack(..)
-                | PlaybackToLogicMessage::AudioUnavailable(..) => {
-                    // The state change that follows these is reported.
-                    Ok(())
-                }
+                | PlaybackToLogicMessage::AudioUnavailable(..) => continue,
             };
-            if let Err(e) = result {
-                tracing::warn!("failed to update the media controls: {e:?}");
+            // An event can be about a track that has been replaced since.
+            if details
+                .as_ref()
+                .is_some_and(|details| details.track_id == track.track_id)
+            {
+                self.controls.set_position(track.position, change);
             }
         }
     }
 }
 
-/// The system's playback status for `state`, at `progress` into the track.
-/// The system has no position while stopped.
-fn playback(state: PlaybackState, progress: Option<souvlaki::MediaPosition>) -> MediaPlayback {
+/// The request that carries out `command`.
+fn request(command: Command) -> LogicRequestMessage {
+    match command {
+        Command::Play => LogicRequestMessage::PlayCurrent,
+        Command::Pause => LogicRequestMessage::PauseCurrent,
+        Command::PlayPause => LogicRequestMessage::ToggleCurrent,
+        Command::Stop => LogicRequestMessage::StopCurrent,
+        Command::Next => LogicRequestMessage::Next,
+        Command::Previous => LogicRequestMessage::Previous,
+        Command::SeekForward(by) => LogicRequestMessage::SeekBy {
+            seconds: whole_seconds(by),
+        },
+        Command::SeekBackward(by) => LogicRequestMessage::SeekBy {
+            seconds: -whole_seconds(by),
+        },
+        Command::SeekTo(position) => LogicRequestMessage::Seek(position),
+    }
+}
+
+/// `duration` in the seconds that seeks are requested in, rounded up so that
+/// a short seek isn't lost.
+fn whole_seconds(duration: Duration) -> i64 {
+    duration
+        .as_millis()
+        .div_ceil(1000)
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+fn status(state: PlaybackState) -> PlaybackStatus {
     match state {
-        PlaybackState::Playing => MediaPlayback::Playing { progress },
-        PlaybackState::Paused => MediaPlayback::Paused { progress },
-        PlaybackState::Stopped => MediaPlayback::Stopped,
+        PlaybackState::Playing => PlaybackStatus::Playing,
+        PlaybackState::Paused => PlaybackStatus::Paused,
+        PlaybackState::Stopped => PlaybackStatus::Stopped,
     }
 }
 
-fn seek_direction_to_sign(direction: SeekDirection) -> i64 {
-    if direction == SeekDirection::Forward {
-        1
-    } else {
-        -1
+/// What the system is told about a track. The custom fields let a program
+/// draw it the way the now-playing bar does.
+fn metadata(
+    details: &TrackDisplayDetails,
+    album_starred: bool,
+    style: &Style,
+    cover: Option<PathBuf>,
+) -> Metadata {
+    let colors = [
+        ("title", style.now_playing.track_name_playing),
+        ("album", style.library.album),
+        ("artist", string_to_hsv(details.artist())),
+        ("albumArtist", string_to_hsv(&details.album_artist)),
+        ("playCount", style.library.track_number),
+        ("heart", style.general.heart),
+        ("dim", style.general.dim),
+    ];
+    Metadata {
+        track_id: details.track_id.0.to_string(),
+        title: Some(details.track_title.to_string()),
+        artist: Some(details.artist().to_owned()),
+        album: Some(details.album_name.to_string()),
+        album_artist: Some(details.album_artist.to_string()),
+        duration: details.track_duration,
+        cover,
+        play_count: details.play_count,
+        user_rating: details.starred.then_some(1.0),
+        custom: BTreeMap::from([
+            (
+                "blackbird:albumStarred".to_owned(),
+                CustomValue::Bool(album_starred),
+            ),
+            (
+                "blackbird:colors".to_owned(),
+                CustomValue::Map(
+                    colors
+                        .into_iter()
+                        .map(|(role, color)| (role.to_owned(), hex(color)))
+                        .collect(),
+                ),
+            ),
+        ]),
     }
 }
 
-/// Creates a hidden Win32 window to act as a proxy for SMTC media controls.
-#[cfg(target_os = "windows")]
-fn create_hidden_window() -> Option<*mut std::ffi::c_void> {
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
-    };
-    use windows::core::w;
+fn hex(color: Hsv) -> String {
+    let rgb = hsv_to_rgb(color);
+    format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)
+}
 
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+#[cfg(test)]
+mod tests {
+    use blackbird_core::blackbird_state::{AlbumId, TrackId};
+
+    use super::*;
+
+    fn details() -> TrackDisplayDetails {
+        TrackDisplayDetails {
+            album_id: AlbumId("album".into()),
+            album_name: "Album".into(),
+            album_artist: "Artist".into(),
+            cover_art_id: None,
+            track_id: TrackId("track".into()),
+            track_title: "Title".into(),
+            track_artist: Some("Guest".into()),
+            track_duration: Some(Duration::from_secs(200)),
+            track_position: Duration::ZERO,
+            starred: true,
+            play_count: Some(3),
+        }
     }
 
-    unsafe {
-        let instance = GetModuleHandleW(None).ok()?;
-        let hinstance = HINSTANCE(instance.0);
-        let class_name = w!("BlackbirdMediaHidden");
+    fn colors(metadata: &Metadata) -> &BTreeMap<String, String> {
+        match &metadata.custom["blackbird:colors"] {
+            CustomValue::Map(colors) => colors,
+            other => panic!("not a map: {other:?}"),
+        }
+    }
 
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinstance,
-            lpszClassName: class_name,
-            ..Default::default()
+    #[test]
+    fn a_guest_is_the_artist_beside_the_albums() {
+        let published = metadata(&details(), false, &Style::default(), None);
+        assert_eq!(published.artist.as_deref(), Some("Guest"));
+        assert_eq!(published.album_artist.as_deref(), Some("Artist"));
+        let colors = colors(&published);
+        assert_ne!(colors["artist"], colors["albumArtist"]);
+    }
+
+    #[test]
+    fn a_track_without_an_artist_has_the_albums() {
+        let details = TrackDisplayDetails {
+            track_artist: None,
+            ..details()
         };
-        RegisterClassW(&wc);
+        let published = metadata(&details, false, &Style::default(), None);
+        assert_eq!(published.artist.as_deref(), Some("Artist"));
+        let colors = colors(&published);
+        assert_eq!(colors["artist"], colors["albumArtist"]);
+    }
 
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            class_name,
-            w!("Blackbird"),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        )
-        .ok()?;
+    /// A rating of zero would say that the user dislikes the track.
+    #[test]
+    fn only_a_starred_track_is_rated() {
+        let rating = |starred| {
+            let details = TrackDisplayDetails {
+                starred,
+                ..details()
+            };
+            metadata(&details, false, &Style::default(), None).user_rating
+        };
+        assert_eq!(rating(true), Some(1.0));
+        assert_eq!(rating(false), None);
+    }
 
-        Some(hwnd.0)
+    #[test]
+    fn colors_follow_the_style() {
+        let mut style = Style::default();
+        style.library.album = [0.0, 1.0, 1.0];
+        let published = metadata(&details(), true, &style, None);
+        assert_eq!(colors(&published)["album"], "#ff0000");
+        assert_eq!(
+            published.custom["blackbird:albumStarred"],
+            CustomValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn a_short_seek_moves_by_a_second() {
+        assert_eq!(whole_seconds(Duration::from_millis(200)), 1);
+        assert_eq!(whole_seconds(Duration::from_secs(5)), 5);
     }
 }

@@ -551,7 +551,7 @@ impl Library {
                                 count += 1;
                             }
                         }
-                        (count > 0).then(|| total as f64 / count as f64)
+                        (count > 0).then_some(total as f64 / count as f64)
                     })
                     .collect();
                 permutation.sort_by(|&a, &b| match (avg_playcounts[a], avg_playcounts[b]) {

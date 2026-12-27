@@ -3,6 +3,7 @@ members = [
     "blackbird",
     "blackbird-client-shared",
     "blackbird-core",
+    "blackbird-media-controls",
     "blackbird-shared",
     "blackbird-spotcheck",
     "blackbird-state",
@@ -29,6 +30,7 @@ image = { version = "0.25", default-features = false, features = [
 flate2 = "1"
 insta = "1"
 md5 = "0.7.0"
+mpris-server = "0.11.0"
 proptest = "1"
 rand = "0.9.0"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
@@ -41,7 +43,6 @@ serde_json = "1.0"
 signal-hook = "0.3"
 smallvec = "1.15"
 smol_str = { version = "0.3.5", features = ["serde"] }
-souvlaki = "0.8.3"
 tempfile = "3"
 tokio = { version = "1.43.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "0.8.20"
@@ -49,11 +50,15 @@ tracing = "0.1.41"
 tracing-subscriber = "0.3.19"
 unicode-width = "0.2"
 windows = { version = "0.62", features = [
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_System_LibraryLoader",
+    "Foundation",
+    "Media",
+    "Storage_Streams",
     "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
 ] }
-
 # philpax/ratatui-image fork adding kitty image deletion (`delete_image_sequence`)
 # and `Picker::is_tmux()`, used by the TUI to bound the terminal's image store.
 # See blackbird/src/cover_art/mod.rs.

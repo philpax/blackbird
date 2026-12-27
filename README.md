@@ -25,7 +25,9 @@ cargo build --release
 cargo run --release
 ```
 
-On Linux, it needs the ALSA and D-Bus development libraries, and on x86_64 the build links with clang and lld. The `flake.nix` provides these: run `nix develop` to get a shell with them. The flake can also build and run `blackbird` directly with `nix build .#blackbird` and `nix run .`, and exposes `overlays.default` for use in a wider Nix configuration.
+On Linux, it needs the ALSA development libraries, and on x86_64 the build links with clang and lld. The `flake.nix` provides these: run `nix develop` to get a shell with them. The flake can also build and run `blackbird` directly with `nix build .#blackbird` and `nix run .`, and exposes `overlays.default` for use in a wider Nix configuration.
+
+Media keys and the system's now-playing display work on Linux (MPRIS) and Windows (SMTC). There is no support for them on macOS yet; `blackbird-media-controls` is where it would go.
 
 ## Connecting to a server
 
@@ -55,7 +57,7 @@ transcode = false
 | Cache (library and album art) | `~/.cache/blackbird/` | `%LOCALAPPDATA%/philpax/blackbird/cache/` |
 | Data (logs) | `~/.local/share/blackbird/` | `%APPDATA%/philpax/blackbird/data/` |
 
-The cache directory holds `library/`, the library cache with one file per server and user, and `album-art-cache/`, low-resolution album art thumbnails with one subdirectory per server named after a hash of its base URL. Either can be deleted at any time; it is fetched again from the server.
+The cache directory holds `library/`, the library cache with one file per server and user, and `album-art-cache/`, low-resolution album art thumbnails with one subdirectory per server named after a hash of its base URL. `now-playing/` holds the covers of the last few tracks played, for programs that show what is playing. Any of them can be deleted at any time; they are fetched again from the server.
 
 The client writes its log to the data directory as `blackbird.log`, which is replaced each time it starts. A build with the `profiling` feature (`cargo run --release --features profiling`) also writes the timing of each track load and server request there, as `blackbird-profile.log`.
 

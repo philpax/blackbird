@@ -4,6 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "media-controls")]
+use blackbird_client_shared::cover_file::Cover;
 use blackbird_client_shared::{
     Direction,
     config::SidebarComponent,
@@ -11,6 +13,8 @@ use blackbird_client_shared::{
     cycle,
     lyrics::LyricsState,
 };
+#[cfg(feature = "media-controls")]
+use blackbird_core::blackbird_state::CoverArtId;
 use blackbird_core::{self as bc, PlaybackToLogicMessage, blackbird_state::TrackId, util};
 use blackbird_shared::{
     config::{self as shared_config, Server},
@@ -147,6 +151,9 @@ pub struct App {
     /// thumbnails, or `None` to cache art in memory only.
     cover_art_cache_root: Option<PathBuf>,
     pub cover_art_cache: CoverArtCache,
+    /// The cover art of the playing track, as of the last tick.
+    #[cfg(feature = "media-controls")]
+    playing_cover_id: Option<CoverArtId>,
     channels: Channels,
 
     focused_panel: FocusedPanel,
@@ -221,6 +228,8 @@ impl App {
             config_path,
             cover_art_cache: CoverArtCache::new(cover_art_loaded_rx, cover_art_cache_dir),
             cover_art_cache_root,
+            #[cfg(feature = "media-controls")]
+            playing_cover_id: None,
             channels,
 
             last_config_check: Instant::now(),
@@ -310,6 +319,8 @@ impl App {
         let mut changed = false;
 
         changed |= self.logic.update();
+        #[cfg(feature = "media-controls")]
+        self.demand_playing_cover();
         changed |= self.cover_art_cache.update(&self.logic);
 
         while let Ok(event) = self.channels.playback_to_logic_rx.try_recv() {
@@ -579,6 +590,27 @@ impl App {
         self.logic
             .set_replaygain_preamp_db(playback.replaygain_preamp_db);
         server_changed
+    }
+
+    /// Keeps the playing track's cover loaded for the media controls, however
+    /// it is drawn: the thumbnail may only need the low-res image.
+    #[cfg(feature = "media-controls")]
+    fn demand_playing_cover(&mut self) {
+        let details = self.logic.get_track_display_details();
+        let id = details.and_then(|details| details.cover_art_id);
+        self.cover_art_cache.demand_playing(id.as_ref());
+        self.playing_cover_id = id;
+    }
+
+    /// The playing track's cover, for the media controls, once it has loaded.
+    #[cfg(feature = "media-controls")]
+    pub fn playing_cover(&self) -> Option<Cover<'_>> {
+        let id = self.playing_cover_id.as_ref()?;
+        Some(Cover {
+            server: &self.logic_server.base_url,
+            id,
+            bytes: self.cover_art_cache.library_art(id)?,
+        })
     }
 
     pub fn focus(&self) -> FocusedPanel {
